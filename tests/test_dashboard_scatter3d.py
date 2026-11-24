@@ -1076,3 +1076,554 @@ class TestLandscapeFull3dColumnConsistency:
             assert isinstance(
                 marker.get("color"), list
             ), f"colour {column!r} was accepted but left a single flat marker colour"
+
+
+# A stand-in for a Plotly graph div holding one scatter3d scene, and a ``Plotly`` whose
+# ``relayout`` / ``update`` record what they are asked to change and apply it to the
+# stand-in. The scene keeps its limits the way Plotly's does: in scaled units next to
+# the scale, independently of what the layout says.
+_FAKE_SCENE_JS = r"""
+window.fakeCamera = function (eyeX) {
+  return { eye: { x: eyeX, y: 1.25, z: 1.25 }, up: { x: 0, y: 0, z: 1 }, center: { x: 0, y: 0, z: 0 } };
+};
+window.makeFakeScene = function (opts) {
+  opts = opts || {};
+  var gd = document.createElement("div");
+  document.body.appendChild(gd);
+  var shown = [[-2, 2], [-3, 3], [-4, 4]];
+  var scale = [0.25, 0.5, 0.125];
+  var glCamera = window.fakeCamera(1.25);
+  var scene = {
+    getCamera: function () { return JSON.parse(JSON.stringify(glCamera)); },
+    glplot: {
+      contextLost: !!opts.contextLost,
+      bounds: [
+        shown.map(function (r, i) { return r[0] * scale[i]; }),
+        shown.map(function (r, i) { return r[1] * scale[i]; })
+      ]
+    },
+    dataScale: scale
+  };
+  function axis(i) {
+    return opts.autoranged
+      ? { range: [-1, 6], autorange: true }
+      : { range: shown[i].slice(), autorange: false };
+  }
+  gd._fullLayout = {
+    scene: {
+      camera: window.fakeCamera(1.25), dragmode: "orbit",
+      xaxis: axis(0), yaxis: axis(1), zaxis: axis(2), _scene: scene
+    }
+  };
+  gd.layout = {
+    scene: opts.autoranged
+      ? { xaxis: {}, yaxis: {}, zaxis: {} }
+      : { xaxis: axis(0), yaxis: axis(1), zaxis: axis(2) }
+  };
+  gd.shown = shown;
+  /* What a drag (or Plotly resetting the view) does: the camera on screen moves. */
+  gd.moveCameraOnScreen = function (eyeX) { glCamera = window.fakeCamera(eyeX); };
+  gd.setCameraEverywhere = function (camera) {
+    glCamera = JSON.parse(JSON.stringify(camera));
+    gd._fullLayout.scene.camera = JSON.parse(JSON.stringify(camera));
+    gd.layout.scene.camera = JSON.parse(JSON.stringify(camera));
+  };
+  return gd;
+};
+window.plotlyCalls = [];
+window.Plotly = {
+  relayout: function (gd, patch) {
+    window.plotlyCalls.push({ fn: "relayout", keys: Object.keys(patch).sort() });
+    if (patch["scene.camera"]) gd.setCameraEverywhere(patch["scene.camera"]);
+    ["xaxis", "yaxis", "zaxis"].forEach(function (ax) {
+      var r = patch["scene." + ax + ".range"];
+      if (!r) return;
+      gd._fullLayout.scene[ax] = { range: r.slice(), autorange: false };
+      gd.layout.scene[ax] = { range: r.slice(), autorange: false };
+    });
+    if (patch["scene.dragmode"]) gd._fullLayout.scene.dragmode = patch["scene.dragmode"];
+    return Promise.resolve(gd);
+  },
+  update: function (gd, data, layout) {
+    window.plotlyCalls.push({ fn: "update", keys: Object.keys(layout).sort() });
+    return Promise.resolve(gd);
+  }
+};
+window.press = function (gd) { gd.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); };
+window.release = function (gd) { gd.dispatchEvent(new PointerEvent("pointerup", { bubbles: true })); };
+"""
+
+
+@pytest.mark.jsunit
+class TestScatter3dSceneViewPinning:
+    """``plotly_scatter3d_scene.js``: re-applying a pinned view must cost nothing when
+    the scene already shows it, and must never fight the user's own orbit.
+
+    A relayout of ``scene.*axis.range`` or ``scene.dragmode`` makes Plotly rebuild the
+    whole scatter3d scene. The pages re-apply the same view a dozen times after each
+    redraw, which used to rebuild the scene as often.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _load(self, dashboard_js):
+        self.js = dashboard_js.load(
+            "plotly_array_utils.js", "plotly_scatter3d_scene.js"
+        )
+        self.js.define(_FAKE_SCENE_JS)
+
+    def test_restoring_the_view_on_screen_makes_no_plotly_call(self):
+        calls = self.js.evaluate(
+            """async () => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene();
+              var snap = P.snapshot(gd);
+              await P.restore(gd, snap);
+              await P.restoreCameraOnly(gd, snap);
+              await P.relayoutSceneIfNeeded(gd, P.disableSceneSelectionRelayoutPatch());
+              return window.plotlyCalls;
+            }"""
+        )
+        assert calls == []
+
+    def test_only_what_differs_is_relayed_out(self):
+        """A camera Plotly reset is put back without touching the axis limits."""
+        calls = self.js.evaluate(
+            """async () => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene();
+              var snap = P.snapshot(gd);
+              gd.setCameraEverywhere(fakeCamera(2.5));
+              await P.restore(gd, snap);
+              return { calls: window.plotlyCalls, eyeX: gd._fullLayout.scene._scene.getCamera().eye.x };
+            }"""
+        )
+        assert calls["calls"] == [{"fn": "relayout", "keys": ["scene.camera"]}]
+        assert calls["eyeX"] == 1.25
+
+    def test_drag_mode_is_reset_when_it_is_not_orbit(self):
+        calls = self.js.evaluate(
+            """async () => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene();
+              gd._fullLayout.scene.dragmode = "turntable";
+              await P.relayoutSceneIfNeeded(gd, P.disableSceneSelectionRelayoutPatch());
+              return window.plotlyCalls;
+            }"""
+        )
+        assert calls == [{"fn": "relayout", "keys": ["scene.dragmode", "selections"]}]
+
+    def test_snapshot_reads_autoranged_limits_from_the_scene(self):
+        """The layout of an autoranged axis reads ``[-1, 6]`` once Plotly re-derives it."""
+        snap = self.js.evaluate(
+            """() => {
+              var gd = makeFakeScene({ autoranged: true });
+              var s = window.CryoPlotlyScatter3dScene.snapshot(gd);
+              return { x: s.xrange, y: s.yrange, z: s.zrange };
+            }"""
+        )
+        assert snap == {"x": [-2, 2], "y": [-3, 3], "z": [-4, 4]}
+
+    def test_autoranged_axes_are_fixed_to_the_shown_limits_without_a_plotly_call(self):
+        got = self.js.evaluate(
+            """() => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene({ autoranged: true });
+              var first = P.pinAutorangedSceneAxes(gd);
+              var again = P.pinAutorangedSceneAxes(gd);
+              return {
+                first: first, again: again, calls: window.plotlyCalls.length,
+                page: gd.layout.scene.yaxis, computed: gd._fullLayout.scene.yaxis
+              };
+            }"""
+        )
+        assert got["first"] == ["xaxis", "yaxis", "zaxis"]
+        assert got["again"] == [], "fixed axes must not be fixed twice"
+        assert got["calls"] == 0
+        assert got["page"] == {"range": [-3, 3], "autorange": False}
+        assert got["computed"] == {"range": [-3, 3], "autorange": False}
+
+    def test_a_restore_still_fixes_an_axis_that_only_autoranged_to_those_limits(self):
+        """Skipping it would leave the placeholder for the next snapshot to pin."""
+        calls = self.js.evaluate(
+            """async () => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene({ autoranged: true });
+              await P.restore(gd, P.snapshot(gd));
+              return window.plotlyCalls;
+            }"""
+        )
+        assert len(calls) == 1
+        assert "scene.xaxis.range" in calls[0]["keys"]
+        assert "scene.camera" not in calls[0]["keys"]
+
+    def test_nothing_is_restored_while_the_user_is_dragging(self):
+        calls = self.js.evaluate(
+            """async () => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene();
+              P.trackUserInput(gd);
+              var snap = P.snapshot(gd);
+              press(gd);
+              gd.moveCameraOnScreen(2.0);
+              await P.restore(gd, snap);
+              await P.restoreCameraOnly(gd, snap);
+              return { calls: window.plotlyCalls, dragging: P.userIsDragging(gd) };
+            }"""
+        )
+        assert calls == {"calls": [], "dragging": True}
+
+    def test_a_view_pinned_before_an_orbit_is_not_applied_after_it(self):
+        got = self.js.evaluate(
+            """async () => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene();
+              P.trackUserInput(gd);
+              var before = P.snapshot(gd);
+              press(gd);
+              gd.moveCameraOnScreen(2.0);
+              release(gd);
+              await P.restore(gd, before);
+              await P.restoreCameraOnly(gd, before);
+              var after = P.snapshot(gd);
+              return {
+                calls: window.plotlyCalls, staleBefore: P.snapIsStale(gd, before),
+                staleAfter: P.snapIsStale(gd, after), eyeX: after.camera.eye.x
+              };
+            }"""
+        )
+        assert got["calls"] == []
+        assert got["staleBefore"] is True
+        assert got["staleAfter"] is False
+        assert got["eyeX"] == 2.0, "the user's orbit must be what stays on screen"
+
+    def test_a_click_without_an_orbit_keeps_earlier_pins_valid(self):
+        """Plotly answers a double click by resetting the camera; the page puts it back."""
+        got = self.js.evaluate(
+            """async () => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene();
+              P.trackUserInput(gd);
+              var snap = P.snapshot(gd);
+              press(gd); release(gd);
+              press(gd); release(gd);
+              gd.setCameraEverywhere(fakeCamera(3.0));
+              await P.restoreCameraOnly(gd, snap);
+              return { stale: P.snapIsStale(gd, snap), calls: window.plotlyCalls,
+                       eyeX: gd._fullLayout.scene._scene.getCamera().eye.x };
+            }"""
+        )
+        assert got["stale"] is False
+        assert got["calls"] == [{"fn": "relayout", "keys": ["scene.camera"]}]
+        assert got["eyeX"] == 1.25
+
+    def test_a_restore_sequence_gives_up_once_the_user_orbits(self):
+        got = self.js.evaluate(
+            """() => new Promise(function (resolve) {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene();
+              P.trackUserInput(gd);
+              var pin = P.snapshot(gd);
+              P.scheduleEnforceCamera(gd, pin, function () {
+                resolve({ calls: window.plotlyCalls, eyeX: gd._fullLayout.scene._scene.getCamera().eye.x });
+              });
+              press(gd);
+              gd.moveCameraOnScreen(2.0);
+              release(gd);
+            })"""
+        )
+        assert got == {"calls": [], "eyeX": 2.0}
+
+    def test_a_scene_that_lost_its_webgl_context_is_neither_read_nor_pinned(self):
+        """Plotly skips redraws then, so the scene's limits may belong to replaced data."""
+        got = self.js.evaluate(
+            """() => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene({ autoranged: true, contextLost: true });
+              var snap = P.snapshot(gd);
+              return {
+                pinned: P.pinAutorangedSceneAxes(gd), x: snap.xrange || null,
+                hasCamera: P.snapHasCamera(snap), page: gd.layout.scene.xaxis
+              };
+            }"""
+        )
+        assert got == {"pinned": [], "x": None, "hasCamera": True, "page": {}}
+
+    def test_camera_only_snapshot_carries_no_axis_limits(self):
+        """A view carried over to other axes must not bring the old limits along."""
+        got = self.js.evaluate(
+            """() => {
+              var P = window.CryoPlotlyScatter3dScene;
+              var gd = makeFakeScene();
+              var only = P.cameraOnlySnap(P.snapshot(gd));
+              return { keys: Object.keys(only).sort(), hasRanges: P.snapHasAxisRanges(only) };
+            }"""
+        )
+        assert got == {"keys": ["_orbitGen", "camera"], "hasRanges": False}
+
+
+_SCENE_LIMITS_JS = """
+() => {
+  var gd = document.getElementById('latent3d');
+  var full = gd._fullLayout.scene;
+  var scene = full._scene;
+  // Without WebGL Plotly makes the scene but no plot in it.
+  var glplot = scene && scene.glplot;
+  var b = glplot && glplot.bounds, ds = scene && scene.dataScale;
+  var tr = gd._fullData[0];
+  function extent(a) {
+    var lo = Infinity, hi = -Infinity;
+    for (var i = 0; i < a.length; i++) { if (a[i] < lo) lo = a[i]; if (a[i] > hi) hi = a[i]; }
+    return [lo, hi];
+  }
+  return {
+    noScene: !(b && ds),
+    contextLost: !!(glplot && glplot.contextLost),
+    axes: ['x', 'y', 'z'].map(function (k, i) {
+      var name = k + 'axis';
+      var page = (gd.layout.scene && gd.layout.scene[name]) || {};
+      return {
+        data: extent(tr[k]),
+        shown: b && ds ? [b[0][i] / ds[i], b[1][i] / ds[i]] : null,
+        fixed: page.autorange === false ? page.range : null
+      };
+    })
+  };
+}
+"""
+
+
+def _scene_limits(page) -> dict:
+    """Data extent, shown limits and fixed limits of each axis of the scene on ``page``.
+
+    A browser that has run out of WebGL contexts gives the page no scene to draw in;
+    there is then nothing to test, which counts as a failure where WebGL is required.
+    """
+    from tests.conftest import skip_or_fail_without_webgl
+
+    limits = page.evaluate(_SCENE_LIMITS_JS)
+    if limits["noScene"]:
+        skip_or_fail_without_webgl("the browser gave the 3-D plot no WebGL scene")
+    return limits
+
+
+def _autorange_of(extent):
+    """Plotly's rule for a 3-D axis: the data extent widened by 1/32 of its span."""
+    lo, hi = extent
+    span = hi - lo
+    return [lo - span / 32, hi + span / 32]
+
+
+def _assert_fixed_limits_fit_the_data(limits) -> None:
+    """Limits the page has fixed on an axis must be those of the column plotted on it."""
+    for axis, lim in zip("xyz", limits["axes"]):
+        if lim["fixed"] is None:
+            continue
+        span = lim["data"][1] - lim["data"][0]
+        assert lim["fixed"] == pytest.approx(
+            _autorange_of(lim["data"]), abs=1e-4 * span
+        ), f"{axis} axis is fixed to {lim['fixed']} for data spanning {lim['data']}"
+
+
+def _assert_scene_shows_all_the_data(limits) -> None:
+    _assert_fixed_limits_fit_the_data(limits)
+    for axis, lim in zip("xyz", limits["axes"]):
+        span = lim["data"][1] - lim["data"][0]
+        assert lim["shown"] == pytest.approx(
+            _autorange_of(lim["data"]), abs=1e-4 * span
+        ), f"{axis} axis shows {lim['shown']} for data spanning {lim['data']}"
+
+
+def _skip_if_the_scene_cannot_redraw(limits) -> None:
+    """Software WebGL (SwiftShader) tends to drop the scene's context after the first
+    draw; Plotly then skips every redraw, so what the scene shows says nothing about
+    the page. What the page fixed in the layout is still checked before skipping."""
+    if limits["contextLost"]:
+        pytest.skip(
+            "the 3-D scene lost its WebGL context after its first draw, so Plotly "
+            "cannot redraw it in this browser; the limits it shows were not checked"
+        )
+
+
+def _count_scene_rebuilds(page) -> None:
+    """Count the full rebuilds of the scatter3d scene from now on (``__sceneRebuilds``)."""
+    page.evaluate(
+        """() => {
+          var scene = document.getElementById('latent3d')._fullLayout.scene._scene;
+          window.__sceneRebuilds = 0;
+          if (scene.__counted) return;
+          scene.__counted = true;
+          var plot = scene.plot;
+          scene.plot = function () { window.__sceneRebuilds++; return plot.apply(this, arguments); };
+        }"""
+    )
+
+
+@pytest.fixture(scope="class")
+def latent3d_page(playwright_isolated_browser, dashboard_live_url):
+    """One latent-3D page for ``TestLatent3dRedraws`` (see ``oriented_page``)."""
+    from tests.conftest import dashboard_open_latent_3d
+
+    context = playwright_isolated_browser.new_context(
+        viewport={"width": 1400, "height": 900}
+    )
+    page = context.new_page()
+    dashboard_open_latent_3d(page, dashboard_live_url)
+    yield page
+    context.close()
+
+
+class TestLatent3dRedraws:
+    """Each control change should rebuild the WebGL scene once, and show all the data.
+
+    Rebuilding re-triangulates and re-uploads every marker (350 MB for 84k points). The
+    page used to do it about twenty times per axis change, and the limits it pinned on
+    the new axes were those of the columns just replaced.
+    """
+
+    pytestmark = pytest.mark.browser
+
+    @staticmethod
+    def _settle(page):
+        from tests.conftest import (
+            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+            _dashboard_smoke_wait_latent3d_overlay_hidden,
+        )
+
+        _dashboard_smoke_wait_latent3d_overlay_hidden(
+            page, timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
+        )
+        # The page keeps re-applying the pinned view for about a second after a redraw.
+        page.wait_for_timeout(1500)
+
+    def test_limits_fit_the_data_when_the_page_opens(self, latent3d_page):
+        self._settle(latent3d_page)
+        limits = _scene_limits(latent3d_page)
+        _assert_scene_shows_all_the_data(limits)
+        assert all(
+            lim["fixed"] is not None for lim in limits["axes"]
+        ), "the limits Plotly autoranged must be fixed, or the next snapshot loses them"
+
+    def test_a_colour_change_rebuilds_the_scene_once(self, latent3d_page):
+        from tests.conftest import _dashboard_smoke_set_select_value
+
+        page = latent3d_page
+        self._settle(page)
+        _count_scene_rebuilds(page)
+        _dashboard_smoke_set_select_value(page, "sc", "labels")
+        page.wait_for_function(
+            "() => window.__sceneRebuilds > 0", timeout=30_000, polling=50
+        )
+        self._settle(page)
+        assert page.evaluate("() => window.__sceneRebuilds") == 1
+        _assert_scene_shows_all_the_data(_scene_limits(page))
+
+    def test_an_axis_change_rebuilds_the_scene_once_and_refits_the_limits(
+        self, latent3d_page
+    ):
+        from tests.conftest import _dashboard_smoke_set_select_value
+
+        page = latent3d_page
+        self._settle(page)
+        before = _scene_limits(page)
+        _count_scene_rebuilds(page)
+        _dashboard_smoke_set_select_value(page, "sx", "z3")
+        page.wait_for_function(
+            "() => window.__sceneRebuilds > 0", timeout=30_000, polling=50
+        )
+        self._settle(page)
+        assert page.evaluate("() => window.__sceneRebuilds") == 1
+        after = _scene_limits(page)
+        assert (
+            after["axes"][0]["data"] != before["axes"][0]["data"]
+        ), "x must now plot another column"
+        # The limits of the column that was replaced must not be fixed on the new one.
+        _assert_fixed_limits_fit_the_data(after)
+        _skip_if_the_scene_cannot_redraw(after)
+        _assert_scene_shows_all_the_data(after)
+        for i in (1, 2):
+            assert after["axes"][i]["shown"] == pytest.approx(
+                before["axes"][i]["shown"]
+            )
+
+    def test_an_orbit_begun_as_soon_as_the_plot_appears_is_kept(self, latent3d_page):
+        """The page is still settling the view then, and used to snap the scene back."""
+        from tests.conftest import (
+            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+            _dashboard_smoke_wait_latent3d_overlay_hidden,
+            _dashboard_smoke_wait_plot_ready,
+            dashboard_cameras_match,
+            dashboard_scene_camera,
+        )
+
+        page = latent3d_page
+        page.reload(wait_until="domcontentloaded")
+        _dashboard_smoke_wait_plot_ready(
+            page, "latent3d", timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
+        )
+        _dashboard_smoke_wait_latent3d_overlay_hidden(
+            page, timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
+        )
+        before = dashboard_scene_camera(page, "latent3d")
+        box = page.locator("#latent3d").bounding_box()
+        cx = box["x"] + box["width"] * 0.5
+        cy = box["y"] + box["height"] * 0.5
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        page.mouse.move(cx + 140, cy + 90, steps=18)
+        page.mouse.up()
+        page.mouse.move(5, 5)
+        page.wait_for_timeout(2500)
+        after = dashboard_scene_camera(page, "latent3d")
+        assert not dashboard_cameras_match(
+            before, after
+        ), "the view went back to where it was before the drag"
+        page.wait_for_timeout(1000)
+        assert dashboard_cameras_match(after, dashboard_scene_camera(page, "latent3d"))
+
+
+@pytest.fixture(scope="class")
+def landscape3d_page(playwright_isolated_browser):
+    """A page in a browser of its own for ``TestLandscapeFull3dAxisLimits``.
+
+    By the time these tests run the browser the module shares has usually spent its
+    WebGL contexts on earlier 3-D pages and gives a new one no scene at all.
+    """
+    context = playwright_isolated_browser.new_context(
+        viewport={"width": 1400, "height": 900}
+    )
+    page = context.new_page()
+    yield page
+    context.close()
+
+
+class TestLandscapeFull3dAxisLimits:
+    """The volume-landscape scene must open on its data, every time.
+
+    Its layout resizes the plot before the page pins the view. The pin was read from a
+    layout that Plotly had by then reset to its placeholder limits, so on every load
+    after the first of a server the scene opened zoomed into ``[-1, 6]``.
+    """
+
+    pytestmark = pytest.mark.browser
+
+    @pytest.mark.parametrize("visit", ["first visit", "second visit"])
+    def test_limits_fit_the_data_on_every_load(
+        self, visit: str, landscape3d_page, dashboard_landscape_full_live_url
+    ) -> None:
+        from tests.conftest import (
+            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+            _dashboard_smoke_wait_latent3d_overlay_hidden,
+            _dashboard_smoke_wait_plot_ready,
+        )
+
+        page = landscape3d_page
+        base = dashboard_landscape_full_live_url.rstrip("/")
+        page.goto(f"{base}/landscape-full-3d", wait_until="domcontentloaded")
+        _dashboard_smoke_wait_plot_ready(
+            page, "latent3d", timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
+        )
+        _dashboard_smoke_wait_latent3d_overlay_hidden(
+            page, timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
+        )
+        page.wait_for_timeout(2500)
+        _assert_scene_shows_all_the_data(_scene_limits(page))

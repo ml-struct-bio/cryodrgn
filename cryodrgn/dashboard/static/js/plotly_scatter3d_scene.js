@@ -57,12 +57,22 @@
 
   function cloneSnap(snap) {
     if (!snapHasCamera(snap)) return null;
-    return {
+    var out = {
       camera: JSON.parse(JSON.stringify(normalizeSceneCamera(snap.camera))),
       xrange: snap.xrange ? snap.xrange.slice() : snap.xrange,
       yrange: snap.yrange ? snap.yrange.slice() : snap.yrange,
       zrange: snap.zrange ? snap.zrange.slice() : snap.zrange,
     };
+    if (typeof snap._orbitGen === "number") out._orbitGen = snap._orbitGen;
+    return out;
+  }
+
+  /** The orbit of ``snap`` without its axis limits (for a view carried over to other axes). */
+  function cameraOnlySnap(snap) {
+    if (!snapHasCamera(snap)) return null;
+    var out = { camera: JSON.parse(JSON.stringify(normalizeSceneCamera(snap.camera))) };
+    if (typeof snap._orbitGen === "number") out._orbitGen = snap._orbitGen;
+    return out;
   }
 
   function setPinnedSnap(gd, snap) {
@@ -125,6 +135,45 @@
     return null;
   }
 
+  var AXIS_INDEX = { xaxis: 0, yaxis: 1, zaxis: 2 };
+
+  /**
+   * True while the scene has lost its WebGL context. Plotly then skips every redraw until
+   * the context comes back, so what the scene last drew (its limits included) may belong
+   * to data that has since been replaced.
+   */
+  function sceneContextLost(fullScene) {
+    try {
+      var glplot = fullScene && fullScene._scene && fullScene._scene.glplot;
+      return !!(glplot && glplot.contextLost);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * Limits the WebGL scene currently shows along axis ``i`` (0, 1, 2), or ``null``.
+   *
+   * ``_fullLayout.scene.*axis.range`` holds an autorange result only between the draw that
+   * computed it and the next time Plotly re-derives the layout (any relayout or resize);
+   * after that it reads the placeholder ``[-1, 6]`` although nothing on screen changed.
+   * The scene keeps its bounds in scaled units, and dividing by the scale gives back the
+   * limits Plotly computed exactly.
+   */
+  function glSceneAxisRange(fullScene, i) {
+    try {
+      if (sceneContextLost(fullScene)) return null;
+      var sc = fullScene && fullScene._scene;
+      var bounds = sc && sc.glplot && sc.glplot.bounds;
+      var scale = sc && sc.dataScale;
+      if (!bounds || !scale || !(scale[i] > 0)) return null;
+      var lo = bounds[0][i] / scale[i];
+      var hi = bounds[1][i] / scale[i];
+      if (isFinite(lo) && isFinite(hi) && hi > lo) return [lo, hi];
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
   function snapshot(gd) {
     try {
       var scene = gd._fullLayout && gd._fullLayout.scene;
@@ -140,6 +189,15 @@
       } catch (eLay) { /* ignore */ }
       function copyRange(axis, axisName) {
         if (axis) {
+          if (axis.autorange !== false) {
+            /* Plotly forgets an autorange result when it re-derives the layout; the
+               scene itself still knows the limits it shows. With the WebGL context
+               lost nothing reliable is left to read, and pinning a guess would outlive
+               the loss, so the snapshot then carries no limits for this axis. */
+            if (sceneContextLost(scene)) return null;
+            var shown = glSceneAxisRange(scene, AXIS_INDEX[axisName]);
+            if (shown) return shown;
+          }
           if (axis.range && axis.range.length >= 2) {
             return [axis.range[0], axis.range[1]];
           }
@@ -159,6 +217,8 @@
       snap.xrange = copyRange(scene.xaxis, "xaxis");
       snap.yrange = copyRange(scene.yaxis, "yaxis");
       snap.zrange = copyRange(scene.zaxis, "zaxis");
+      trackUserInput(gd);
+      snap._orbitGen = orbitGeneration(gd);
       return snap;
     } catch (e) {
       return null;
@@ -194,11 +254,258 @@
     return { "scene.camera": snap.camera };
   }
 
+  /* ---------------------------------------------------------------------------------------
+   * The user's hand on the scene.
+   *
+   * The functions below re-apply a pinned view several times after a redraw. A pin is a
+   * snapshot taken earlier, so once the user orbits it is out of date, and re-applying it
+   * would jerk the scene back under the pointer. Two rules prevent that:
+   *
+   *  - nothing is restored while a mouse button (or finger) is down on the scene;
+   *  - every snapshot remembers how many times the user had orbited when it was taken, and
+   *    the camera of a snapshot older than the latest orbit is never applied.
+   *
+   * A click that leaves the camera where it was is not an orbit, so views pinned before a
+   * click (or a double click, which Plotly answers by resetting the camera) stay valid.
+   * ------------------------------------------------------------------------------------- */
+
+  function liveSceneCamera(gd) {
+    try {
+      var sc = gd && gd._fullLayout && gd._fullLayout.scene && gd._fullLayout.scene._scene;
+      if (sc && typeof sc.getCamera === "function") return normalizeSceneCamera(sc.getCamera());
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  /** Start noting orbit / zoom input on ``gd`` (safe to call repeatedly). */
+  function trackUserInput(gd) {
+    if (!gd || gd._cryoSceneInputTracked || typeof gd.addEventListener !== "function") return;
+    gd._cryoSceneInputTracked = true;
+    gd._cryoSceneOrbitGen = gd._cryoSceneOrbitGen || 0;
+    gd._cryoSceneDragging = false;
+    var cameraAtPress = null;
+    gd.addEventListener("pointerdown", function() {
+      gd._cryoSceneDragging = true;
+      cameraAtPress = liveSceneCamera(gd);
+    }, true);
+    function endDrag() {
+      if (!gd._cryoSceneDragging) return;
+      gd._cryoSceneDragging = false;
+      var cameraNow = liveSceneCamera(gd);
+      if (cameraAtPress && cameraNow && !camerasMatch(cameraAtPress, cameraNow)) {
+        gd._cryoSceneOrbitGen++;
+      }
+      cameraAtPress = null;
+    }
+    /* The button can be released outside the plot, so listen on the window as well. */
+    ["pointerup", "pointercancel", "mouseup", "touchend"].forEach(function(type) {
+      gd.addEventListener(type, endDrag, true);
+      if (typeof window !== "undefined") window.addEventListener(type, endDrag, true);
+    });
+    if (typeof window !== "undefined") window.addEventListener("blur", endDrag);
+    /* Scrolling zooms the scene. */
+    gd.addEventListener("wheel", function() {
+      gd._cryoSceneOrbitGen++;
+    }, { capture: true, passive: true });
+  }
+
+  function userIsDragging(gd) {
+    return !!(gd && gd._cryoSceneDragging);
+  }
+
+  /** How many times the user has orbited or zoomed ``gd``'s scene so far. */
+  function orbitGeneration(gd) {
+    return gd ? gd._cryoSceneOrbitGen || 0 : 0;
+  }
+
+  /** True when ``snap`` was taken before the user's latest orbit. */
+  function snapIsStale(gd, snap) {
+    return !!(snap && typeof snap._orbitGen === "number" && snap._orbitGen < orbitGeneration(gd));
+  }
+
+  /* ---------------------------------------------------------------------------------------
+   * Skipping relayouts that change nothing.
+   *
+   * A relayout that touches ``scene.*axis.range`` or ``scene.dragmode`` makes Plotly rebuild
+   * the whole scatter3d scene: every marker is re-triangulated and re-uploaded to the GPU
+   * (about 4 kB per point, i.e. 350 MB and a few hundred milliseconds for 84k points). The
+   * view-pinning code below re-applies the same camera and ranges many times after each
+   * redraw to win races against late layout changes, so nearly all of those rebuilds were
+   * for values the scene already had. Each patch is therefore pruned against the live scene
+   * first; what is left is applied as before.
+   * ------------------------------------------------------------------------------------- */
+
+  function numbersClose(a, b) {
+    a = +a;
+    b = +b;
+    if (!isFinite(a) || !isFinite(b)) return false;
+    return Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
+  }
+
+  function vectorsClose(a, b) {
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    return numbersClose(a.x, b.x) && numbersClose(a.y, b.y) && numbersClose(a.z, b.z);
+  }
+
+  /** Same ``eye``, ``up`` and ``center`` (and projection, when both name one). */
+  function camerasMatch(a, b) {
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    if (!vectorsClose(a.eye, b.eye) || !vectorsClose(a.up, b.up) || !vectorsClose(a.center, b.center)) {
+      return false;
+    }
+    var pa = a.projection && a.projection.type;
+    var pb = b.projection && b.projection.type;
+    return !(pa && pb && pa !== pb);
+  }
+
+  function rangesMatch(a, b) {
+    return !!(a && b && a.length >= 2 && b.length >= 2 && numbersClose(a[0], b[0]) && numbersClose(a[1], b[1]));
+  }
+
+  function sceneContainers(gd) {
+    var full = null;
+    var user = null;
+    var glCamera = null;
+    try {
+      full = (gd && gd._fullLayout && gd._fullLayout.scene) || null;
+    } catch (e0) { /* ignore */ }
+    try {
+      user = (gd && gd.layout && gd.layout.scene) || null;
+    } catch (e1) { /* ignore */ }
+    try {
+      if (full && full._scene && typeof full._scene.getCamera === "function") {
+        glCamera = full._scene.getCamera();
+      }
+    } catch (e2) { /* ignore */ }
+    return { full: full, user: user, glCamera: glCamera };
+  }
+
+  /**
+   * True when the scene already shows ``camera``: on screen (the WebGL camera), in the layout
+   * Plotly computed, and in the layout the page holds — a camera kept only on screen would
+   * be lost at the next full redraw. A page layout without a camera stands for the default
+   * one, which is then what the computed layout holds.
+   */
+  function sceneAlreadyHasCamera(gd, camera) {
+    var c = sceneContainers(gd);
+    if (!c.full || !c.glCamera || !c.full.camera) return false;
+    if (!camerasMatch(c.glCamera, camera) || !camerasMatch(c.full.camera, camera)) return false;
+    var userCamera = c.user && c.user.camera;
+    return !userCamera || camerasMatch(userCamera, camera);
+  }
+
+  /**
+   * True when axis ``axName`` is already fixed to ``range``, in the layout Plotly computed
+   * and in the one the page holds. An axis that merely autoranged to the same limits does
+   * not count: Plotly keeps an autorange result only until it next re-derives the layout
+   * (any relayout or resize), after which the axis reads back a placeholder range, so
+   * such an axis still has to be fixed (see ``pinAutorangedSceneAxes``).
+   */
+  function sceneAxisAlreadyHasRange(gd, axName, range) {
+    var c = sceneContainers(gd);
+    var ax = c.full && c.full[axName];
+    var userAx = c.user && c.user[axName];
+    return !!(
+      ax && ax.autorange === false && rangesMatch(ax.range, range)
+      && userAx && userAx.autorange === false && rangesMatch(userAx.range, range)
+    );
+  }
+
+  /**
+   * Fix the axes Plotly autoranged to the limits the scene shows, without a redraw.
+   *
+   * Plotly does not write an autorange result back to the page's layout, so the axis
+   * would be autoranged again by every full redraw and, worse, reads back a placeholder
+   * in between (see ``glSceneAxisRange``). Fixing the limits with ``Plotly.relayout``
+   * would rebuild the whole scene for limits it already shows; this records them in both
+   * layouts instead. Call it once the draw that autoranged has completed. Returns the
+   * names of the axes that were fixed.
+   */
+  function pinAutorangedSceneAxes(gd) {
+    var pinned = [];
+    var c = sceneContainers(gd);
+    if (!c.full || !gd || !gd.layout) return pinned;
+    ["xaxis", "yaxis", "zaxis"].forEach(function(axName) {
+      var ax = c.full[axName];
+      if (!ax || ax.autorange === false) return;
+      var r = glSceneAxisRange(c.full, AXIS_INDEX[axName]);
+      if (!r) return;
+      if (!gd.layout.scene || typeof gd.layout.scene !== "object") gd.layout.scene = {};
+      var userAx = gd.layout.scene[axName];
+      if (!userAx || typeof userAx !== "object") {
+        userAx = gd.layout.scene[axName] = {};
+      }
+      userAx.range = [r[0], r[1]];
+      userAx.autorange = false;
+      ax.range = [r[0], r[1]];
+      ax.autorange = false;
+      pinned.push(axName);
+    });
+    return pinned;
+  }
+
+  function sceneHasNoSelectionToClear(gd) {
+    var c = sceneContainers(gd);
+    if (!c.full || c.full.dragmode !== "orbit") return false;
+    if (c.user && c.user.dragmode !== undefined && c.user.dragmode !== "orbit") return false;
+    var userSel = gd.layout && gd.layout.selections;
+    var fullSel = gd._fullLayout && gd._fullLayout.selections;
+    return !(userSel && userSel.length) && !(fullSel && fullSel.length);
+  }
+
+  /**
+   * Remove from a scene relayout ``patch`` every entry the live scene already satisfies.
+   * Returns a new object; an empty one means the relayout can be skipped altogether.
+   */
+  function pruneSceneRelayoutPatch(gd, patch) {
+    var out = {};
+    if (!patch || typeof patch !== "object") return out;
+    Object.keys(patch).forEach(function(k) {
+      out[k] = patch[k];
+    });
+    if (!gd || !gd._fullLayout || !gd._fullLayout.scene) return out;
+    try {
+      if (out["scene.camera"] && sceneAlreadyHasCamera(gd, out["scene.camera"])) {
+        delete out["scene.camera"];
+      }
+      ["xaxis", "yaxis", "zaxis"].forEach(function(axName) {
+        var rk = "scene." + axName + ".range";
+        var ak = "scene." + axName + ".autorange";
+        if (out[rk] && out[ak] === false && sceneAxisAlreadyHasRange(gd, axName, out[rk])) {
+          delete out[rk];
+          delete out[ak];
+        }
+      });
+      var selectionOnly = out["scene.dragmode"] === "orbit"
+        && Array.isArray(out.selections)
+        && !out.selections.length;
+      if (selectionOnly && sceneHasNoSelectionToClear(gd)) {
+        delete out["scene.dragmode"];
+        delete out.selections;
+      }
+    } catch (ePrune) {
+      return patch;
+    }
+    return out;
+  }
+
+  /** ``Plotly.relayout`` of the part of ``patch`` that changes something (resolves at once if none). */
+  function relayoutSceneIfNeeded(gd, patch) {
+    if (typeof Plotly === "undefined" || !Plotly.relayout) return Promise.resolve();
+    var needed = pruneSceneRelayoutPatch(gd, patch);
+    if (!Object.keys(needed).length) return Promise.resolve();
+    var p = Plotly.relayout(gd, needed);
+    return p && typeof p.then === "function" ? p.catch(function() {}) : Promise.resolve();
+  }
+
   function restore(gd, snap) {
     if (!snap || typeof Plotly === "undefined" || !Plotly.relayout) {
       return Promise.resolve();
     }
-    var patch = sceneRelayoutPatchFromSnap(snap);
+    trackUserInput(gd);
+    if (userIsDragging(gd)) return Promise.resolve();
+    var patch = pruneSceneRelayoutPatch(gd, sceneRelayoutPatchFromSnap(snap));
+    if (snapIsStale(gd, snap)) delete patch["scene.camera"];
     if (!Object.keys(patch).length) return Promise.resolve();
     return Plotly.relayout(gd, patch).catch(function() {});
   }
@@ -208,7 +515,9 @@
     if (!snap || typeof Plotly === "undefined" || !Plotly.relayout) {
       return Promise.resolve();
     }
-    var patch = sceneRelayoutPatchCameraOnly(snap);
+    trackUserInput(gd);
+    if (userIsDragging(gd) || snapIsStale(gd, snap)) return Promise.resolve();
+    var patch = pruneSceneRelayoutPatch(gd, sceneRelayoutPatchCameraOnly(snap));
     if (!Object.keys(patch).length) return Promise.resolve();
     beginRestore(gd);
     var p = Plotly.relayout(gd, patch).catch(function() {});
@@ -226,44 +535,13 @@
     return Promise.resolve();
   }
 
-  function scheduleRestore(gd, snap, onDone) {
-    requestAnimationFrame(function() {
-      var p = restore(gd, snap);
-      var chain = p && typeof p.then === "function" ? p.catch(function() {}) : Promise.resolve();
-      chain.then(function() {
-        requestAnimationFrame(function() {
-          var p2 = restore(gd, snap);
-          var chain2 = p2 && typeof p2.then === "function" ? p2.catch(function() {}) : Promise.resolve();
-          chain2.then(function() {
-            if (typeof onDone === "function") {
-              try {
-                onDone();
-              } catch (eDone) { /* ignore */ }
-            }
-          });
-        });
-      });
-    });
-  }
-
-  function scheduleRestoreCameraOnly(gd, snap, onDone) {
-    requestAnimationFrame(function() {
-      var p = restoreCameraOnly(gd, snap);
-      var chain = p && typeof p.then === "function" ? p.catch(function() {}) : Promise.resolve();
-      chain.then(function() {
-        requestAnimationFrame(function() {
-          var p2 = restoreCameraOnly(gd, snap);
-          var chain2 = p2 && typeof p2.then === "function" ? p2.catch(function() {}) : Promise.resolve();
-          chain2.then(function() {
-            if (typeof onDone === "function") {
-              try {
-                onDone();
-              } catch (eDone) { /* ignore */ }
-            }
-          });
-        });
-      });
-    });
+  /**
+   * ``restoreFn(gd, snap)`` for one step of a restore sequence that started when the user
+   * had orbited ``gen0`` times: a no-op once the user has orbited again.
+   */
+  function restoreStepUnlessUserMoved(restoreFn, gd, snap, gen0) {
+    if (orbitGeneration(gd) !== gen0) return Promise.resolve();
+    return restoreFn(gd, snap);
   }
 
   /**
@@ -293,21 +571,23 @@
         } catch (eDone2) { /* ignore */ }
       }
     }
+    trackUserInput(gd);
+    var gen0 = orbitGeneration(gd);
     function chainRestore(ms) {
       return new Promise(function(res) {
         setTimeout(function() {
-          var p = restorePinnedView(gd, pin);
+          var p = restoreStepUnlessUserMoved(restorePinnedView, gd, pin, gen0);
           var c = p && typeof p.then === "function" ? p.catch(function() {}) : Promise.resolve();
           c.then(res);
         }, ms);
       });
     }
     requestAnimationFrame(function() {
-      var p0 = restorePinnedView(gd, pin);
+      var p0 = restoreStepUnlessUserMoved(restorePinnedView, gd, pin, gen0);
       var c0 = p0 && typeof p0.then === "function" ? p0.catch(function() {}) : Promise.resolve();
       c0.then(function() {
         requestAnimationFrame(function() {
-          var p1 = restorePinnedView(gd, pin);
+          var p1 = restoreStepUnlessUserMoved(restorePinnedView, gd, pin, gen0);
           var c1 = p1 && typeof p1.then === "function" ? p1.catch(function() {}) : Promise.resolve();
           c1.then(function() {
             chainRestore(0)
@@ -376,6 +656,13 @@
         ? sceneRelayoutPatchFromSnap(pinSnap)
         : sceneRelayoutPatchCameraOnly(pinSnap);
       var layoutPatch = Object.assign(viewPatch, disableSceneSelectionRelayoutPatch());
+      /* The pin dates from before the figure was requested. If the user has orbited
+         in the meantime, redraw with the view on screen instead of jerking it back. */
+      trackUserInput(gd);
+      if (userIsDragging(gd) || snapIsStale(gd, pin)) {
+        var liveCamera = resolveCameraFromGd(gd);
+        if (liveCamera) layoutPatch["scene.camera"] = liveCamera;
+      }
       beginRestore(gd);
       var pUpd = Plotly.update(gd, upd, layoutPatch, [0]);
       var chain = pUpd && typeof pUpd.then === "function" ? pUpd.catch(function() {}) : Promise.resolve();
@@ -577,8 +864,6 @@
     sceneRelayoutPatchCameraOnly: sceneRelayoutPatchCameraOnly,
     restore: restore,
     restoreCameraOnly: restoreCameraOnly,
-    scheduleRestore: scheduleRestore,
-    scheduleRestoreCameraOnly: scheduleRestoreCameraOnly,
     scheduleEnforceCamera: scheduleEnforceCamera,
     cloneSnap: cloneSnap,
     layoutPatchWithoutScene: layoutPatchWithoutScene,
@@ -593,5 +878,15 @@
     relayoutCameraAndAxisPatch: relayoutCameraAndAxisPatch,
     relayoutPreserveViewPatch: relayoutPreserveViewPatch,
     disableSceneSelectionRelayoutPatch: disableSceneSelectionRelayoutPatch,
+    camerasMatch: camerasMatch,
+    glSceneAxisRange: glSceneAxisRange,
+    sceneContextLost: sceneContextLost,
+    pinAutorangedSceneAxes: pinAutorangedSceneAxes,
+    pruneSceneRelayoutPatch: pruneSceneRelayoutPatch,
+    relayoutSceneIfNeeded: relayoutSceneIfNeeded,
+    cameraOnlySnap: cameraOnlySnap,
+    trackUserInput: trackUserInput,
+    userIsDragging: userIsDragging,
+    snapIsStale: snapIsStale,
   };
 })(typeof window !== "undefined" ? window : globalThis);

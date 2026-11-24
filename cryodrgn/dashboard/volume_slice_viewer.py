@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import threading
@@ -28,8 +29,10 @@ from cryodrgn.dashboard.chimerax_animation import (
 )
 from cryodrgn.dashboard.particle_explorer import (
     DEFAULT_CHIMERAX_PARALLEL,
+    _config_yaml_path,
     _decode_z_values_to_vol_paths,
 )
+from cryodrgn.dashboard.tempdirs import make_tempdir, session_root
 from cryodrgn.mrcfile import parse_mrc
 from cryodrgn import analysis as cryo_analysis
 
@@ -119,7 +122,7 @@ def _decode_volume_array(exp: DashboardExperiment, row: int) -> np.ndarray:
     n_df = len(exp.plot_df)
     if row < 0 or row >= n_df:
         raise ValueError("Row index out of range.")
-    mrc_dir = tempfile.mkdtemp(prefix="cryodrgn_vslice_mrc_")
+    mrc_dir = make_tempdir(prefix="cryodrgn_vslice_mrc_")
     try:
         zsel = exp.z[np.asarray([row], dtype=int)]
         paths = _decode_z_values_to_vol_paths(exp, zsel, mrc_dir)
@@ -137,11 +140,31 @@ def volume_array_b64(vol: np.ndarray) -> str:
     return base64.standard_b64encode(vol.tobytes()).decode("ascii")
 
 
+def _box_average_bins(src_d: int, target_d: int) -> tuple[np.ndarray, np.ndarray]:
+    """Source index range ``[lo, hi)`` averaged into each target voxel along one axis.
+
+    For a non-integer ``src_d / target_d`` neighbouring ranges overlap by a voxel;
+    this is the same rule ``volume_3d_utils.js`` uses in the browser.
+    """
+    scale = src_d / target_d
+    idx = np.arange(target_d)
+    lo = np.floor(idx * scale).astype(np.int64)
+    hi = np.minimum(src_d, np.ceil((idx + 1) * scale).astype(np.int64))
+    return lo, hi
+
+
 def downsample_volume_box_average(
     vol: np.ndarray,
     target_d: int | None = None,
 ) -> np.ndarray:
-    """Box-average downsample to ``target_d``³ (matches ``volume_3d_utils.js``)."""
+    """Box-average downsample to ``target_d``³ (matches ``volume_3d_utils.js``).
+
+    Each output voxel is the mean of a block of source voxels, and the block is a
+    product of one index range per axis. The sums are therefore taken axis by
+    axis with array operations (one x-slab at a time, so the extra memory is a
+    single 2-D plane) instead of visiting the ``target_d``³ blocks one at a time
+    in Python, which took seconds per volume for boxes above 128 px.
+    """
     vol = np.asarray(vol, dtype=np.float32)
     src_d = int(vol.shape[0])
     if target_d is None:
@@ -151,19 +174,22 @@ def downsample_volume_box_average(
         return vol
     if target_d < 1:
         raise ValueError("target_d must be positive.")
-    scale = src_d / target_d
-    out = np.zeros((target_d, target_d, target_d), dtype=np.float32)
-    for iz in range(target_d):
-        z0 = int(np.floor(iz * scale))
-        z1 = int(min(src_d, np.ceil((iz + 1) * scale)))
-        for iy in range(target_d):
-            y0 = int(np.floor(iy * scale))
-            y1 = int(min(src_d, np.ceil((iy + 1) * scale)))
-            for ix in range(target_d):
-                x0 = int(np.floor(ix * scale))
-                x1 = int(min(src_d, np.ceil((ix + 1) * scale)))
-                block = vol[x0:x1, y0:y1, z0:z1]
-                out[ix, iy, iz] = float(block.mean()) if block.size else 0.0
+
+    lo, hi = _box_average_bins(src_d, target_d)
+    n_per_bin = (hi - lo).astype(np.float64)
+    # ``np.add.reduceat`` over the interleaved bounds lo0, hi0, lo1, hi1, ... gives
+    # the sum over [lo_i, hi_i) at every even position, also when ranges overlap.
+    # One row / column of zero padding keeps ``hi == src_d`` a valid index.
+    bounds = np.empty(2 * target_d, dtype=np.intp)
+    bounds[0::2] = lo
+    bounds[1::2] = hi
+    plane = np.zeros((src_d + 1, src_d + 1), dtype=np.float64)
+    out = np.empty((target_d, target_d, target_d), dtype=np.float32)
+    for ix in range(target_d):
+        plane[:src_d, :src_d] = vol[lo[ix] : hi[ix]].sum(axis=0, dtype=np.float64)
+        over_y = np.add.reduceat(plane, bounds, axis=0)[0::2]
+        block_sums = np.add.reduceat(over_y, bounds, axis=1)[:, 0::2]
+        out[ix] = block_sums / (n_per_bin[ix] * np.outer(n_per_bin, n_per_bin))
     return out
 
 
@@ -281,21 +307,41 @@ def discover_analyze_volume_catalog(exp: DashboardExperiment) -> list[dict]:
         pc_num = int(pc_name[2:])
         pc_dir = os.path.join(anlz, pc_name)
         paths = _sorted_vol_mrc_paths(pc_dir)
-        if not paths:
+        if paths:
+            vol_indices = [vi for vi, _ in paths]
+            vol_start = min(vol_indices)
+            for vol_index, path in paths:
+                sample_idx = vol_index - vol_start
+                catalog.append(
+                    {
+                        "id": f"pc{pc_num}:{sample_idx}",
+                        "kind": "pc",
+                        "title": f"PC{pc_num} sample {sample_idx + 1}/{len(paths)}",
+                        "pc": pc_num,
+                        "sample_index": int(sample_idx),
+                        "vol_index": int(vol_index),
+                        "path": path,
+                        "has_volume": True,
+                    }
+                )
             continue
-        vol_indices = [vi for vi, _ in paths]
-        vol_start = min(vol_indices)
-        for vol_index, path in paths:
-            sample_idx = vol_index - vol_start
+        # ``cryodrgn analyze`` always writes ``z_values.txt``. The ``vol_*.mrc``
+        # files are optional (never generated, or deleted to save space). The
+        # trajectory creator still opens on that latent path.
+        z_pc = _load_pc_trajectory_z_values(pc_dir)
+        if z_pc is None:
+            continue
+        n_samples = int(z_pc.shape[0])
+        for sample_idx in range(n_samples):
             catalog.append(
                 {
                     "id": f"pc{pc_num}:{sample_idx}",
                     "kind": "pc",
-                    "title": f"PC{pc_num} sample {sample_idx + 1}/{len(paths)}",
+                    "title": f"PC{pc_num} sample {sample_idx + 1}/{n_samples}",
                     "pc": pc_num,
                     "sample_index": int(sample_idx),
-                    "vol_index": int(vol_index),
-                    "path": path,
+                    "vol_index": int(sample_idx),
+                    "has_volume": False,
                 }
             )
     with _ANALYZE_VOL_CACHE_LOCK:
@@ -564,80 +610,6 @@ def kmeans_volume_ids_for_anchor_indices(
     return vol_ids
 
 
-def analyze_volume_marker_index(
-    exp: DashboardExperiment,
-    xcol: str,
-    ycol: str,
-    allowed_vol_ids: set[str] | frozenset[str] | None = None,
-) -> tuple[np.ndarray, list[str], list[int]]:
-    """Scatter coordinates, catalog ids, and plot rows for analyze volume markers."""
-    markers = enrich_analyze_volume_markers_plot_xy(
-        exp, discover_analyze_volume_markers(exp), xcol, ycol
-    )
-    xy_parts: list[np.ndarray] = []
-    vol_ids: list[str] = []
-    plot_rows: list[int] = []
-    for marker in markers:
-        vol_id = str(marker["vol_id"])
-        if allowed_vol_ids is not None and vol_id not in allowed_vol_ids:
-            continue
-        xy = marker.get("xy")
-        if (
-            not isinstance(xy, (list, tuple))
-            or len(xy) != 2
-            or not np.all(np.isfinite(np.asarray(xy, dtype=np.float64)))
-        ):
-            continue
-        plot_row = marker.get("plot_row")
-        # Free PC latent points may lack a particle row; keep index alignment with
-        # a non-negative sentinel only when a real row exists.
-        if plot_row is None:
-            continue
-        ri = int(plot_row)
-        xy_parts.append(np.asarray(xy, dtype=np.float64))
-        vol_ids.append(vol_id)
-        plot_rows.append(ri)
-    if not xy_parts:
-        raise ValueError(
-            "No analyze volume markers with plot coordinates for the current axes."
-        )
-    return np.vstack(xy_parts), vol_ids, plot_rows
-
-
-def snap_xy_to_analyze_volume_markers(
-    exp: DashboardExperiment,
-    xy_pts: np.ndarray,
-    xcol: str,
-    ycol: str,
-    allowed_vol_ids: set[str] | frozenset[str] | None = None,
-) -> tuple[list[int], np.ndarray, list[str]]:
-    """Nearest analyze-volume marker for each ``(x, y)`` query in plot space."""
-    marker_xy, vol_ids, plot_rows = analyze_volume_marker_index(
-        exp, xcol, ycol, allowed_vol_ids=allowed_vol_ids
-    )
-    xy_pts = np.atleast_2d(np.asarray(xy_pts, dtype=np.float64))
-    diff = xy_pts[:, None, :] - marker_xy[None, :, :]
-    dist2 = np.sum(diff * diff, axis=2)
-    nearest = np.argmin(dist2, axis=1)
-    out_rows = [plot_rows[int(i)] for i in nearest]
-    out_xy = marker_xy[nearest]
-    out_vols = [vol_ids[int(i)] for i in nearest]
-    return out_rows, out_xy, out_vols
-
-
-def analyze_volume_ids_for_plot_rows(
-    exp: DashboardExperiment, plot_rows: list[int]
-) -> list[str | None]:
-    """Map plot rows to catalog volume ids where each row is an analyze marker."""
-    markers = discover_analyze_volume_markers(exp)
-    row_to_vol: dict[int, str] = {}
-    for marker in markers:
-        plot_row = marker.get("plot_row")
-        if plot_row is not None:
-            row_to_vol[int(plot_row)] = str(marker["vol_id"])
-    return [row_to_vol.get(int(row)) for row in plot_rows]
-
-
 def _catalog_public(catalog: list[dict]) -> list[dict]:
     return [{k: v for k, v in entry.items() if k != "path"} for entry in catalog]
 
@@ -696,6 +668,47 @@ def _catalog_entry_by_id(catalog: list[dict], vol_id: str) -> dict | None:
     return None
 
 
+def analyze_pc1_volume_status(exp: DashboardExperiment) -> dict:
+    """Whether ``analyze.{epoch}/pc1`` holds the volumes the trajectory creator opens on.
+
+    The default trajectory is the PC1 traversal in ``z_values.txt``, whether or not
+    ``vol_NNN.mrc`` is on disk. Missing volumes (never generated, or deleted to save
+    space) leave that path in place; ``restore_command`` rebuilds the files from the
+    run's weights, under the same names.
+    """
+    pc1_dir = os.path.join(exp.analyze_dir, "pc1")
+    z_file = os.path.join(pc1_dir, "z_values.txt")
+    status = {
+        "dir": os.path.relpath(pc1_dir, exp.workdir),
+        "has_z_values": os.path.isfile(z_file),
+        "n_volumes": len(_sorted_vol_mrc_paths(pc1_dir)),
+    }
+    if status["n_volumes"] == 0 and status["has_z_values"]:
+        weights = os.path.join(exp.workdir, f"weights.{int(exp.epoch)}.pkl")
+        try:
+            config = _config_yaml_path(exp.workdir)
+        except FileNotFoundError:
+            config = None
+        if os.path.isfile(weights) and config is not None:
+            # Run from the output folder: one absolute path keeps the command short.
+            rel = lambda p: os.path.relpath(p, exp.workdir)  # noqa: E731
+            status[
+                "restore_command"
+            ] = f"cd {shlex.quote(exp.workdir)} && cryodrgn eval_vol " + " ".join(
+                shlex.quote(a)
+                for a in (
+                    rel(weights),
+                    "-c",
+                    rel(config),
+                    "--zfile",
+                    rel(z_file),
+                    "-o",
+                    rel(pc1_dir),
+                )
+            )
+    return status
+
+
 def analyze_volumes_catalog_payload(
     exp: DashboardExperiment,
     *,
@@ -726,6 +739,7 @@ def analyze_volumes_catalog_payload(
         "default_vol_id": default_analyze_volume_id(catalog_public),
         "markers": markers,
         "D": None,
+        "pc1_volumes": analyze_pc1_volume_status(exp),
     }
     with _ANALYZE_VOL_CACHE_LOCK:
         _ANALYZE_VOL_CACHE[cache_key] = {"payload": payload, "t0": time.monotonic()}
@@ -772,6 +786,8 @@ def analyze_volume_by_id_payload(
     entry = _catalog_entry_by_id(catalog, vol_id)
     if entry is None:
         raise ValueError(f"Unknown analyze volume id: {vol_id}")
+    if _catalog_mrc_path(entry) is None:
+        raise ValueError(f"No volume file for analyze id: {vol_id}")
 
     _, vol_payload = _load_catalog_volume(entry, exp, target_d=target_d)
     meta = next(e for e in _catalog_public(catalog) if e["id"] == vol_id)
@@ -804,7 +820,7 @@ def analyze_volumes_batch_payload(
     entries = []
     for vol_id in vol_ids:
         entry = by_id.get(str(vol_id))
-        if entry is not None:
+        if entry is not None and _catalog_mrc_path(entry) is not None:
             entries.append(entry)
     volumes = _load_catalog_volumes_parallel(
         entries, exp=exp, n_cpus=n_cpus, target_d=target_d
@@ -873,6 +889,8 @@ def analyze_volumes_chimerax_batch_payload(
         entry = by_id.get(str(vol_id))
         if entry is None:
             raise ValueError(f"Unknown analyze volume id: {vol_id}")
+        if _catalog_mrc_path(entry) is None:
+            raise ValueError(f"No volume file for analyze id: {vol_id}")
         entries.append(entry)
     if not entries:
         raise ValueError("ids must be a non-empty list of volume ids.")
@@ -899,7 +917,9 @@ def analyze_volumes_chimerax_batch_payload(
     )
     for attempt_idx, (attempt_vm, attempt_turns) in enumerate(attempts):
         view_matrix_text: str | None = None
-        with tempfile.TemporaryDirectory(prefix="cryodrgn_analyze_cx_png_") as png_dir:
+        with tempfile.TemporaryDirectory(
+            prefix="cryodrgn_analyze_cx_png_", dir=session_root()
+        ) as png_dir:
             views = [
                 LandscapeStaticView(
                     mrc_path=entry["path"],
@@ -944,6 +964,14 @@ def analyze_volumes_chimerax_batch_payload(
     raise ValueError(last_blank_err)
 
 
+def _catalog_mrc_path(entry: dict) -> str | None:
+    """Return a catalog entry's ``vol_*.mrc`` path when that file is on disk."""
+    path = entry.get("path")
+    if isinstance(path, str) and path and os.path.isfile(path):
+        return path
+    return None
+
+
 def _load_catalog_volume(
     entry: dict,
     exp: DashboardExperiment,
@@ -951,7 +979,10 @@ def _load_catalog_volume(
     target_d: int | None = None,
 ) -> tuple[str, dict]:
     """Load one analyze ``.mrc`` volume (module-level for process pools)."""
-    vol, _ = parse_mrc(entry["path"])
+    path = _catalog_mrc_path(entry)
+    if path is None:
+        raise ValueError(f"No volume file for analyze id: {entry.get('id')}")
+    vol, _ = parse_mrc(path)
     vol = apply_reconstruction_window(np.asarray(vol, dtype=np.float32), exp)
     return entry["id"], vtk_transfer_volume_payload(vol, target_d=target_d)
 

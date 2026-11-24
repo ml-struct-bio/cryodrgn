@@ -99,6 +99,84 @@ class TestVolumeSliceViewerPure:
         assert masked[8, 8, 8] == pytest.approx(1.0)
 
 
+def _box_average_per_block_loop(vol: np.ndarray, target_d: int) -> np.ndarray:
+    """The per-block loop shipped up to v4.3.2, kept as the specification."""
+    vol = np.asarray(vol, dtype=np.float32)
+    src_d = int(vol.shape[0])
+    scale = src_d / target_d
+    out = np.zeros((target_d, target_d, target_d), dtype=np.float32)
+    for iz in range(target_d):
+        z0 = int(np.floor(iz * scale))
+        z1 = int(min(src_d, np.ceil((iz + 1) * scale)))
+        for iy in range(target_d):
+            y0 = int(np.floor(iy * scale))
+            y1 = int(min(src_d, np.ceil((iy + 1) * scale)))
+            for ix in range(target_d):
+                x0 = int(np.floor(ix * scale))
+                x1 = int(min(src_d, np.ceil((ix + 1) * scale)))
+                block = vol[x0:x1, y0:y1, z0:z1]
+                out[ix, iy, iz] = float(block.mean()) if block.size else 0.0
+    return out
+
+
+class TestDownsampleVolumeBoxAverage:
+    """The array-based downsample must reproduce the per-block loop it replaced."""
+
+    @pytest.mark.parametrize(
+        "src_d,target_d",
+        [
+            # Integer ratios, non-integer ratios (neighbouring blocks overlap by a
+            # voxel), a prime source size, and target sizes above the source size.
+            (16, 8),
+            (17, 8),
+            (30, 8),
+            (33, 16),
+            (21, 5),
+            (9, 4),
+            (5, 3),
+            (40, 13),
+            (8, 16),
+            (3, 7),
+        ],
+    )
+    def test_matches_the_per_block_loop(self, src_d: int, target_d: int) -> None:
+        rng = np.random.default_rng(100 * src_d + target_d)
+        vol = rng.standard_normal((src_d, src_d, src_d)).astype(np.float32)
+        got = downsample_volume_box_average(vol, target_d=target_d)
+        want = _box_average_per_block_loop(vol, target_d)
+        assert got.shape == (target_d, target_d, target_d)
+        assert got.dtype == np.float32
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-6)
+
+    @pytest.mark.parametrize("factor", [2, 3, 4])
+    def test_integer_ratio_recovers_a_tiled_map_exactly(self, factor: int) -> None:
+        rng = np.random.default_rng(factor)
+        small = rng.integers(-50, 50, size=(6, 6, 6)).astype(np.float32)
+        big = np.kron(small, np.ones((factor, factor, factor), dtype=np.float32))
+        np.testing.assert_array_equal(
+            downsample_volume_box_average(big, target_d=6), small
+        )
+
+    @pytest.mark.parametrize("src_d,target_d", [(17, 8), (30, 8), (21, 5)])
+    def test_constant_volume_stays_constant(self, src_d: int, target_d: int) -> None:
+        vol = np.full((src_d, src_d, src_d), 0.3, dtype=np.float32)
+        out = downsample_volume_box_average(vol, target_d=target_d)
+        np.testing.assert_array_equal(out, np.float32(0.3))
+
+    def test_source_is_left_untouched(self) -> None:
+        rng = np.random.default_rng(7)
+        vol = rng.standard_normal((17, 17, 17)).astype(np.float32)
+        before = vol.copy()
+        downsample_volume_box_average(vol, target_d=8)
+        np.testing.assert_array_equal(vol, before)
+
+    def test_non_positive_target_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="positive"):
+            downsample_volume_box_average(
+                np.zeros((4, 4, 4), dtype=np.float32), target_d=0
+            )
+
+
 class TestVolumeSliceViewerRoutes:
     def test_catalog_markers_default_id_and_apis(self, flask_client) -> None:
         """Catalog, markers, default_vol_id, and fast-catalog via HTTP."""
@@ -763,6 +841,19 @@ class TestTrajectoryVolumeBrowserSmoke:
         assert chrome["pad_visible"] and chrome["pan_up"]
         assert chrome["dock_hidden"], "pop-out button should be hidden in VTK 3D mode"
 
+        # Without a working WebGL context the VTK view draws nothing, the drag below
+        # changes no camera and no ChimeraX request follows: say so now rather than
+        # after the wait for that request (it used to cost a minute, then skip).
+        from tests.conftest import (
+            dashboard_webgl_report,
+            skip_or_fail_without_vtk_render,
+        )
+
+        if not dashboard_webgl_report(playwright_page).get("rasterised"):
+            skip_or_fail_without_vtk_render(
+                playwright_page, "VTK cannot draw, so a drag cannot sync ChimeraX"
+            )
+
         # trajVolDisplay is scoped inside the page script; orbit via VTK drag instead.
         vtk_box = playwright_page.locator("#vslice-vtk-container").bounding_box()
         assert vtk_box and vtk_box["width"] > 10 and vtk_box["height"] > 10
@@ -780,7 +871,8 @@ class TestTrajectoryVolumeBrowserSmoke:
             "chimerax",
             timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
         )
-        deadline = time.time() + 60.0
+        # With WebGL the request follows the switch within a second or two.
+        deadline = time.time() + 15.0
         while time.time() < deadline and len(captured) <= before_n:
             playwright_page.wait_for_timeout(250)
         synced = len(captured) > before_n
@@ -827,8 +919,6 @@ class TestTrajectoryVolumeBrowserSmoke:
             timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
         )
         if not synced:
-            from tests.conftest import skip_or_fail_without_vtk_render
-
             skip_or_fail_without_vtk_render(
                 playwright_page, "VTK drag did not produce a ChimeraX view sync"
             )

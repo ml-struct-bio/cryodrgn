@@ -109,6 +109,36 @@ class TestDashboardExperiment:
         assert "UMAP1" not in e.plot_df.columns
         assert "z0" in e.plot_df.columns
 
+    def test_tilt_vae_load_skips_parsing_the_star_file(
+        self,
+        dashboard_workdir: str,
+        tmp_path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Tilt-series VAE runs infer particle ids from ``z``, not the ``.star``."""
+        import shutil
+        import yaml
+
+        from cryodrgn.dataset import TiltSeriesData
+
+        workdir = tmp_path / "cryo_out"
+        shutil.copytree(dashboard_workdir, workdir)
+        cfg_path = workdir / "config.yaml"
+        with open(cfg_path) as fh:
+            cfg = yaml.safe_load(fh)
+        data_dir = os.path.join(os.path.dirname(__file__), "data")
+        cfg["model_args"]["encode_mode"] = "tilt"
+        cfg["dataset_args"]["particles"] = os.path.join(data_dir, "sta_testing.star")
+        with open(cfg_path, "w") as fh:
+            yaml.safe_dump(cfg, fh)
+
+        def _fail_parse(_path: str):
+            raise AssertionError("parse_particle_tilt should not run on dashboard load")
+
+        monkeypatch.setattr(TiltSeriesData, "parse_particle_tilt", _fail_parse)
+        e = load_experiment(str(workdir))
+        np.testing.assert_array_equal(e.all_indices, np.arange(e.z.shape[0]))
+
 
 class TestLegacyRedirects:
     """Old bookmark URLs should still land on the right shell."""

@@ -17,7 +17,7 @@ import yaml
 from scipy.spatial import transform
 
 from cryodrgn import analysis, utils
-from cryodrgn.dataset import ImageDataset, TiltSeriesData
+from cryodrgn.dataset import ImageDataset
 
 
 def list_z_epochs(workdir: str) -> list[int]:
@@ -278,8 +278,26 @@ def load_experiment(
     elif ctf_params is not None and enc_mode != "tilt":
         all_indices = np.arange(ctf_params.shape[0])
     elif enc_mode == "tilt":
-        pt, _tp = TiltSeriesData.parse_particle_tilt(imgs_fl)
-        all_indices = np.arange(len(pt))
+        # ``z`` is one row per particle; ``all_indices`` are particle ids for the
+        # explorer and selection export. Do not parse a large ``.star`` unless an
+        # old config forces the legacy ``np.arange(n)`` → ``[ind]`` pattern.
+        if indices is None:
+            all_indices = np.arange(z.shape[0], dtype=np.int64)
+        elif isinstance(indices, slice):
+            n_particles = int(indices.stop)
+            all_indices = np.arange(n_particles, dtype=np.int64)
+            if n_particles != z.shape[0]:
+                raise ValueError(
+                    f"Tilt-series z has {z.shape[0]} rows but --ind kept "
+                    f"{n_particles} particles."
+                )
+        else:
+            all_indices = np.asarray(indices, dtype=np.int64).ravel()
+            if all_indices.shape[0] != z.shape[0]:
+                raise ValueError(
+                    f"Tilt-series z has {z.shape[0]} rows but the particle "
+                    f"index list has {all_indices.shape[0]} entries."
+                )
     else:
         all_indices = np.arange(len(ImageDataset(mrcfile=imgs_fl, lazy=True)))
 
@@ -296,7 +314,7 @@ def load_experiment(
             table_indices = None
     if table_indices is not None:
         ctf_params = ctf_params[table_indices, :] if ctf_params is not None else None
-        if not tilt_abinit:
+        if not tilt_abinit and enc_mode != "tilt":
             all_indices = all_indices[table_indices]
         if "poses" in ds_args:
             rot = rot[table_indices, :, :]

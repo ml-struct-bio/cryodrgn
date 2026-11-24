@@ -425,6 +425,9 @@ def api_covariate_legend_context():
 def explorer():
     """Interactive 2-D scatter with optional particle montage and volume explorer."""
     e: DashboardExperiment = g.dashboard_exp
+    # A tilt-series run reads its tilt map here, on the first page that shows
+    # particle images, rather than when the run is loaded.
+    has_tilt_montage = e.tilt_by_particle is not None
     if not e.can_preview_particles:
         return (
             render_template(
@@ -466,6 +469,7 @@ def explorer():
         explorer_scatter_cap_from_env=_particle_explorer_scatter_cap_from_env(),
         scatter_plotted_n=scatter_plotted_n,
         particle_images_notice=e.particle_images_unavailable or "",
+        has_tilt_montage=has_tilt_montage,
         selection_export_notice=e.selection_export_unavailable or "",
     )
 
@@ -1352,6 +1356,41 @@ def api_preview_montage():
     except ValueError:
         return jsonify(error="rows must be integers"), 400
     return Response(montage_bytes(e, idxs), mimetype="image/png")
+
+
+def api_particle_tilt_image():
+    """One montage JPEG for a particle at a chosen tilt.
+
+    ``tilt`` 0 is the lowest dose. The response also reports how many tilts
+    that particle has, so the grid can disable the arrow that would step past
+    either end.
+    """
+    e: DashboardExperiment = g.dashboard_exp
+    if e.tilt_by_particle is None:
+        return jsonify(error="This run has no tilt images to choose."), 400
+    try:
+        row = int(request.args.get("row", ""))
+        tilt = int(request.args.get("tilt", "0"))
+    except ValueError:
+        return jsonify(error="row and tilt must be integers."), 400
+    n_rows = len(e.plot_df)
+    if row < 0 or row >= n_rows:
+        return jsonify(error="row is outside the particle table."), 400
+    n_tilts = e.tilt_count_for_row(row)
+    if n_tilts < 1:
+        return jsonify(error="This particle has no tilt images."), 400
+    if tilt < 0:
+        tilt = 0
+    if tilt >= n_tilts:
+        tilt = n_tilts - 1
+    images = encode_particle_batch(
+        e.particles_path,
+        e.datadir,
+        [e.image_stack_index(row, tilt)],
+        96,
+        src=e.particle_image_source(),
+    )
+    return jsonify(image=images[0], tilt=tilt, n_tilts=n_tilts)
 
 
 def api_preload_images():

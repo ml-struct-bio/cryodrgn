@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -17,7 +18,7 @@ import yaml
 from scipy.spatial import transform
 
 from cryodrgn import analysis, utils
-from cryodrgn.dataset import ImageDataset
+from cryodrgn.dataset import ImageDataset, TiltSeriesData
 
 
 def list_z_epochs(workdir: str) -> list[int]:
@@ -77,6 +78,10 @@ TILT_ABINIT_NO_PLOT_INDS_MSG = (
 )
 
 
+# ``DashboardExperiment._tilt_map`` before the star file has been read.
+_TILT_MAP_UNREAD: Any = object()
+
+
 def is_tilt_series_abinit(train_configs: dict[str, Any]) -> bool:
     """True for a tilt-series (subtomogram averaging) ``cryodrgn abinit`` run.
 
@@ -110,6 +115,18 @@ class DashboardExperiment:
     z: np.ndarray
     # Tilt-series ab initio run: rows are particles, images are per tilt.
     tilt_abinit: bool = False
+    # Reads the tilt map of a tilt-series run from its star file. Parsing a large
+    # star file is slow, so loading a run only stores how to do it:
+    # ``tilt_by_particle`` calls this once, when a page first needs an image.
+    tilt_map_loader: Callable[[], list[np.ndarray] | None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _tilt_map: Any = field(
+        default=_TILT_MAP_UNREAD, init=False, repr=False, compare=False
+    )
+    _tilt_map_lock: Any = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
     _image_source: object | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -139,8 +156,33 @@ class DashboardExperiment:
         return out
 
     @property
+    def tilt_by_particle(self) -> list[np.ndarray] | None:
+        """Per particle id, star-file image indices, lowest dose first.
+
+        ``None`` when this run is not a tilt series or its tilt groups do not
+        match the plotted particles. The first call reads the star file.
+        """
+        if self._tilt_map is _TILT_MAP_UNREAD:
+            with self._tilt_map_lock:
+                if self._tilt_map is _TILT_MAP_UNREAD:
+                    loader = self.tilt_map_loader
+                    self._tilt_map = loader() if loader is not None else None
+        return self._tilt_map
+
+    @property
     def can_preview_particles(self) -> bool:
-        return self.enc_mode != "tilt"
+        """Whether the pages that show particle images are offered for this run.
+
+        A tilt-series VAE run needs its tilt map for that. Every page asks this,
+        so it must not be what reads the star file: until the map has been read
+        the answer is whether there is one to read, afterwards whether it was
+        usable. ``particle_images_unavailable`` reads the map and is exact.
+        """
+        if self.enc_mode != "tilt":
+            return True
+        if self._tilt_map is _TILT_MAP_UNREAD:
+            return self.tilt_map_loader is not None
+        return self._tilt_map is not None
 
     @property
     def particle_images_unavailable(self) -> str | None:
@@ -148,13 +190,37 @@ class DashboardExperiment:
 
         For a tilt-series ab initio run, row ``i`` of the table is particle ``i``
         but image ``i`` of the stack is a tilt image of some other particle, so
-        showing it would be wrong rather than merely unhelpful.
+        showing it would be wrong rather than merely unhelpful. A parsed tilt
+        map removes that refusal: the montage then uses the lowest-dose tilt.
         """
+        if self.tilt_by_particle is not None:
+            return None
         if self.enc_mode == "tilt":
             return TILT_NO_THUMBNAILS_MSG
         if self.tilt_abinit:
             return TILT_ABINIT_NO_IMAGES_MSG
         return None
+
+    def image_stack_index(self, row_index: int, tilt: int = 0) -> int:
+        """Stack index for plot row ``row_index``.
+
+        Without a tilt map this is the dataset index. With one, ``tilt`` 0 is
+        the lowest-dose image of that particle and larger values step up in dose.
+        """
+        particle = int(self.all_indices[int(row_index)])
+        tilt_map = self.tilt_by_particle
+        if tilt_map is None:
+            return particle
+        tilts = tilt_map[particle]
+        if len(tilts) == 0:
+            raise RuntimeError("This particle has no tilt images.")
+        return int(tilts[min(max(int(tilt), 0), len(tilts) - 1)])
+
+    def tilt_count_for_row(self, row_index: int) -> int:
+        tilt_map = self.tilt_by_particle
+        if tilt_map is None:
+            return 1
+        return len(tilt_map[int(self.all_indices[int(row_index)])])
 
     @property
     def selection_export_unavailable(self) -> str | None:
@@ -345,6 +411,40 @@ def load_experiment(
     kmeans_lbls = utils.load_pkl(os.path.join(kmeans_dir, "labels.pkl"))
     znorm = np.sum(z**2, axis=1) ** 0.5
 
+    def read_tilt_map() -> list[np.ndarray] | None:
+        """Tilt images of each particle (``DashboardExperiment.tilt_by_particle``).
+
+        This parses the whole star file, which loading a run must not do.
+        """
+        from cryodrgn.dashboard.tilt_images import build_tilt_by_particle
+
+        # The star rows the run read. Older abinit configs list them in ``ind``;
+        # current ones list particles in ``ind`` or rows in ``tilt_ind``, which
+        # abinit turns into rows as below. A config that does not fit its star
+        # file gets no tilt map (no montage), never images of other particles.
+        keep_tilts = indices if tilt_abinit else None
+        if tilt_abinit and "tilt_ind" in ds_args:
+            tilt_raw = ds_args.get("tilt_ind")
+            if isinstance(tilt_raw, int):
+                tilt_raw = np.arange(tilt_raw)
+            elif tilt_raw is not None:
+                tilt_raw = utils.load_pkl(tilt_raw)
+            try:
+                keep_tilts = TiltSeriesData.image_indices_for_abinit(
+                    imgs_fl, ind_raw if isinstance(ind_raw, int) else indices, tilt_raw
+                )
+            except ValueError:
+                return None
+        tilt_map = build_tilt_by_particle(
+            imgs_fl,
+            n_particles=int(z.shape[0]) if tilt_abinit else None,
+            keep_tilt_indices=keep_tilts,
+        )
+        if tilt_map is not None and enc_mode == "tilt":
+            if len(all_indices) == 0 or int(np.max(all_indices)) >= len(tilt_map):
+                return None
+        return tilt_map
+
     if rot.shape[0] == z.shape[0]:
         plot_df = analysis.load_dataframe(
             z=z,
@@ -380,15 +480,22 @@ def load_experiment(
         pc=pc,
         z=z,
         tilt_abinit=tilt_abinit,
+        tilt_map_loader=read_tilt_map if tilt_abinit or enc_mode == "tilt" else None,
     )
 
 
-def particle_image_array(exp: DashboardExperiment, row_index: int) -> np.ndarray:
-    """Return a single 2D real-space image for dataframe row ``row_index``."""
+def particle_image_array(
+    exp: DashboardExperiment, row_index: int, tilt: int = 0
+) -> np.ndarray:
+    """Return a single 2D real-space image for dataframe row ``row_index``.
+
+    ``tilt`` selects which exposure to read when the run is a tilt series.
+    ``0`` is the lowest dose.
+    """
     unavailable = exp.particle_images_unavailable
     if unavailable:
         raise RuntimeError(unavailable)
-    g = int(exp.all_indices[int(row_index)])
+    g = exp.image_stack_index(int(row_index), tilt)
     img = exp.particle_image_source().images(g, as_numpy=True)
     if img.ndim == 3:
         img = img[0]

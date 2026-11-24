@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import subprocess
+
 import pytest
 
 from pathlib import Path
@@ -730,6 +732,41 @@ class TestCommandBuilderStaticSite:
         )
         assert rc == 0
         assert (out / "index.html").is_file()
+
+
+class TestDashboardBrowserAutoOpen:
+    def test_skips_ide_browser_wrapper(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("BROWSER", "/home/user/.cursor/bin/code-browser")
+        monkeypatch.delenv("CRYODRGN_DASHBOARD_OPEN_BROWSER", raising=False)
+        assert dash_cli.should_auto_open_browser() is False
+
+    def test_ssh_without_display_skips(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("BROWSER", raising=False)
+        monkeypatch.setenv("SSH_CONNECTION", "1.2.3.4 22 5.6.7.8 999")
+        monkeypatch.delenv("DISPLAY", raising=False)
+        assert dash_cli.should_auto_open_browser() is False
+
+    def test_env_override_force_open(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("BROWSER", "/usr/bin/cursor")
+        monkeypatch.setenv("CRYODRGN_DASHBOARD_OPEN_BROWSER", "1")
+        assert dash_cli.should_auto_open_browser() is True
+
+    def test_open_dashboard_link_suppresses_subprocess_io(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        calls: list[dict] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(kwargs)
+
+        monkeypatch.setenv("BROWSER", "cursor-server")
+        monkeypatch.setattr(dash_cli.shutil, "which", lambda _: "/usr/bin/xdg-open")
+        monkeypatch.setattr(dash_cli.subprocess, "run", fake_run)
+        dash_cli._open_dashboard_link("http://127.0.0.1:5050/")
+        assert len(calls) == 1
+        assert calls[0].get("stderr") is subprocess.DEVNULL
+        assert calls[0].get("stdout") is subprocess.DEVNULL
 
 
 class TestCommandBuilderBrowserSmoke:

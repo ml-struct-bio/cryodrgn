@@ -501,7 +501,39 @@ def _view_matrix_camera_from_report(text: str | None) -> str | None:
         return None
 
 
-def _mpl_retrim_png(out_png: str, dpi: int, *, corner_label: str | None = None) -> None:
+def _chimerax_content_crop(img: np.ndarray, *, margin_frac: float = 0.03) -> np.ndarray:
+    """Trim excess ChimeraX background so density fills the square retrim canvas."""
+    if img.ndim == 2:
+        plane = img.astype(np.float64)
+    else:
+        plane = np.mean(img[..., :3], axis=2, dtype=np.float64)
+    is_float = np.issubdtype(img.dtype, np.floating)
+    thresh = 0.985 if is_float else 250.0
+    mask = plane < thresh
+    if not np.any(mask):
+        return img
+    ys, xs = np.where(mask)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    h, w = int(img.shape[0]), int(img.shape[1])
+    pad_y = max(1, int(round(margin_frac * h)))
+    pad_x = max(1, int(round(margin_frac * w)))
+    y0 = max(0, y0 - pad_y)
+    y1 = min(h, y1 + pad_y)
+    x0 = max(0, x0 - pad_x)
+    x1 = min(w, x1 + pad_x)
+    if (y1 - y0) * (x1 - x0) >= int(0.97 * h * w):
+        return img
+    return img[y0:y1, x0:x1]
+
+
+def _mpl_retrim_png(
+    out_png: str,
+    dpi: int,
+    *,
+    corner_label: str | None = None,
+    crop_content: bool = False,
+) -> None:
     """Re-save ``out_png`` with matplotlib for uniform framing.
 
     Pads to a centered square and fills the figure edge-to-edge (no subplot
@@ -517,6 +549,8 @@ def _mpl_retrim_png(out_png: str, dpi: int, *, corner_label: str | None = None) 
     elif img.shape[2] == 1:
         img = np.repeat(img, 3, axis=2)
 
+    if crop_content:
+        img = _chimerax_content_crop(img)
     is_float = np.issubdtype(img.dtype, np.floating)
     h, w, c = int(img.shape[0]), int(img.shape[1]), int(img.shape[2])
     side = max(h, w)
@@ -677,6 +711,8 @@ _CHIMERAX_VOLUME_DISPLAY_POLISH: tuple[str, ...] = (
     "surface dust all size 10",
     "lighting soft",
 )
+# ChimeraX ``view #1 pad`` fraction for landscape cycle stills (zoom-to-fit in frame).
+_LANDSCAPE_CYCLE_VIEW_PAD = 0.05
 
 
 def chimerax_render_cmds(
@@ -692,6 +728,7 @@ def chimerax_render_cmds(
     view_matrix_camera: str | None = None,
     report_view_matrix: bool = False,
     view_matrix_log_path: str | None = None,
+    fit_volume_in_view: bool = False,
 ) -> list[str]:
     """ChimeraX cmd list rendering a single view with optional camera turns."""
     qvol = shlex.quote(mrc_path)
@@ -719,6 +756,8 @@ def chimerax_render_cmds(
     if turn_y is not None:
         cmds.append(f"turn y {turn_y} ")
         cmds.append("volume center #1")
+    if fit_volume_in_view:
+        cmds.append(f"view #1 pad {_LANDSCAPE_CYCLE_VIEW_PAD:g} ")
     if report_view_matrix:
         cmds.append("view matrix ")
         if view_matrix_log_path:
@@ -738,6 +777,7 @@ def render_static_png(
     view_turns: Sequence[tuple[str, float]] | None = None,
     view_matrix_camera: str | None = None,
     report_view_matrix: bool = False,
+    fit_volume_in_view: bool = False,
 ) -> str | None:
     """Single ChimeraX view after ``volume center`` and optional base-view turns."""
     matrix_log = os.path.splitext(out_png)[0] + "_view_matrix.html"
@@ -753,9 +793,10 @@ def render_static_png(
         view_matrix_camera=view_matrix_camera,
         report_view_matrix=report_view_matrix,
         view_matrix_log_path=matrix_log if report_view_matrix else None,
+        fit_volume_in_view=fit_volume_in_view,
     )
     out, err = run_chimerax_cmds(cmds)
-    _mpl_retrim_png(out_png, dpi, corner_label=corner_label)
+    _mpl_retrim_png(out_png, dpi, corner_label=corner_label, crop_content=True)
     if report_view_matrix:
         try:
             return _extract_chimerax_view_matrix_text(out, err, matrix_log)
@@ -1335,49 +1376,23 @@ def render_landscape_cycle_static_views(
 ) -> tuple[list[str], str | None]:
     """Render cycle-mode static PNGs in parallel (one ChimeraX process per volume).
 
-    When the client has not pinned a camera matrix, the first volume is rendered
-    with ``view orient`` and its matrix is reused for the rest of the batch so
-    every frame shares the same centering in the volume viewer (instead of
-    each volume auto-fitting with different whitespace margins).
+    Every volume uses the batch view direction (shared ``view_turns`` or pinned
+    camera matrix) and then ``view #1 pad`` so the map fits the image. Zoom is
+    per volume so no frame is clipped when map sizes differ across the cycle.
     """
     views = list(views)
     if not views:
         return [], None
 
-    explicit_camera = next(
+    pinned_camera = next(
         (v.view_matrix_camera for v in views if v.view_matrix_camera), None
     )
-    view_matrix_text: str | None = None
-    shared_camera = explicit_camera
-    start_i = 0
-
-    if shared_camera is None:
-        seed = views[0]
-        view_matrix_text = render_static_png(
-            seed.mrc_path,
-            seed.out_png,
-            dpi=100,
-            volume_color=seed.volume_color,
-            volume_level=seed.volume_level,
-            view_turns=seed.view_turns,
-            view_matrix_camera=None,
-            report_view_matrix=True,
-        )
-        shared_camera = _view_matrix_camera_from_report(view_matrix_text)
-        start_i = 1
-
-    rest = views[start_i:]
-    if not rest:
-        return [views[0].out_png], view_matrix_text
-
-    n_jobs = parallel_jobs(chimerax_cpus, len(rest))
+    n_jobs = parallel_jobs(chimerax_cpus, len(views))
 
     def _one(i: int, view: LandscapeStaticView) -> tuple[int, str, str | None]:
-        # Once a shared camera is known, skip per-volume orient/turns so framing
-        # stays locked; turns from the seed are already baked into the matrix.
-        use_camera = view.view_matrix_camera or shared_camera
+        use_camera = view.view_matrix_camera or pinned_camera
         use_turns = None if use_camera else view.view_turns
-        report = bool(view.report_view_matrix and view_matrix_text is None)
+        report = bool(view.report_view_matrix and pinned_camera is None and i == 0)
         vm = render_static_png(
             view.mrc_path,
             view.out_png,
@@ -1387,24 +1402,24 @@ def render_landscape_cycle_static_views(
             view_turns=use_turns,
             view_matrix_camera=use_camera,
             report_view_matrix=report,
+            fit_volume_in_view=True,
         )
         return i, view.out_png, vm
 
-    if n_jobs <= 1:
-        pairs = [_one(start_i + j, v) for j, v in enumerate(rest)]
+    if n_jobs <= 1 or len(views) == 1:
+        pairs = [_one(i, v) for i, v in enumerate(views)]
     else:
         try:
             from joblib import Parallel, delayed
 
             pairs = Parallel(n_jobs=n_jobs)(
-                delayed(_one)(start_i + j, v) for j, v in enumerate(rest)
+                delayed(_one)(i, v) for i, v in enumerate(views)
             )
         except ImportError:
-            pairs = [_one(start_i + j, v) for j, v in enumerate(rest)]
+            pairs = [_one(i, v) for i, v in enumerate(views)]
     pairs.sort(key=lambda x: x[0])
-    if view_matrix_text is None:
-        view_matrix_text = next((m for _, _, m in pairs if m), None)
-    paths = ([views[0].out_png] if start_i == 1 else []) + [p for _, p, _ in pairs]
+    view_matrix_text = next((m for _, _, m in pairs if m), None)
+    paths = [p for _, p, _ in pairs]
     return paths, view_matrix_text
 
 

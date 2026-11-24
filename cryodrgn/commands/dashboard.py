@@ -23,6 +23,9 @@ from __future__ import annotations
 import os
 import argparse
 import logging
+import shutil
+import subprocess
+import sys
 import webbrowser
 from threading import Timer
 from cryodrgn.dashboard.access import access_url, new_access_token
@@ -30,6 +33,71 @@ from cryodrgn.dashboard.data import list_z_epochs
 from cryodrgn.dashboard.app import run_server
 
 logger = logging.getLogger(__name__)
+
+_IDE_BROWSER_MARKERS = (
+    "vscode",
+    "cursor",
+    "code-insiders",
+    "vscodium",
+)
+
+
+def _browser_env_looks_like_ide() -> bool:
+    browser = os.environ.get("BROWSER", "").lower()
+    if not browser:
+        return False
+    return any(m in browser for m in _IDE_BROWSER_MARKERS)
+
+
+def should_auto_open_browser() -> bool:
+    """Whether ``cryodrgn dashboard`` should spawn a browser tab on startup.
+
+    Cursor/VS Code terminals often set ``BROWSER`` to a Node helper that prints
+    deprecation noise and fails to connect to an IPC socket on batch nodes.
+    Set ``CRYODRGN_DASHBOARD_OPEN_BROWSER=1`` to force open, ``0`` to skip.
+    """
+    override = os.environ.get("CRYODRGN_DASHBOARD_OPEN_BROWSER", "").strip().lower()
+    if override in ("0", "false", "no", "off"):
+        return False
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if _browser_env_looks_like_ide():
+        return False
+    if os.environ.get("SSH_CONNECTION") and not os.environ.get("DISPLAY"):
+        return False
+    return True
+
+
+def _open_dashboard_link(link: str) -> None:
+    """Open ``link`` without leaking IDE browser-helper stderr to the terminal."""
+    env_browser = os.environ.get("BROWSER")
+    try:
+        if env_browser and _browser_env_looks_like_ide():
+            os.environ.pop("BROWSER", None)
+        if sys.platform == "darwin" and shutil.which("open"):
+            subprocess.run(
+                ["open", link],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            return
+        if sys.platform.startswith("linux") and shutil.which("xdg-open"):
+            subprocess.run(
+                ["xdg-open", link],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            return
+        webbrowser.open(link)
+    except Exception:
+        logger.debug("Could not open browser for dashboard link", exc_info=True)
+    finally:
+        if env_browser is not None:
+            os.environ["BROWSER"] = env_browser
 
 
 def _non_negative_int(value: str) -> int:
@@ -267,10 +335,10 @@ def main(args: argparse.Namespace) -> None:
             flush=True,
         )
 
-    if not args.no_browser:
+    if not args.no_browser and should_auto_open_browser():
 
         def _open() -> None:
-            webbrowser.open(link)
+            _open_dashboard_link(link)
 
         Timer(1.0, _open).start()
 

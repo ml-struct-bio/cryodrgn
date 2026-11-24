@@ -11,7 +11,6 @@ import os
 import re
 import secrets
 import shutil
-import tempfile
 import threading
 import time
 from typing import Any
@@ -23,6 +22,7 @@ from cryodrgn import utils
 from cryodrgn.dashboard.covariate_labels import covariate_display_name
 from cryodrgn.dashboard.data import DashboardExperiment
 from cryodrgn.dashboard.plots_color_covariate import numeric_array_to_plotly_hex
+from cryodrgn.dashboard.tempdirs import make_tempdir
 from cryodrgn.dashboard.chimerax_animation import (
     ChimeraxViewTurn,
     DEFAULT_CHIMERAX_PARALLEL,
@@ -961,9 +961,7 @@ def landscape_volpca_scatter_json(
 def _landscape_anim_root_dir() -> str:
     global _LANDSCAPE_ANIM_ROOT
     if _LANDSCAPE_ANIM_ROOT is None:
-        _LANDSCAPE_ANIM_ROOT = tempfile.mkdtemp(
-            prefix="cryodrgn_dash_landscape_anim_",
-        )
+        _LANDSCAPE_ANIM_ROOT = make_tempdir(prefix="cryodrgn_dash_landscape_anim_")
     return _LANDSCAPE_ANIM_ROOT
 
 
@@ -1316,9 +1314,11 @@ def generate_landscape_volume_animations(
         view_turns,
         view_matrix_camera,
     )
-    reuse_pngs = reuse[0] if reuse else None
     if reuse and view_matrix_text is None:
         view_matrix_text = reuse[1]
+    cycle_camera = view_matrix_camera
+    if cycle_camera is None and view_matrix_text:
+        cycle_camera = chimerax_view_matrix_camera_arg(view_matrix_text)
 
     if mode == "cycle" and cyc_vols:
         fpv_c, frame_ms = _landscape_cycle_gif_timing(cycle_frames_per_vol)
@@ -1326,23 +1326,19 @@ def generate_landscape_volume_animations(
         cycle_views: list[LandscapeStaticView] = []
         cycle_render_vols: list[int] = []
         for v in cyc_vols:
-            src = reuse_pngs.get(int(v)) if reuse_pngs else None
-            if src:
-                png_by_vol[int(v)] = src
-            else:
-                mp = vol_mrc_path(kmeans_dir, v)
-                tmp = os.path.join(job_dir, f"_cyc_vol_{int(v):03d}.png")
-                cycle_views.append(
-                    LandscapeStaticView(
-                        mrc_path=mp,
-                        out_png=tmp,
-                        volume_color=_vol_chimerax_color(v),
-                        view_turns=view_turns,
-                        view_matrix_camera=view_matrix_camera,
-                        report_view_matrix=view_matrix_text is None and not cycle_views,
-                    )
+            mp = vol_mrc_path(kmeans_dir, v)
+            tmp = os.path.join(job_dir, f"_cyc_vol_{int(v):03d}.png")
+            cycle_views.append(
+                LandscapeStaticView(
+                    mrc_path=mp,
+                    out_png=tmp,
+                    volume_color=_vol_chimerax_color(v),
+                    view_turns=view_turns,
+                    view_matrix_camera=cycle_camera,
+                    report_view_matrix=view_matrix_text is None and not cycle_views,
                 )
-                cycle_render_vols.append(int(v))
+            )
+            cycle_render_vols.append(int(v))
         if cycle_views:
             rendered_paths, vm = render_landscape_cycle_static_views(
                 cycle_views, chimerax_cpus=chimerax_cpus

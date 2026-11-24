@@ -285,7 +285,11 @@
 
   TrajectoryVolumeState.prototype._emit = function (reason) {
     for (var i = 0; i < this._listeners.length; i++) {
-      try { this._listeners[i](this, reason || "change"); } catch (err) { /* ignore */ }
+      try {
+        this._listeners[i](this, reason || "change");
+      } catch (err) {
+        console.error("[cryodrgn] trajectory volume state: listener failed", err);
+      }
     }
   };
 
@@ -1139,6 +1143,37 @@
   };
 
   /**
+   * Cached volumes are remembered by the slot they occupied. After the slots
+   * move, those numbers must follow the volume, not stay at the decode-time
+   * position. ``oldIds[slot]`` is the id that cache entry belonged to.
+   */
+  TrajectoryVolumeState.prototype._remapSubsetSlots = function (oldIds, newIds) {
+    var subset = this._subsetSlotIndices;
+    if (!subset || !subset.length || !oldIds || !newIds) return;
+    var next = [];
+    for (var s = 0; s < subset.length; s++) {
+      var oldSlot = Math.floor(Number(subset[s]));
+      if (!Number.isFinite(oldSlot) || oldSlot < 0 || oldSlot >= oldIds.length) {
+        if (Number.isFinite(oldSlot) && oldSlot >= 0) next.push(oldSlot);
+        continue;
+      }
+      var id = oldIds[oldSlot];
+      var found = -1;
+      if (id != null && String(id) !== "") {
+        for (var n = 0; n < newIds.length; n++) {
+          if (String(newIds[n]) === String(id)) {
+            found = n;
+            break;
+          }
+        }
+      }
+      // Keep one entry per cached image so the list stays parallel to the cache.
+      next.push(found >= 0 ? found : oldSlot);
+    }
+    this._subsetSlotIndices = next.length ? next : null;
+  };
+
+  /**
    * Reorder / expand / shrink slots to match targetIds. Media is looked up by
    * durable id (and the live arrays), so reverse / visit-order only change the
    * view — never the decode/render status of a volume identity.
@@ -1211,6 +1246,7 @@
         }
       }
     }
+    this._remapSubsetSlots(oldIds, targetIds);
     this._ids = targetIds.slice();
     this._volumes = built.volumes;
     this._images = built.images;
@@ -1517,6 +1553,7 @@
   TrajectoryVolumeState.prototype.permute = function (permutation) {
     if (!permutation || permutation.length < 2) return this;
     this._rememberSlots();
+    var idsBeforePermute = this._ids.slice();
     var n = permutation.length;
     this._ids = permuteArray(this._ids, permutation);
     this._volumes = permuteArray(this._volumes, permutation).map(cloneVol);
@@ -1560,6 +1597,7 @@
       }
     }
     this._rememberSlots();
+    this._remapSubsetSlots(idsBeforePermute, this._ids);
     this._layout = Object.assign({}, this._layout, { pathN: n });
     this._emit("permute");
     return this;

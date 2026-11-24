@@ -39,7 +39,11 @@
   VolumePipeline.prototype._notify = function (eventName, detail) {
     var fn = this.hooks[eventName];
     if (typeof fn === "function") {
-      try { fn(detail || {}); } catch (err) { /* ignore */ }
+      try {
+        fn(detail || {});
+      } catch (err) {
+        console.error("[cryodrgn] trajectory volume pipeline: " + eventName + " hook failed", err);
+      }
     }
   };
 

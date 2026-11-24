@@ -1,10 +1,13 @@
+/* Command builder page script. Values come from window.CRYO_COMMAND_BUILDER_CFG. */
 (function() {
-  var CMD_SCHEMA = {{ command_builder_schema | tojson }};
-  {% if command_builder_page_mode %}
-  var CMD_COMMAND_DOCS = {{ command_builder_command_docs | tojson }};
-  var CMD_MANUSCRIPT_URLS = {{ command_builder_manuscript_urls | tojson }};
-  var CMD_MANUSCRIPT_LABELS = {{ command_builder_manuscript_labels | tojson }};
-  {% endif %}
+  var pageCfg = window.CRYO_COMMAND_BUILDER_CFG;
+  // Page mode is the static command-builder site; otherwise the dashboard serves the page.
+  var pageMode = pageCfg.commandBuilderPageMode;
+
+  var CMD_SCHEMA = pageCfg.commandBuilderSchema;
+  var CMD_COMMAND_DOCS = pageMode ? pageCfg.commandBuilderCommandDocs : null;
+  var CMD_MANUSCRIPT_URLS = pageMode ? pageCfg.commandBuilderManuscriptUrls : null;
+  var CMD_MANUSCRIPT_LABELS = pageMode ? pageCfg.commandBuilderManuscriptLabels : null;
 
   function shquote(s) {
     if (!s || !String(s).trim()) return "";
@@ -549,7 +552,7 @@
 
   function syncCmdDocText() {
     var el = document.getElementById("nav-cmd-doc-text");
-    if (!el || typeof CMD_COMMAND_DOCS === "undefined" || !cmdType) return;
+    if (!el || !CMD_COMMAND_DOCS || !cmdType) return;
     el.textContent = CMD_COMMAND_DOCS[cmdType.value] || "";
   }
 
@@ -557,7 +560,7 @@
     var link = document.getElementById("nav-manuscript-link");
     var item = document.getElementById("nav-manuscript-icon-item");
     var label = document.getElementById("nav-manuscript-label");
-    if (!link || !cmdType || typeof CMD_MANUSCRIPT_URLS === "undefined") return;
+    if (!link || !cmdType || !CMD_MANUSCRIPT_URLS) return;
     var url = CMD_MANUSCRIPT_URLS[cmdType.value] || "";
     if (url) {
       link.href = url;
@@ -565,7 +568,7 @@
       if (item) item.hidden = false;
       link.title = "Read manuscript for cryodrgn " + cmdType.value;
       link.setAttribute("aria-label", link.title);
-      if (label && typeof CMD_MANUSCRIPT_LABELS !== "undefined") {
+      if (label && CMD_MANUSCRIPT_LABELS) {
         label.textContent = CMD_MANUSCRIPT_LABELS[cmdType.value] || "paper";
       }
     } else {
@@ -582,7 +585,7 @@
       panels[i].classList.toggle("cmd-panel--active", panels[i].getAttribute("data-cmd") === t);
     }
     syncCmdDocText();
-    {% if command_builder_page_mode %}syncManuscriptLink();{% endif %}
+    if (pageMode) syncManuscriptLink();
     refresh();
   }
 
@@ -625,9 +628,7 @@
 
   function refresh() {
     updateCommandDisplay();
-    {% if command_builder_page_mode %}
-    scheduleFitPrimaryRegionFields();
-    {% endif %}
+    if (pageMode) scheduleFitPrimaryRegionFields();
   }
 
   cmdType.addEventListener("change", syncPanels);
@@ -681,7 +682,7 @@
     window.addEventListener("resize", schedule);
   })();
 
-  {% if command_builder_page_mode %}
+  // Page mode only from here: fitting the primary fields and the group cards.
   var fitPrimaryFieldsPending = false;
 
   function containerOverflowIgnoringBatchControls(container) {
@@ -800,7 +801,7 @@
     });
   }
 
-  (function initPrimaryRegionFieldsResize() {
+  function initPrimaryRegionFieldsResize() {
     var page = document.querySelector(".cmd-builder-page--dock");
     if (!page) return;
     var pending = false;
@@ -816,9 +817,9 @@
       window.CryoResizeObserverUtils.observeResize(page, schedule);
     }
     window.addEventListener("resize", schedule);
-  })();
+  }
 
-  (function initCommandBuilderPageGroupCards() {
+  function initCommandBuilderPageGroupCards() {
     function cardsInActivePanel() {
       var panel = document.querySelector(".cmd-panel.cmd-panel--active");
       return panel ? panel.querySelectorAll(".cmd-group-card") : [];
@@ -990,6 +991,10 @@
         for (var k = 0; k < panelCards.length; k++) setCardOpen(panelCards[k], false);
       });
     }
-  })();
-  {% endif %}
+  }
+
+  if (pageMode) {
+    initPrimaryRegionFieldsResize();
+    initCommandBuilderPageGroupCards();
+  }
 })();

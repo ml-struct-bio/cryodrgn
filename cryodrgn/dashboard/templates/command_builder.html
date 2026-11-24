@@ -1301,7 +1301,14 @@
         </div>
       </div>
     </div>
-    <script>
-  {%- include "_command_builder_inline_script.html" -%}
+        <script>
+      window.CRYO_COMMAND_BUILDER_CFG = {
+          commandBuilderSchema: {{ command_builder_schema | tojson }},
+          commandBuilderCommandDocs: {{ command_builder_command_docs | default({}) | tojson }},
+          commandBuilderManuscriptUrls: {{ command_builder_manuscript_urls | default({}) | tojson }},
+          commandBuilderManuscriptLabels: {{ command_builder_manuscript_labels | default({}) | tojson }},
+          commandBuilderPageMode: {{ command_builder_page_mode | default(false) | tojson }},
+        };
     </script>
+    <script src="{{ url_for('static', filename='js/command_builder_page.js') }}"></script>
   {% endblock %}

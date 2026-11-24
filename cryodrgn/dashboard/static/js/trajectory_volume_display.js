@@ -810,14 +810,11 @@
 
   TrajectoryVolumeDisplay.prototype._volumeNavSuspended = function () {
     if (this.volumeGenerationBusy) return true;
-    // Do not lock the volume slider during VTK paint: disabling the range
-    // input mid-drag aborts the gesture after a single tick. Overlapping
-    // paints are discarded via _vtkPaintGen + vtkFocusIndex checks in
-    // _renderVtk instead.
-    if (this.backend === "chimerax") {
-      if (this.chimeraxRerenderInFlight) return false;
-      if (this.chimeraxRendering) return true;
-    }
+    // A decode and every ChimeraX render, including a re-render of images
+    // already on screen, hold the trajectory slider. A VTK paint of the volume
+    // the user just selected does not: disabling the range input mid-drag
+    // would abort the gesture after one tick.
+    if (this.chimeraxRendering || this.chimeraxRerenderInFlight) return true;
     return false;
   };
 
@@ -1730,6 +1727,9 @@
     if (this.btnVolNext) this.btnVolNext.disabled = !navStepEnabled;
     if (this.volumeSliderEl) {
       this.volumeSliderEl.disabled = !active;
+      this.volumeSliderEl.title = navSuspended
+        ? "Unavailable while volumes are decoding or rendering."
+        : "";
       this.volumeSliderEl.min = "0";
       this.volumeSliderEl.max = String(Math.max(0, total - 1));
       this.volumeSliderEl.step = "1";
@@ -2214,13 +2214,18 @@
       var preserveView = !!(hadVolume
         && !switchingVolume
         && (self.vtkSessionViewMatrix || self.getSharedViewMatrix()));
+      // A slider step nulls the painted slot, so every hop is a switch. Replaying
+      // the frozen orbit after resetCamera shows the default pose, then the turn.
+      // Once the user has orbited a volume that is already on screen, keep that camera.
+      var keepUserCamera = !!(switchingVolume && hadVolume && self.vtkCameraUserAdjusted);
       var pendingTurns = !!(self._pendingApplyViewTurnsToVtk && self._pendingApplyViewTurnsToVtk.length);
       var pendingMatrix = !!self._pendingApplyViewMatrixToVtk;
       self._suppressVtkCameraCapture = true;
-      // Always reset the default camera when the focused slot changes —
-      // preserving the prior camera across setVolumeFromB64 left a blank
-      // viewport after the first volume (clipping / framing race).
-      view.setVolumeFromB64(vol.volume_b64, vol.D, { skipDefaultCamera: preserveView });
+      // The first volume still takes the default camera. A later slot keeps a
+      // camera the user has already set; clipping is reset with the new volume.
+      view.setVolumeFromB64(vol.volume_b64, vol.D, {
+        skipDefaultCamera: preserveView || keepUserCamera
+      });
       if (typeof view.setInteractionEnabled === "function") view.setInteractionEnabled(true);
       if (self.vtkContainerEl) self.vtkContainerEl.hidden = false;
       self.raycastVolIndex = idx;
@@ -2247,7 +2252,7 @@
             });
           }
         }
-      } else if (switchingVolume && savedTurns && savedTurns.length
+      } else if (!keepUserCamera && switchingVolume && savedTurns && savedTurns.length
           && typeof view.applyChimeraxViewTurns === "function") {
         // Re-apply frozen orbit after this slot's default frame. Full reset
         // inside apply keeps the turn basis identical for every volume.

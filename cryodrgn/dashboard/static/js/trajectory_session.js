@@ -53,7 +53,11 @@
 
   TrajectorySession.prototype._emit = function (type, detail) {
     for (var i = 0; i < this._listeners.length; i++) {
-      try { this._listeners[i](type, detail || {}); } catch (err) { /* ignore */ }
+      try {
+        this._listeners[i](type, detail || {});
+      } catch (err) {
+        console.error("[cryodrgn] trajectory session: " + type + " listener failed", err);
+      }
     }
   };
 
@@ -223,7 +227,11 @@
 
   TrajectorySession.prototype.endChimeraxViewBatch = function () {
     if (typeof this.hooks.endChimeraxViewBatch === "function") {
-      try { this.hooks.endChimeraxViewBatch(); } catch (errEnd) { /* ignore */ }
+      try {
+        this.hooks.endChimeraxViewBatch();
+      } catch (errEnd) {
+        console.error("[cryodrgn] trajectory session: endChimeraxViewBatch hook failed", errEnd);
+      }
     }
     return this;
   };
@@ -302,7 +310,11 @@
     if (result.ok && !opts.silent) {
       this._emit("mutation", { mutation: mutation.name || "mutation", result: result });
       if (typeof this.hooks.afterMutation === "function") {
-        try { this.hooks.afterMutation(mutation, result); } catch (err2) { /* ignore */ }
+        try {
+          this.hooks.afterMutation(mutation, result);
+        } catch (err2) {
+          console.error("[cryodrgn] trajectory session: afterMutation hook failed", err2);
+        }
       }
     }
     return result;
@@ -355,7 +367,11 @@
     if (opts.remapByPathXy != null) layout.remapByPathXy = opts.remapByPathXy;
     if (opts.rematchPath != null) layout.rematchPath = opts.rematchPath;
     if (!layout.pathXY && path && typeof path.getPathXY === "function") {
-      try { layout.pathXY = path.getPathXY(); } catch (errXy) { /* ignore */ }
+      try {
+        layout.pathXY = path.getPathXY();
+      } catch (errXy) {
+        console.error("[cryodrgn] trajectory session: reading the path failed", errXy);
+      }
     }
     if (!layout.ids && !layout.compactIds && typeof this.hooks.slotIdsForPath === "function") {
       var ids = this.hooks.slotIdsForPath(path);
@@ -450,7 +466,11 @@
    */
   TrajectorySession.prototype.syncVolumeCache = function () {
     if (!this._volumes || typeof this.hooks.syncVolumeCache !== "function") return this;
-    try { this.hooks.syncVolumeCache(this._volumes.snapshot()); } catch (err) { /* ignore */ }
+    try {
+      this.hooks.syncVolumeCache(this._volumes.snapshot());
+    } catch (err) {
+      console.error("[cryodrgn] trajectory session: syncVolumeCache hook failed", err);
+    }
     return this;
   };
 

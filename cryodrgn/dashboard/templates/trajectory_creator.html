@@ -184,6 +184,11 @@
         <label for="traj-mode-manual" id="traj-mode-manual-label">Choosing trajectory waypoints<br />using particles and particle sets</label>
       </div>
     </fieldset>
+    <p class="cryo-traj-error-status" id="traj-error-status" role="alert" hidden></p>
+    <div class="cryo-traj-default-note" id="traj-default-fallback-note" role="status" hidden>
+      <p class="cryo-traj-default-note__text" id="traj-default-fallback-text"></p>
+      <code class="cryo-traj-default-note__cmd" id="traj-default-fallback-cmd" hidden></code>
+    </div>
     <div class="cryo-traj-anchor-row" id="traj-anchor-wrap">
       <div class="cryo-traj-picker-anchor-row" id="traj-picker-anchor-row">
         <div class="cryo-traj-manual-picker" id="traj-manual-picker">
@@ -535,20 +540,40 @@
 <script src="{{ url_for('static', filename='js/trajectory_session.js') }}"></script>
 <script src="{{ url_for('static', filename='js/trajectory_direct_trace_ui.js') }}"></script>
 <script>
-  {# Test substring hints (keep in this file; not rendered to the browser): #}
-  {# enqueueTrajGifScatterCapture #}
-  {# restoreTrajGifLiveLayoutBaseline #}
-  {# computeTrajGifUnionVolumeCropRect #}
-  {# lockTrajGifVolumeAlignment #}
-  {% include "_trajectory_creator_script_volume_session.html" %}
-  {% include "_trajectory_creator_script_volume_display.html" %}
-  {% include "_trajectory_creator_script_volume_chimerax.html" %}
-  {% include "_trajectory_creator_script_volume_ui.html" %}
-  {% include "_trajectory_creator_script_analyze_preserve.html" %}
-  {% include "_trajectory_creator_script_analyze_path_ops.html" %}
-  {% include "_trajectory_creator_script_analyze_coords_api.html" %}
-  {% include "_trajectory_creator_script_traj_gif_workflow.html" %}
-  {% include "_trajectory_creator_script_scatter_legend_glyphs.html" %}
-  {% include "_trajectory_creator_script_scatter_generate_boot.html" %}
+  window.CRYO_TRAJECTORY_CFG = {
+      trajAxisCols: {{ traj_axis_cols | tojson }},
+      numericCols: {{ numeric_cols | tojson }},
+      covariateDisplayMap: {{ covariate_display_map | tojson }},
+      discreteColorColumns: {{ discrete_color_columns | tojson }},
+      defaultX: {{ default_x | tojson }},
+      defaultY: {{ default_y | tojson }},
+      expWorkdir: {{ exp_workdir | tojson }},
+      expKmeans: {{ exp_kmeans | tojson }},
+      preloadCpus: {{ preload_cpus | tojson }},
+      chimeraxCpusDefault: {{ chimerax_cpus_default | tojson }},
+      trajDecodeGpuCount: {{ traj_decode_gpu_count | tojson }},
+      urls: {
+        volumeRaycastVtkBundle: {{ url_for('static', filename='js/volume_raycast_vtk.bundle.js') | tojson }},
+        apiTrajectoryVolumesDecodeProgress: {{ url_for('api_trajectory_volumes_decode_progress') | tojson }},
+        apiLatent3dPlotGifFromPngFrames: {{ url_for('api_latent3d_plot_gif_from_png_frames') | tojson }},
+        apiCovariateLegendContext: {{ url_for('api_covariate_legend_context') | tojson }},
+        apiTrajectoryVolumes: {{ url_for('api_trajectory_volumes') | tojson }},
+        apiVolumeViewerAnalyzeVolumesBatch: {{ url_for('api_volume_viewer_analyze_volumes_batch') | tojson }},
+        apiVolumeViewerAnalyzeVolumesChimeraxBatch: {{ url_for('api_volume_viewer_analyze_volumes_chimerax_batch') | tojson }},
+        apiTrajectoryCoords: {{ url_for('api_trajectory_coords') | tojson }},
+        apiVolumeViewerAnalyzeMarkers: {{ url_for('api_volume_viewer_analyze_markers') | tojson }},
+        apiVolumeViewerAnalyzeVolumes: {{ url_for('api_volume_viewer_analyze_volumes') | tojson }},
+        apiTrajectorySaveZpath: {{ url_for('api_trajectory_save_zpath') | tojson }},
+        apiTrajectoryRandomIndices: {{ url_for('api_trajectory_random_indices') | tojson }},
+        apiListServerFiles: {{ url_for('api_list_server_files') | tojson }},
+        apiTrajectorySaveGif: {{ url_for('api_trajectory_save_gif') | tojson }},
+        apiTrajectoryImportAnchors: {{ url_for('api_trajectory_import_anchors') | tojson }},
+        apiTrajectorySaveVolumes: {{ url_for('api_trajectory_save_volumes') | tojson }},
+        apiDefaultTrajectoryEndpoints: {{ url_for('api_default_trajectory_endpoints') | tojson }},
+        apiScatter: {{ url_for('api_scatter') | tojson }},
+        apiLoadCovariatePkl: {{ url_for('api_load_covariate_pkl') | tojson }},
+      }
+    };
 </script>
+<script src="{{ url_for('static', filename='js/trajectory_page.js') }}"></script>
 {% endblock %}

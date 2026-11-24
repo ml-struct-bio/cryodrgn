@@ -297,10 +297,18 @@
     // nPoints / control-owned mutations pass alignControls: false so we never
     // rewrite Trajectory-controls from a stale editable polyline.
     if (opts.alignControls !== false && typeof hooks.alignControls === "function") {
-      try { align = hooks.alignControls(opts) || align; } catch (err) { /* ignore */ }
+      try {
+        align = hooks.alignControls(opts) || align;
+      } catch (err) {
+        console.error("[cryodrgn] direct trace UI: alignControls hook failed", err);
+      }
     }
     if (opts.ensureEndpointIds !== false && typeof hooks.ensureEndpointIds === "function") {
-      try { hooks.ensureEndpointIds(); } catch (err2) { /* ignore */ }
+      try {
+        hooks.ensureEndpointIds();
+      } catch (err2) {
+        console.error("[cryodrgn] direct trace UI: ensureEndpointIds hook failed", err2);
+      }
     }
     if (typeof hooks.syncVolumeChrome === "function") {
       try {
@@ -308,19 +316,37 @@
           forceExpand: opts.forceExpand !== false,
           pathN: align.pathN || opts.pathN
         });
-      } catch (err3) { /* ignore */ }
+      } catch (err3) {
+        console.error("[cryodrgn] direct trace UI: syncVolumeChrome hook failed", err3);
+      }
     }
     if (opts.syncTicks !== false && typeof hooks.syncTickLabels === "function") {
-      try { hooks.syncTickLabels(); } catch (err4) { /* ignore */ }
+      try {
+        hooks.syncTickLabels();
+      } catch (err4) {
+        console.error("[cryodrgn] direct trace UI: syncTickLabels hook failed", err4);
+      }
     }
     if (typeof hooks.updateDebtLabels === "function") {
-      try { hooks.updateDebtLabels(); } catch (err5) { /* ignore */ }
+      try {
+        hooks.updateDebtLabels();
+      } catch (err5) {
+        console.error("[cryodrgn] direct trace UI: updateDebtLabels hook failed", err5);
+      }
     }
     if (opts.redraw !== false && typeof hooks.syncOverlay === "function") {
-      try { hooks.syncOverlay(); } catch (err6) { /* ignore */ }
+      try {
+        hooks.syncOverlay();
+      } catch (err6) {
+        console.error("[cryodrgn] direct trace UI: syncOverlay hook failed", err6);
+      }
     }
     if (typeof hooks.syncPendingOverlay === "function") {
-      try { hooks.syncPendingOverlay(); } catch (err7) { /* ignore */ }
+      try {
+        hooks.syncPendingOverlay();
+      } catch (err7) {
+        console.error("[cryodrgn] direct trace UI: syncPendingOverlay hook failed", err7);
+      }
     }
     return align;
   };

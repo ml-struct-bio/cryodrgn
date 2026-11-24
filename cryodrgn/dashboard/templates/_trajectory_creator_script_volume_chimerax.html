@@ -47,7 +47,7 @@
     if (opts.rerenderAll || opts.forceAll) return true;
     batchIndices = batchIndices
       || (opts.indices && opts.indices.length ? opts.indices : null)
-      || (typeof activeRenderBatchIndices === "function" ? activeRenderBatchIndices() : null)
+      || (activeRenderBatchIndices())
       || [];
     if (!Array.isArray(batchIndices)) batchIndices = [];
     if (!batchIndices.length) return false;
@@ -126,20 +126,14 @@
   var activeRenderViewSnapshot = null;
 
   function captureChimeraxViewSnapshot() {
-    var vm = typeof chimeraxViewMatrixForRender === "function"
-      ? (chimeraxViewMatrixForRender() || "")
-      : "";
-    var turns = typeof chimeraxViewTurnsForRender === "function"
-      ? (chimeraxViewTurnsForRender() || [])
-      : [];
-    var iso = typeof chimeraxIsoLevelForRender === "function"
-      ? chimeraxIsoLevelForRender()
-      : null;
+    var vm = (chimeraxViewMatrixForRender() || "");
+    var turns = (chimeraxViewTurnsForRender() || []);
+    var iso = chimeraxIsoLevelForRender();
     var viewKey = "default";
-    if (vm && typeof normalizeChimeraxViewMatrixKey === "function") {
+    if (vm) {
       var mk = normalizeChimeraxViewMatrixKey(vm);
       if (mk) viewKey = "m:" + mk;
-    } else if (turns && turns.length && typeof normalizeViewTurnsKey === "function") {
+    } else if (turns && turns.length) {
       viewKey = "t:" + normalizeViewTurnsKey(turns);
     }
     var isoKey = "iso:auto";
@@ -160,18 +154,16 @@
     // (e.g. user-driven rotate re-render).
     if (!snap && activeRenderViewSnapshot) return activeRenderViewSnapshot;
     activeRenderViewSnapshot = snap || captureChimeraxViewSnapshot();
-    if (trajVolDisplay && typeof trajVolDisplay.beginChimeraxViewBatch === "function") {
+    if (trajVolDisplay) {
       trajVolDisplay.beginChimeraxViewBatch(activeRenderViewSnapshot);
     }
-    if (typeof syncTrajChimeraxViewControls === "function") {
-      syncTrajChimeraxViewControls();
-    }
+    syncTrajChimeraxViewControls();
     return activeRenderViewSnapshot;
   }
 
   function activeRenderViewBatch() {
     if (activeRenderViewSnapshot) return activeRenderViewSnapshot;
-    if (trajVolDisplay && typeof trajVolDisplay.chimeraxViewBatchSnapshot === "function") {
+    if (trajVolDisplay) {
       var fromDisplay = trajVolDisplay.chimeraxViewBatchSnapshot();
       if (fromDisplay) return fromDisplay;
     }
@@ -180,19 +172,17 @@
 
   function endActiveRenderViewBatch() {
     activeRenderViewSnapshot = null;
-    if (trajVolDisplay && typeof trajVolDisplay.endChimeraxViewBatch === "function") {
+    if (trajVolDisplay) {
       trajVolDisplay.endChimeraxViewBatch();
     }
-    if (typeof syncTrajChimeraxViewControls === "function") {
-      syncTrajChimeraxViewControls();
-    }
+    syncTrajChimeraxViewControls();
   }
 
   function appendChimeraxViewPayloadFields(payload, snap) {
     payload = payload || {};
     snap = snap || activeRenderViewBatch();
     if (!snap) snap = captureChimeraxViewSnapshot();
-    if (trajVolDisplay && typeof trajVolDisplay.applyChimeraxViewToPayload === "function") {
+    if (trajVolDisplay) {
       return trajVolDisplay.applyChimeraxViewToPayload(payload, snap);
     }
     if (snap.view_matrix) {
@@ -225,17 +215,13 @@
       var explicit = Math.max(0, Math.floor(Number(opts.nVolumes)) || 0);
       if (explicit > 0) return explicit;
     }
-    var session = typeof activeTrajectorySession === "function"
-      ? activeTrajectorySession()
-      : (typeof ensureTrajectorySession === "function" ? ensureTrajectorySession() : null);
-    if (session && typeof session.renderDebtCount === "function") {
+    var session = activeTrajectorySession();
+    if (session) {
       var debt = session.renderDebtCount();
       if (Number.isFinite(debt) && debt > 0) return Math.floor(debt);
     }
-    if (typeof trajectoryVolumesToRenderCount === "function") {
-      var renderN = trajectoryVolumesToRenderCount();
-      if (Number.isFinite(renderN) && renderN > 0) return Math.floor(renderN);
-    }
+    var renderN = trajectoryVolumesToRenderCount();
+    if (Number.isFinite(renderN) && renderN > 0) return Math.floor(renderN);
     return 0;
   }
 
@@ -277,6 +263,7 @@
   }
 
   function onTrajectoryPathCoordsReady() {
+    try {
     if (isManualTraversalMode()) return;
     if (finishAnchorPathOrderVolumePreserveIfPending()) {
       if (hasAnchorIndices() && analyzeVolumeCatalogFullyCoversPath()) {
@@ -298,18 +285,14 @@
     if (hasGeneratedTrajectoryVolumes()) {
       // Path length may have changed (insert / nPoints) while volumes exist —
       // keep the slider aligned even though decode cache is preserved.
-      if (isScatterDirectOrNearestMode()
-          && typeof syncDirectTraceVolumeChromeAfterPathMutation === "function") {
-        var liveN = typeof latentTrajectoryPointCount === "function"
-          ? latentTrajectoryPointCount()
-          : 0;
+      if (isScatterDirectOrNearestMode()) {
+        var liveN = latentTrajectoryPointCount();
         var controlN = typeof currentNPoints === "function" ? currentNPoints() : 0;
         var displayN = (trajVolDisplay && trajVolDisplay.expectedVolumeCount != null)
           ? Math.floor(Number(trajVolDisplay.expectedVolumeCount)) || 0
           : 0;
         var targetN = Math.max(liveN, controlN);
         var mismatch = directTraceUi
-          && typeof directTraceUi.pathDisplayLengthMismatch === "function"
           && directTraceUi.pathDisplayLengthMismatch(targetN, displayN);
         if (mismatch || (targetN >= 2 && displayN >= 1 && targetN !== displayN)) {
           syncDirectTraceVolumeChromeAfterPathMutation({
@@ -318,14 +301,10 @@
             pathN: targetN,
             redraw: false
           });
-        } else if (typeof directTraceHasInvalidatedVolumeSlots === "function"
-            && directTraceHasInvalidatedVolumeSlots()
-            && typeof syncDirectTraceEndpointVolumesInViewer === "function") {
+        } else if (directTraceHasInvalidatedVolumeSlots()) {
           syncDirectTraceEndpointVolumesInViewer({ pathN: targetN });
-          if (typeof syncManualVolumeSliderTickLabels === "function") {
-            syncManualVolumeSliderTickLabels();
-          }
-        } else if (typeof syncManualVolumeSliderTickLabels === "function") {
+          syncManualVolumeSliderTickLabels();
+        } else {
           // Counts match — still refresh labels (nearest particle rows, etc.).
           syncManualVolumeSliderTickLabels();
         }
@@ -358,39 +337,32 @@
       // Do not forceExpand when volumes are already on the slider (nearest↔direct
       // mode switch). Reseating Session→loadPayload cleared rendered interiors.
       if (hasGeneratedTrajectoryVolumes()
-          || (typeof decodedTrajectoryVolumesVisible === "function"
-            && decodedTrajectoryVolumesVisible())
-          || (typeof trajectoryHasDisplayableVolumes === "function"
-            && trajectoryHasDisplayableVolumes())) {
-        if (typeof directTraceHasInvalidatedVolumeSlots === "function"
-            && directTraceHasInvalidatedVolumeSlots()
-            && typeof syncDirectTraceEndpointVolumesInViewer === "function") {
+          || (decodedTrajectoryVolumesVisible())
+          || (trajectoryHasDisplayableVolumes())) {
+        if (directTraceHasInvalidatedVolumeSlots()) {
           syncDirectTraceEndpointVolumesInViewer();
-        } else if (typeof rehydrateTrajectoryVolumeDisplayFromSession === "function") {
+        } else {
           rehydrateTrajectoryVolumeDisplayFromSession({ forceSync: true });
         }
-        if (typeof syncManualVolumeSliderTickLabels === "function") {
-          syncManualVolumeSliderTickLabels();
-        }
+        syncManualVolumeSliderTickLabels();
         syncTrajVolBackendChrome();
         syncGenerateVolumesButtonVisibility();
         syncDirectModeVolumePendingOverlay();
         updateGenerateVolumesButtonLabel();
         return;
       }
-      if (typeof syncDirectTraceVolumeChromeAfterPathMutation === "function") {
-        syncDirectTraceVolumeChromeAfterPathMutation({
-          forceExpand: true,
-          redraw: false
-        });
-      } else {
-        syncDirectTraceDeferredVolumeChrome();
-      }
+      syncDirectTraceVolumeChromeAfterPathMutation({
+        forceExpand: true,
+        redraw: false
+      });
       setTrajStatus("Latent z ready — press Generate to decode volumes.", false);
       updateGenerateVolumesButtonLabel();
       return;
     }
     setTrajStatus("Latent z ready.", false);
+    } finally {
+      replayAnchorPathOrderVolumeRestore();
+    }
   }
 
   function volumeDisplayBackendHint() {
@@ -411,9 +383,7 @@
   }
 
   function activeVolumePayload() {
-    var session = typeof activeTrajectorySession === "function"
-      ? activeTrajectorySession()
-      : null;
+    var session = activeTrajectorySession();
     if (session && session.volumes && session.volumes()) {
       return session.volumes().toPayload();
     }
@@ -431,45 +401,36 @@
     return one;
   }
 
-  var trajRenderingHeap = (window.CryoTrajectoryRenderingHeap)
-    ? new CryoTrajectoryRenderingHeap({ maxBytes: 100 * 1024 * 1024 })
-    : null;
+  var trajRenderingHeap = new CryoTrajectoryRenderingHeap({ maxBytes: 100 * 1024 * 1024 });
 
   function chimeraxRenderingHeapViewKey(snap) {
-    snap = snap || (typeof activeRenderViewBatch === "function" ? activeRenderViewBatch() : null);
+    snap = snap || (activeRenderViewBatch());
     if (snap && snap.viewKey) return String(snap.viewKey);
-    if (snap && snap.view_matrix && typeof normalizeChimeraxViewMatrixKey === "function") {
+    if (snap && snap.view_matrix) {
       var mkSnap = normalizeChimeraxViewMatrixKey(snap.view_matrix);
       if (mkSnap) return "m:" + mkSnap;
     }
-    if (snap && snap.view_turns && snap.view_turns.length
-        && typeof normalizeViewTurnsKey === "function") {
+    if (snap && snap.view_turns && snap.view_turns.length) {
       return "t:" + normalizeViewTurnsKey(snap.view_turns);
     }
     var vm = "";
-    if (typeof chimeraxViewMatrixForRender === "function") {
-      vm = chimeraxViewMatrixForRender() || "";
-    }
-    if (vm && typeof normalizeChimeraxViewMatrixKey === "function") {
+    vm = chimeraxViewMatrixForRender() || "";
+    if (vm) {
       return "m:" + normalizeChimeraxViewMatrixKey(vm);
     }
-    var turns = (typeof chimeraxViewTurnsForRender === "function")
-      ? chimeraxViewTurnsForRender()
-      : [];
-    if (turns && turns.length && typeof normalizeViewTurnsKey === "function") {
+    var turns = chimeraxViewTurnsForRender();
+    if (turns && turns.length) {
       return "t:" + normalizeViewTurnsKey(turns);
     }
     return "default";
   }
 
   function chimeraxRenderingHeapIsoKey(snap) {
-    snap = snap || (typeof activeRenderViewBatch === "function" ? activeRenderViewBatch() : null);
+    snap = snap || (activeRenderViewBatch());
     if (snap && snap.isoKey) return String(snap.isoKey);
     var lvl = snap && snap.iso_level != null
       ? snap.iso_level
-      : ((typeof chimeraxIsoLevelForRender === "function")
-        ? chimeraxIsoLevelForRender()
-        : null);
+      : (chimeraxIsoLevelForRender());
     if (lvl == null || !Number.isFinite(Number(lvl))) return "iso:auto";
     return "iso:" + Number(lvl).toFixed(4);
   }
@@ -483,10 +444,8 @@
         && volumeDisplayIds()[index]) {
       return "id:" + String(volumeDisplayIds()[index]);
     }
-    if (typeof trajectorySlotCatalogVolumeId === "function") {
-      var catId = trajectorySlotCatalogVolumeId(index);
-      if (catId) return "id:" + String(catId);
-    }
+    var catId = trajectorySlotCatalogVolumeId(index);
+    if (catId) return "id:" + String(catId);
     if (lastTrajectoryVolumeCacheId) {
       return "cache:" + String(lastTrajectoryVolumeCacheId) + ":" + index;
     }
@@ -499,7 +458,7 @@
   function chimeraxRenderingHeapKeyForSlot(index, snap) {
     var volId = chimeraxRenderingHeapVolumeIdAt(index);
     if (!volId) return null;
-    snap = snap || (typeof activeRenderViewBatch === "function" ? activeRenderViewBatch() : null);
+    snap = snap || (activeRenderViewBatch());
     return "cx|" + volId + "|" + chimeraxRenderingHeapViewKey(snap)
       + "|" + chimeraxRenderingHeapIsoKey(snap);
   }
@@ -519,17 +478,12 @@
   function forgetChimeraxHeapForSlot(index) {
     if (!trajRenderingHeap) return 0;
     var n = 0;
-    var key = typeof chimeraxRenderingHeapKeyForSlot === "function"
-      ? chimeraxRenderingHeapKeyForSlot(index)
-      : null;
-    if (key && typeof trajRenderingHeap.remove === "function"
-        && trajRenderingHeap.remove(key)) {
+    var key = chimeraxRenderingHeapKeyForSlot(index);
+    if (key && trajRenderingHeap.remove(key)) {
       n++;
     }
-    var volId = typeof chimeraxRenderingHeapVolumeIdAt === "function"
-      ? chimeraxRenderingHeapVolumeIdAt(index)
-      : null;
-    if (volId && typeof trajRenderingHeap.removeForVolume === "function") {
+    var volId = chimeraxRenderingHeapVolumeIdAt(index);
+    if (volId) {
       n += trajRenderingHeap.removeForVolume(volId) || 0;
     }
     return n;
@@ -563,9 +517,7 @@
   function rehydrateTrajectoryVolumeDisplayFromSession(opts) {
     opts = opts || {};
     if (!trajVolDisplay) return false;
-    var session = typeof activeTrajectorySession === "function"
-      ? activeTrajectorySession()
-      : null;
+    var session = activeTrajectorySession();
     var volsState = session && session.volumes ? session.volumes() : null;
     var snapImgs = (volsState && typeof volsState.images === "function")
       ? volsState.images()
@@ -599,15 +551,13 @@
       trajVolDisplay.expectedVolumeCount || 0,
       (trajVolDisplay.chimeraxImages && trajVolDisplay.chimeraxImages.length) || 0,
       (trajVolDisplay.volumes && trajVolDisplay.volumes.length) || 0,
-      typeof latentTrajectoryPointCount === "function" ? latentTrajectoryPointCount() : 0
-    );
+      latentTrajectoryPointCount());
     if (n < 2) return false;
     while (trajVolDisplay.chimeraxImages.length < n) trajVolDisplay.chimeraxImages.push(null);
     while (trajVolDisplay.volumes.length < n) trajVolDisplay.volumes.push(null);
     var changed = false;
     for (var i = 0; i < n; i++) {
-      if (typeof trajectorySlotVolumeInvalidated === "function"
-          && trajectorySlotVolumeInvalidated(i)) {
+      if (trajectorySlotVolumeInvalidated(i)) {
         if (trajVolDisplay.chimeraxImages[i]) {
           trajVolDisplay.chimeraxImages[i] = null;
           changed = true;
@@ -634,8 +584,7 @@
       trajVolDisplay.expectedVolumeCount = n;
       changed = true;
     }
-    if (opts.restoreHeap !== false
-        && typeof restoreChimeraxRenderingsFromHeap === "function") {
+    if (opts.restoreHeap !== false) {
       if (restoreChimeraxRenderingsFromHeap({ total: n }) > 0) changed = true;
     }
     if (changed || opts.forceSync) {
@@ -658,9 +607,7 @@
     if (!trajRenderingHeap) return 0;
     var total = opts.total != null
       ? Math.max(0, Math.floor(Number(opts.total)) || 0)
-      : (typeof trajectoryVolumeExpectedCount === "function"
-        ? trajectoryVolumeExpectedCount()
-        : 0);
+      : (trajectoryVolumeExpectedCount());
     if (total < 1 && Array.isArray(opts.ids) && opts.ids.length) {
       total = opts.ids.length;
     }
@@ -668,9 +615,7 @@
       total = volumeDisplayIds().length;
     }
     if (total < 1 && trajVolDisplay) {
-      total = typeof trajVolDisplay._volumeNavCount === "function"
-        ? trajVolDisplay._volumeNavCount()
-        : (trajVolDisplay.chimeraxImages || []).length;
+      total = trajVolDisplay._volumeNavCount();
     }
     if (total < 1) return 0;
     if (Array.isArray(opts.ids) && opts.ids.length === total
@@ -700,14 +645,12 @@
     }
     // During an active Decode/Render view batch, never revive frames from a
     // different rotation/iso — that caused inconsistent orientation across ticks.
-    var batchActive = typeof activeRenderViewBatch === "function" && !!activeRenderViewBatch();
+    var batchActive = !!activeRenderViewBatch();
     var allowViewFallback = batchActive
       ? opts.allowViewFallback === true
       : opts.allowViewFallback !== false;
-    var viewSnap = typeof activeRenderViewBatch === "function" ? activeRenderViewBatch() : null;
-    var session = typeof activeTrajectorySession === "function"
-      ? activeTrajectorySession()
-      : null;
+    var viewSnap = activeRenderViewBatch();
+    var session = activeTrajectorySession();
     var sessionImgs = (session && session.volumes && session.volumes()
         && typeof session.volumes().images === "function")
       ? session.volumes().images()
@@ -715,8 +658,7 @@
     for (var i = 0; i < total; i++) {
       if (normalizeChimeraxImageB64(imgs[i])) continue;
       // Freely dragged / stale slots must re-render — never revive old frames.
-      if (typeof trajectorySlotVolumeInvalidated === "function"
-          && trajectorySlotVolumeInvalidated(i)) {
+      if (trajectorySlotVolumeInvalidated(i)) {
         continue;
       }
       if (skipAt[i]) continue;
@@ -726,7 +668,7 @@
       var wantId = null;
       if (Array.isArray(opts.ids) && opts.ids[i] != null && opts.ids[i] !== "") {
         wantId = String(opts.ids[i]);
-      } else if (typeof volumeDisplayIds === "function" && volumeDisplayIds()[i]) {
+      } else if (volumeDisplayIds()[i]) {
         wantId = String(volumeDisplayIds()[i]);
       }
       if (sessionImgs && normalizeChimeraxImageB64(sessionImgs[i])) {
@@ -751,7 +693,7 @@
       if (!hit) continue;
       imgs[i] = hit;
       restored++;
-      if (trajVolDisplay && typeof trajVolDisplay.setChimeraxImageAt === "function") {
+      if (trajVolDisplay) {
         trajVolDisplay.setChimeraxImageAt(i, hit);
       } else if (trajVolDisplay) {
         while (trajVolDisplay.chimeraxImages.length <= i) trajVolDisplay.chimeraxImages.push(null);
@@ -764,7 +706,7 @@
       }
     }
     if (restored > 0) {
-      var vols = (typeof volumeSnapshot === "function" && volumeSnapshot())
+      var vols = (volumeSnapshot())
         ? (volumeSnapshot().volumes || []).slice()
         : ((volumeSlots() && volumeSlots().length)
           ? volumeSlots().slice()
@@ -791,8 +733,7 @@
         assignLastVolumePayloadFromSession(volumePayload());
       }
       if (trajVolDisplay) {
-        if (typeof trajVolDisplay.loadPayload === "function"
-            && (!trajVolDisplay.chimeraxImages
+        if ((!trajVolDisplay.chimeraxImages
               || trajVolDisplay.chimeraxImages.length < total
               || countNonemptyChimeraxSlots(trajVolDisplay.chimeraxImages) < restored)) {
           trajVolDisplay.loadPayload({
@@ -801,23 +742,14 @@
             expectedVolumeCount: total
           }, { deferRender: true });
         }
-        if (typeof trajVolDisplay._syncChrome === "function") {
-          trajVolDisplay._syncChrome();
-        }
-        if (currentVolumeRenderBackend() === "chimerax"
-            && typeof trajVolDisplay._renderCurrent === "function") {
+        trajVolDisplay._syncChrome();
+        if (currentVolumeRenderBackend() === "chimerax") {
           trajVolDisplay._renderCurrent();
         }
       }
-      if (typeof updateGenerateVolumesButtonLabel === "function") {
-        updateGenerateVolumesButtonLabel();
-      }
-      if (typeof updateGenerateVolumesButtonLabel === "function") {
-        updateGenerateVolumesButtonLabel();
-      }
-      if (typeof syncTrajChimeraxViewControls === "function") {
-        syncTrajChimeraxViewControls();
-      }
+      updateGenerateVolumesButtonLabel();
+      updateGenerateVolumesButtonLabel();
+      syncTrajChimeraxViewControls();
     }
     return restored;
   }
@@ -883,12 +815,7 @@
     var snapshotExpected = 1;
     // Compact catalog Render (PC1 × 10) only while the path is still undensified
     // catalog-only. Other / random waypoints expand to full path slots.
-    var compactCatalogOnly = typeof manualCompactCatalogVolumePathActive === "function"
-      ? manualCompactCatalogVolumePathActive()
-      : (typeof deferManualWaypointVolumeRerender === "function"
-        && deferManualWaypointVolumeRerender()
-        && manualSelectedVolIds.length >= 2
-        && !(manualActiveCustomPlotRows && manualActiveCustomPlotRows.length));
+    var compactCatalogOnly = manualCompactCatalogVolumePathActive();
     if (compactCatalogOnly) {
       snapshotExpected = manualSelectedVolIds.length;
     } else if (volumePayload() && volumeExpectedCount() != null) {
@@ -909,8 +836,7 @@
       }
       // Guard: never let a stale densified length inflate a pure compact
       // catalog selection when anchors have not been interpolated.
-      if (typeof catalogAnchorRenderModeActive === "function"
-          && catalogAnchorRenderModeActive()
+      if (catalogAnchorRenderModeActive()
           && !manualInterpolatedCatalogActive()
           && !manualInterpolationArmed()
           && !manualTrajectoryHasInteriorSamples()
@@ -1015,10 +941,12 @@
     var seen = {};
     function addRenderId(vid) {
       if (!vid) return;
-      if (typeof isAnalyzeCatalogVolumeId === "function" && !isAnalyzeCatalogVolumeId(vid)) {
+      if (!isAnalyzeCatalogVolumeId(vid)) {
         return;
       }
       var key = String(vid);
+      // No ``vol_*.mrc`` yet: Decode must create the volume before ChimeraX.
+      if (!catalogVolumeFileAvailable(key)) return;
       if (seen[key]) return;
       seen[key] = true;
       renderIds.push(key);
@@ -1030,18 +958,32 @@
       if (normalizeChimeraxImageB64(snapshotImages[ri])) continue;
       // Freely dragged / stale path slots must come from the MRC cache after
       // Decode — never re-fetch the old catalog particle frame onto that tick.
-      if (typeof trajectorySlotVolumeInvalidated === "function"
-          && trajectorySlotVolumeInvalidated(ri)) {
+      if (trajectorySlotVolumeInvalidated(ri)) {
         continue;
       }
-      if (typeof trajectoryTickIsDetachedFromParticle === "function"
-          && trajectoryTickIsDetachedFromParticle(ri)
-          && typeof isScatterDirectOrNearestMode === "function"
+      if (trajectoryTickIsDetachedFromParticle(ri)
           && isScatterDirectOrNearestMode()
-          && !(typeof hasAnchorIndices === "function" && hasAnchorIndices())) {
+          && !(hasAnchorIndices())) {
         continue;
       }
       var slotVid = snapshotIds[ri];
+      if (slotVid && String(slotVid).indexOf("custom:") === 0) {
+        var promotedKm = kmeansVolumeIdForPlotRow(
+          Number(String(slotVid).slice("custom:".length))
+        );
+        if (promotedKm) {
+          slotVid = promotedKm;
+          snapshotIds[ri] = promotedKm;
+        }
+      } else if (hasAnchorIndices() && !isManualTraversalMode()
+          && !(manualSelectedVolIds && manualSelectedVolIds.length)
+          && (!slotVid || !isAnalyzeCatalogVolumeId(slotVid))) {
+        var kmForAnchor = kmeansVolumeIdForPlotRow(anchorRowAtDirectPathSlot(ri));
+        if (kmForAnchor) {
+          slotVid = kmForAnchor;
+          snapshotIds[ri] = kmForAnchor;
+        }
+      }
       if (densifiedPath && !slotVid) continue;
       if (densifiedPath && !isAnalyzeCatalogVolumeId(slotVid)) continue;
       addRenderId(slotVid);
@@ -1265,7 +1207,7 @@
   }
 
   function chimeraxIsoLevelForRender() {
-    if (trajVolDisplay && typeof trajVolDisplay.getChimeraxIsoLevel === "function") {
+    if (trajVolDisplay) {
       var lvl = trajVolDisplay.getChimeraxIsoLevel();
       if (lvl != null && isFinite(lvl)) return lvl;
     }
@@ -1274,7 +1216,7 @@
   }
 
   function appendChimeraxIsoPayloadFields(payload, snap) {
-    snap = snap || (typeof activeRenderViewBatch === "function" ? activeRenderViewBatch() : null);
+    snap = snap || (activeRenderViewBatch());
     var lvl = snap && snap.iso_level != null
       ? snap.iso_level
       : chimeraxIsoLevelForRender();
@@ -1289,13 +1231,10 @@
 
   function trajVolumeCovariateColorStateSignature() {
     var colorCol = (sc && sc.value) ? String(sc.value) : "none";
-    var enabled = (typeof trajVolumeCovariateColoringEnabled === "function")
-      ? trajVolumeCovariateColoringEnabled()
-      : true;
-    var pal = (typeof selectedTrajPalette === "function") ? selectedTrajPalette() : "";
+    var enabled = trajVolumeCovariateColoringEnabled();
+    var pal = selectedTrajPalette();
     var overrides = "";
-    if (typeof trajDiscreteColorOverridesActive === "function"
-        && trajDiscreteColorOverridesActive()
+    if (trajDiscreteColorOverridesActive()
         && trajDiscreteColorOverrides) {
       try {
         overrides = JSON.stringify(trajDiscreteColorOverrides);
@@ -1313,9 +1252,7 @@
   function syncTrajVolumeColorCovariateControl() {
     if (!trajVolColorCovariateEl) return;
     var hasCovariate = !!(sc && sc.value && sc.value !== "none");
-    var backend = (typeof currentVolumeRenderBackend === "function")
-      ? currentVolumeRenderBackend()
-      : "chimerax";
+    var backend = currentVolumeRenderBackend();
     var chimeraxActive = backend === "chimerax";
     trajVolColorCovariateEl.disabled = !chimeraxActive;
     if (trajVolColorCovariateWrap) {
@@ -1346,38 +1283,32 @@
     syncTrajVolumeColorCovariateControl();
     var sig = pendingSig || trajVolumeCovariateColorStateSignature();
     if (sig === trajVolumeCovariateColorSignature) return;
-    var backend = (typeof currentVolumeRenderBackend === "function")
-      ? currentVolumeRenderBackend()
-      : "";
+    var backend = currentVolumeRenderBackend();
     if (backend !== "chimerax") {
       trajVolumeCovariateColorSignature = sig;
       return;
     }
-    var hasCache = !!(typeof lastTrajectoryVolumeCacheId !== "undefined"
-      && lastTrajectoryVolumeCacheId);
-    var hasCatalog = !!(typeof isManualTraversalMode === "function"
-      && isManualTraversalMode()
+    var hasCache = !!lastTrajectoryVolumeCacheId;
+    var hasCatalog = !!(isManualTraversalMode()
       && manualSelectedVolIds
       && manualSelectedVolIds.length >= 1
-      && typeof catalogAnchorRenderModeActive === "function"
       && catalogAnchorRenderModeActive());
     if (!hasCache && !hasCatalog) {
       trajVolumeCovariateColorSignature = sig;
       return;
     }
-    if (typeof trajectoryChimeraxViewRerenderInFlight !== "undefined"
-        && trajectoryChimeraxViewRerenderInFlight) {
+    if (trajectoryChimeraxViewRerenderInFlight) {
       scheduleTrajVolumeCovariateColorRerender();
       return;
     }
     trajVolumeCovariateColorSignature = sig;
-    if (hasCache && typeof rerenderTrajectoryChimeraxViews === "function") {
+    if (hasCache) {
       rerenderTrajectoryChimeraxViews(
         "Updating ChimeraX volume colours\u2026"
       );
       return;
     }
-    if (hasCatalog && typeof syncManualChimeraxDisplay === "function") {
+    if (hasCatalog) {
       syncManualChimeraxDisplay({ force: true, userInitiated: true });
     }
   }
@@ -1596,7 +1527,7 @@
     // Lock rotate / matrix apply for the whole in-flight batch so frames share
     // one frozen view snapshot (Session / Display ownership).
     if (trajVolDisplay && trajVolDisplay.chimeraxRendering) return false;
-    if (typeof activeRenderViewBatch === "function" && activeRenderViewBatch()) return false;
+    if (activeRenderViewBatch()) return false;
     if (trajectoryChimeraxViewRerenderInFlight) return false;
     return hasVolumeDisplayContent("chimerax");
   }
@@ -1628,7 +1559,7 @@
       trajChimeraxViewMatrixInputEl.disabled = !ready;
       trajChimeraxViewMatrixInputEl.title = hint;
     }
-    if (trajVolDisplay && typeof trajVolDisplay.syncResetViewButton === "function") {
+    if (trajVolDisplay) {
       trajVolDisplay.syncResetViewButton();
     }
   }
@@ -1685,8 +1616,8 @@
       activeVolumeJobId = renderJobId;
     }
     var viewSnap = opts.viewSnapshot
-      || (typeof activeRenderViewBatch === "function" ? activeRenderViewBatch() : null);
-    if (!viewSnap && typeof beginActiveRenderViewBatch === "function") {
+      || (activeRenderViewBatch());
+    if (!viewSnap) {
       viewSnap = beginActiveRenderViewBatch(opts.viewSnapshot || null);
     }
     if (opts.startProgress !== false) {
@@ -1710,7 +1641,7 @@
               : progressTotal
           );
           // beginActiveVolumeJob already froze view; keep an explicit override.
-          if (opts.viewSnapshot && typeof beginActiveRenderViewBatch === "function") {
+          if (opts.viewSnapshot) {
             beginActiveRenderViewBatch(opts.viewSnapshot);
           }
           progressTotal = activeVolumeJobTotal("chimerax");
@@ -1727,7 +1658,7 @@
       });
     }
     viewSnap = viewSnap
-      || (typeof activeRenderViewBatch === "function" ? activeRenderViewBatch() : null)
+      || (activeRenderViewBatch())
       || captureChimeraxViewSnapshot();
     var payload = {
       volume_cache_id: cacheToken,
@@ -1738,13 +1669,9 @@
     };
     appendChimeraxIsoPayloadFields(payload, viewSnap);
     appendChimeraxViewPayloadFields(payload, viewSnap);
-    if (typeof appendTrajVolumeColorPayloadFields === "function") {
-      appendTrajVolumeColorPayloadFields(payload, {
-        slotIndices: (opts && opts.slotIndices) || null
-      });
-    } else if (typeof trajColorPayloadFields === "function") {
-      Object.assign(payload, trajColorPayloadFields());
-    }
+    appendTrajVolumeColorPayloadFields(payload, {
+      slotIndices: (opts && opts.slotIndices) || null
+    });
     return fetch("{{ url_for('api_trajectory_volumes') }}", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1783,9 +1710,7 @@
     // isosurface…") if given, else fall back to the generic batch-size one —
     // some callers reach this function directly without setting status first.
     setVolumeViewerJobStatus(
-      statusMsg || (typeof renderingVolumesBusyMessage === "function"
-        ? renderingVolumesBusyMessage(nAll)
-        : "Rendering volumes\u2026"),
+      statusMsg || (renderingVolumesBusyMessage(nAll)),
       true
     );
     fetchTrajectoryCacheChimeraxRerender({
@@ -1904,7 +1829,7 @@
 
   function noteChimeraxRenderViewTurns(turns) {
     lastChimeraxRenderViewTurns = (turns && turns.length) ? turns.slice() : [];
-    if (trajVolDisplay && typeof trajVolDisplay.setChimeraxRenderedViewTurns === "function") {
+    if (trajVolDisplay) {
       trajVolDisplay.setChimeraxRenderedViewTurns(lastChimeraxRenderViewTurns);
     }
   }
@@ -1949,7 +1874,7 @@
       lastChimeraxRenderViewMatrix = lastChimeraxViewMatrix;
       trajChimeraxViewMatrixUnavailable = false;
     }
-    if (trajVolDisplay && typeof trajVolDisplay.setChimeraxRenderedViewMatrix === "function") {
+    if (trajVolDisplay) {
       trajVolDisplay.setChimeraxRenderedViewMatrix(lastChimeraxRenderViewMatrix);
     }
     trajChimeraxViewMatrixInputDirty = false;
@@ -2006,7 +1931,7 @@
       }));
       if (j.images) vs.applyRenderResult(j);
       // onVolumesChanged → syncVolumeCacheFromSession keeps cache aligned.
-    } else if (vs && typeof syncVolumeCacheFromSession === "function") {
+    } else if (vs) {
       syncVolumeCacheFromSession(vs.snapshot());
     }
     return lastVolumePayload;
@@ -2073,9 +1998,7 @@
    * clamped to the current catalog id list.
    */
   function resolveInteractiveFocusIndex(ids) {
-    var focusIdx = typeof currentVolumeFocusIndex === "function"
-      ? currentVolumeFocusIndex()
-      : 0;
+    var focusIdx = currentVolumeFocusIndex();
     focusIdx = Math.floor(Number(focusIdx));
     if (!Number.isFinite(focusIdx) || focusIdx < 0) focusIdx = 0;
     if (ids && ids.length) {
@@ -2094,8 +2017,7 @@
     if (!Number.isFinite(index) || index < 0) return false;
     var slot = slots && index < slots.length ? slots[index] : null;
     if (slot && slot.volume_b64) return true;
-    if (typeof trajectorySlotCacheDecoded === "function"
-        && trajectorySlotCacheDecoded(index)) {
+    if (trajectorySlotCacheDecoded(index)) {
       return true;
     }
     return false;
@@ -2205,8 +2127,7 @@
     }
     var decoded = catalogIdsClientDecodedNeedingVolumeB64(ids, slots);
     if (decoded.length) return decoded;
-    if (typeof hasGeneratedTrajectoryVolumes === "function"
-        && hasGeneratedTrajectoryVolumes()) {
+    if (hasGeneratedTrajectoryVolumes()) {
       return [];
     }
     if (catalogIdsAreEndpointAnchorsOnly(ids)) {
@@ -2226,23 +2147,27 @@
     var seq = ++interactiveVolumeLoadSeq;
     interactiveVolumeLoadInFlight = true;
     setAnalyzeVolumeLoadStatus(true);
-    if (typeof syncGenerateVolumesButtonVisibility === "function") {
-      syncGenerateVolumesButtonVisibility();
-    } else if (typeof updateGenerateVolumesButtonLabel === "function") {
-      updateGenerateVolumesButtonLabel();
-    }
+    syncGenerateVolumesButtonVisibility();
     return seq;
+  }
+
+  /** Stop the catalog volume load in progress: its remaining replies are dropped (each
+   *  checks the sequence number). Volumes already received stay in their slots, and a
+   *  later load for the slice or VTK viewer fetches only the missing ones. */
+  function cancelInteractiveVolumeLoad() {
+    if (!interactiveVolumeLoadInFlight) return false;
+    interactiveVolumeLoadSeq++;
+    interactiveVolumeLoadInFlight = false;
+    setAnalyzeVolumeLoadStatus(false);
+    syncGenerateVolumesButtonVisibility();
+    return true;
   }
 
   function endInteractiveVolumeLoad(seq) {
     if (seq !== interactiveVolumeLoadSeq) return;
     interactiveVolumeLoadInFlight = false;
     setAnalyzeVolumeLoadStatus(false);
-    if (typeof syncGenerateVolumesButtonVisibility === "function") {
-      syncGenerateVolumesButtonVisibility();
-    } else if (typeof updateGenerateVolumesButtonLabel === "function") {
-      updateGenerateVolumesButtonLabel();
-    }
+    syncGenerateVolumesButtonVisibility();
   }
 
   function applyInteractiveCatalogVolumeDisplay(backend, ids, volumes) {
@@ -2296,9 +2221,7 @@
   function setInteractiveVolumeLoadStatus(done, total) {
     total = Math.max(0, Math.floor(Number(total)) || 0);
     done = Math.max(0, Math.min(total, Math.floor(Number(done)) || 0));
-    var noun = (typeof volumeCountNoun === "function")
-      ? volumeCountNoun(total)
-      : (total === 1 ? "volume" : "volumes");
+    var noun = volumeCountNoun(total);
     var msg = total > 0
       ? ("Loading " + done + "/" + total + " " + noun + "\u2026")
       : "Loading volumes\u2026";
@@ -2391,6 +2314,12 @@
       if (loadSeq !== interactiveVolumeLoadSeq) return;
       endInteractiveVolumeLoad(loadSeq);
       if (!loadedManualVolumeCount(merged)) {
+        // No vol_*.mrc yet is the ordinary Decode and Render case, not a failed load.
+        if (ungeneratedCatalogVolumeSelection()) {
+          setAnalyzeVolumeLoadStatus(false);
+          updateGenerateVolumesButtonLabel();
+          return;
+        }
         setTrajStatus("Could not load analyze volumes.", false);
         return;
       }
@@ -2407,15 +2336,31 @@
     });
   }
 
+  function generatedPathVolumeBinding() {
+    // A decoded path already has an order. A viewer switch must keep that order
+    // rather than packing catalog volumes back to PC1 vol1, vol2, …
+    if (typeof hasGeneratedTrajectoryVolumes !== "function" || !hasGeneratedTrajectoryVolumes()) {
+      return null;
+    }
+    var ids = (typeof volumeDisplayIds === "function") ? volumeDisplayIds() : null;
+    var slots = (typeof volumeSlots === "function") ? (volumeSlots() || []) : [];
+    if (!ids || ids.length < 2 || ids.length !== slots.length) return null;
+    return {
+      ids: ids.slice(),
+      slots: slots.map(function(slot) { return slot || null; })
+    };
+  }
+
   function ensureInteractiveBackendVolumes(backend, opts) {
     opts = opts || {};
     backend = String(backend || "slice").toLowerCase();
     if (!isInteractiveVolumeBackend(backend)) return false;
     selectTrajVolumeBackend(backend);
 
+    var generatedBinding = generatedPathVolumeBinding();
     var payload = activeVolumePayload() || {};
-    var ensureIds = activeAnalyzeVolumeIds();
-    var ensureSlots = volumeSlots() || [];
+    var ensureIds = generatedBinding ? generatedBinding.ids : activeAnalyzeVolumeIds();
+    var ensureSlots = generatedBinding ? generatedBinding.slots : (volumeSlots() || []);
     // Short-circuit only when every catalog slot already has volume_b64 —
     // partial hydration must continue fetching the rest.
     if (payloadHasVolumeB64(payload)
@@ -2425,26 +2370,24 @@
       return true;
     }
 
-    if (typeof rehydrateTrajectoryVolumeDisplayFromSession === "function") {
-      rehydrateTrajectoryVolumeDisplayFromSession({ forceSync: false });
-      payload = activeVolumePayload() || {};
+    rehydrateTrajectoryVolumeDisplayFromSession({ forceSync: false });
+    payload = activeVolumePayload() || {};
+    if (!generatedBinding) {
       ensureIds = activeAnalyzeVolumeIds();
       ensureSlots = volumeSlots() || [];
-      if (payloadHasVolumeB64(payload)
-          && !catalogIdsNeedingVolumeB64(ensureIds, ensureSlots).length) {
-        applyInteractiveCatalogVolumeDisplay(backend, ensureIds, ensureSlots);
-        setAnalyzeVolumeLoadStatus(false);
-        return true;
-      }
+    }
+    if (payloadHasVolumeB64(payload)
+        && !catalogIdsNeedingVolumeB64(ensureIds, ensureSlots).length) {
+      applyInteractiveCatalogVolumeDisplay(backend, ensureIds, ensureSlots);
+      setAnalyzeVolumeLoadStatus(false);
+      return true;
     }
 
     if (lastTrajectoryVolumeCacheId && fetchTrajectoryVolumesFromCache(backend)) {
       return true;
     }
 
-    if (typeof directTraceEndpointCatalogDeferActive === "function"
-        && directTraceEndpointCatalogDeferActive()
-        && typeof fetchDirectEndpointCatalogVolumes === "function") {
+    if (directTraceEndpointCatalogDeferActive()) {
       return fetchDirectEndpointCatalogVolumes();
     }
 
@@ -2453,17 +2396,20 @@
       return false;
     }
 
-    return loadInteractiveCatalogVolumesForBackend(backend, opts);
+    return loadInteractiveCatalogVolumesForBackend(backend, Object.assign({}, opts, {
+      ids: ensureIds,
+      slots: ensureSlots
+    }));
   }
 
   function loadInteractiveCatalogVolumesForBackend(backend, opts) {
     opts = opts || {};
-    var ids = activeAnalyzeVolumeIds();
+    var ids = (opts.ids && opts.ids.length) ? opts.ids.slice() : activeAnalyzeVolumeIds();
     if (!ids.length) {
       setAnalyzeVolumeLoadStatus(false);
       return false;
     }
-    var slots = volumeSlots() || [];
+    var slots = (opts.slots && opts.slots.length) ? opts.slots.slice() : (volumeSlots() || []);
     var fetchIds = interactiveCatalogFetchIds(backend, ids, slots);
     if (!fetchIds.length) {
       if (loadedManualVolumeCount(slots) > 0) {
@@ -2531,11 +2477,52 @@
     return n;
   }
 
+  function catalogVolumeFileAvailable(volId) {
+    var entry = manualCatalogById ? manualCatalogById[String(volId)] : null;
+    if (!entry) return true;
+    return entry.has_volume !== false;
+  }
+
+  /**
+   * The waypoint selection is a latent trajectory whose ``vol_*.mrc`` files were
+   * never written. ChimeraX cannot render those ids; they have to be decoded first.
+   */
+  function ungeneratedCatalogVolumeSelection() {
+    if (typeof hasGeneratedTrajectoryVolumes === "function" && hasGeneratedTrajectoryVolumes()) {
+      return false;
+    }
+    var ids = (manualSelectedVolIds && manualSelectedVolIds.length)
+      ? manualSelectedVolIds
+      : ((typeof directEndpointVolumeIds !== "undefined"
+          && directEndpointVolumeIds && directEndpointVolumeIds.length)
+        ? directEndpointVolumeIds
+        : []);
+    if (!ids.length) return false;
+    var sawCatalog = false;
+    for (var i = 0; i < ids.length; i++) {
+      var entry = manualCatalogById && manualCatalogById[String(ids[i])];
+      if (!entry) continue;
+      sawCatalog = true;
+      if (entry.has_volume !== false) return false;
+    }
+    return sawCatalog;
+  }
+
   function fetchAnalyzeVolumesBatch(volIds) {
+    var loadable = [];
+    (volIds || []).forEach(function(id) {
+      if (catalogVolumeFileAvailable(id)) loadable.push(id);
+    });
+    if (!loadable.length) {
+      return Promise.resolve({
+        ok: true,
+        j: { ok: true, volumes: {}, skipped_missing: true }
+      });
+    }
     return fetch("{{ url_for('api_volume_viewer_analyze_volumes_batch') }}", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ids: volIds, target_d: VTK_TRANSFER_TARGET_D })
+      body: JSON.stringify({ ids: loadable, target_d: VTK_TRANSFER_TARGET_D })
     }).then(function(r) {
       return r.json().then(function(j) { return { ok: r.ok, j: j }; });
     });
@@ -2543,7 +2530,7 @@
 
   function applyManualVolumeSlots(slots, ids, opts) {
     opts = opts || {};
-    var prevIds = (typeof volumeSnapshot === "function" && volumeSnapshot())
+    var prevIds = (volumeSnapshot())
       ? volumeSnapshot().ids.slice()
       : volumeDisplayIds().slice();
     var hadChimeraxImages = chimeraxImagesFromPayload(
@@ -2574,8 +2561,7 @@
           applyVolumePayloadDisplay(volumePayload(), "chimerax");
         } else if (!opts.deferDisplay) {
           selectTrajVolumeBackend("chimerax");
-          if (typeof directTraceBlocksCatalogAutoRender === "function"
-              && directTraceBlocksCatalogAutoRender()) {
+          if (directTraceBlocksCatalogAutoRender()) {
             updateGenerateVolumesButtonLabel();
           } else if (deferManualWaypointVolumeRerender()) {
             updateGenerateVolumesButtonLabel();
@@ -2593,31 +2579,8 @@
     if (!isManualTraversalMode()) updateGenerateVolumesButtonLabel();
   }
 
-  function prefetchAllManualVolumeData(ids, slots, gen) {
-    if (gen !== manualVolumeLoadGeneration) return;
-    if (!ids.length) return;
-    var prefetchGen = ++manualVolumePrefetchGeneration;
-    fetchAnalyzeVolumesBatch(ids)
-      .then(function(res) {
-        if (gen !== manualVolumeLoadGeneration || prefetchGen !== manualVolumePrefetchGeneration) return;
-        if (!res.ok || !res.j || !res.j.ok) return;
-        var merged = mergeBatchIntoVolumeSlots(ids, volumeSlots() || slots, res.j.volumes || {});
-        applyManualVolumeSlots(merged, ids, { deferDisplay: true, skipHighlight: true });
-        updateGenerateVolumesButtonLabel();
-        if (trajVolDisplay && trajVolDisplay.backend === "vtk" && isManualTraversalMode()) {
-          trajVolDisplay.loadPayload({
-            volumes: merged.slice(),
-            images: keptImagesFromManualPayload(),
-            expectedVolumeCount: ids.length
-          });
-        }
-      })
-      .catch(function() {});
-  }
-
   function beginManualChimeraxVolumeLoad(ids, gen) {
-    if (typeof deferManualWaypointVolumeRerender === "function"
-        && deferManualWaypointVolumeRerender()) {
+    if (deferManualWaypointVolumeRerender()) {
       return;
     }
     commitVolumePayload({
@@ -2674,9 +2637,7 @@
       clearSessionVolumeSlotsOnly();
       return;
     }
-    var pathRows = typeof manualAnchorPlotRowsFromSelection === "function"
-      ? manualAnchorPlotRowsFromSelection()
-      : [];
+    var pathRows = manualAnchorPlotRowsFromSelection();
     if (pathRows.length < 2
         && !(trajPlotRows && trajPlotRows.length >= 2)
         && !(anchorIndicesActive && anchorIndicesActive.length >= 2)
@@ -2724,10 +2685,7 @@
     trajVolDisplay.setChimeraxRendering(false);
     // After Reset / selection realign, rehydrate ChimeraX frames from the heap
     // (exact view match, else latest frame for each catalog volume id).
-    if (typeof restoreChimeraxRenderingsFromHeap === "function"
-        && !(typeof deferManualWaypointVolumeRerender === "function"
-          && deferManualWaypointVolumeRerender()
-          && typeof catalogAnchorRenderModeActive === "function"
+    if (!(deferManualWaypointVolumeRerender()
           && catalogAnchorRenderModeActive())) {
       var heapRestored = restoreChimeraxRenderingsFromHeap({
         total: ids.length,
@@ -2749,7 +2707,7 @@
       }
     }
     syncTrajVolBackendChrome();
-    if (anyReady && typeof snapVolumeFocusToActiveTick === "function") {
+    if (anyReady) {
       snapVolumeFocusToActiveTick(lastDisplayedVolumeFocusIndex);
     }
     syncManualVolumeSliderTickLabels();
@@ -2768,20 +2726,14 @@
     manualBootstrapPending = false;
     manualBootstrapDone = true;
     syncManualAnchorsPreview();
-    if (typeof syncManualVolumeSliderPreview === "function") {
-      syncManualVolumeSliderPreview();
-    }
+    syncManualVolumeSliderPreview();
     reconcileChimeraxRenderingFlag();
-    if (typeof syncGenerateVolumesButtonVisibility === "function") {
-      syncGenerateVolumesButtonVisibility();
-    }
+    syncGenerateVolumesButtonVisibility();
     updateGenerateVolumesButtonLabel();
     syncTrajReverseButton();
     // syncManualAnchorsPreview already refreshes latent z; belt-and-suspenders
     // if the preview path was already armed and returned early.
-    if (typeof refreshTrajectoryZPanel === "function"
-        && typeof hasAnchorIndices === "function"
-        && hasAnchorIndices()) {
+    if (hasAnchorIndices()) {
       refreshTrajectoryZPanel();
     }
   }
@@ -2826,7 +2778,7 @@
         }
         prefetchManualVolumeChunk(ids, merged, gen, pendingIds, offset + chunk.length);
       })
-      .catch(function() {});
+      .catch(function(err) { console.error("[cryodrgn] volume prefetch failed", err); });
   }
 
   function keptImagesFromManualPayload() {
@@ -2918,9 +2870,7 @@
         // and cleared the overlay before setVolumeFromB64 finished.
         trajVolDisplay.vtkFocusIndex = focusIdx;
         trajVolDisplay.raycastVolIndex = null;
-        if (typeof rememberDisplayedVolumeFocusIndex === "function") {
-          rememberDisplayedVolumeFocusIndex(focusIdx);
-        }
+        rememberDisplayedVolumeFocusIndex(focusIdx);
         trajVolDisplay.loadPayload({
           volumes: merged.slice(),
           images: keptImagesFromManualPayload(),
@@ -2941,23 +2891,15 @@
           endInteractiveVolumeLoad(loadSeq);
         });
       })
-      .catch(function() {
+      .catch(function(err) {
         if (loadSeq !== interactiveVolumeLoadSeq) return;
+        console.error("[cryodrgn] interactive volume load failed", err);
         endInteractiveVolumeLoad(loadSeq);
       });
   }
 
-  function analyzeBatchToVolumeList(volIds, batchVolumes) {
-    if (!volIds.length || !batchVolumes) return null;
-    var slots = mergeBatchIntoVolumeSlots(volIds, null, batchVolumes);
-    if (!loadedManualVolumeCount(slots)) return null;
-    return slots;
-  }
-
   function clearManualAnalyzeVolumeDisplay() {
-    if (typeof stashActiveChimeraxRenderingsToHeap === "function") {
-      stashActiveChimeraxRenderingsToHeap();
-    }
+    stashActiveChimeraxRenderingsToHeap();
     manualVolumeLoadGeneration++;
     manualVolumePrefetchGeneration++;
     resetDisplayedVolumeFocusIndex();
@@ -3001,21 +2943,14 @@
         applyInteractiveCatalogVolumeDisplay(backend, focusIds, focusSlots);
         return;
       }
-      if (typeof loadInteractiveCatalogVolumesForBackend === "function") {
-        loadInteractiveCatalogVolumesForBackend(backend, opts);
-        return;
-      }
+      loadInteractiveCatalogVolumesForBackend(backend, opts);
+      return;
     }
     if (!volumesDisplayReady() || !catalogPayload) return;
     if (!opts.userInitiated
         && !isInteractiveVolumeBackend(backend)
-        && typeof directTraceBlocksCatalogAutoRender === "function"
         && directTraceBlocksCatalogAutoRender()) {
-      if (typeof applyDirectTraceCatalogChromePreservingDisplay === "function") {
-        applyDirectTraceCatalogChromePreservingDisplay();
-      } else if (typeof applyDirectTraceCatalogChromeWithoutAutoRender === "function") {
-        applyDirectTraceCatalogChromeWithoutAutoRender();
-      }
+      applyDirectTraceCatalogChromePreservingDisplay();
       syncManualVolumeScatterHighlight();
       syncDirectModeVolumePendingOverlay();
       updateGenerateVolumesButtonLabel();
@@ -3096,6 +3031,10 @@
         }
         var slots = mergeBatchIntoVolumeSlots(ids, volumeSlots(), res.j.volumes || {});
         if (!loadedManualVolumeCount(slots)) {
+          if (res.j.skipped_missing) {
+            setAnalyzeVolumeLoadStatus(false);
+            return;
+          }
           failAnalyzeVolumeLoad(gen, "Could not load analyze volumes.");
           return;
         }
@@ -3113,8 +3052,9 @@
         }
         updateGenerateVolumesButtonLabel();
       })
-      .catch(function() {
+      .catch(function(err) {
         if (gen !== manualVolumeLoadGeneration) return;
+        console.error("[cryodrgn] analyze volume load failed", err);
         failAnalyzeVolumeLoad(gen, "Could not load analyze volumes.");
       });
   }
@@ -3136,9 +3076,7 @@
 
   function requestManualWaypointVolumeRerender(opts) {
     opts = opts || {};
-    if (typeof reconcileChimeraxRenderingFlag === "function") {
-      reconcileChimeraxRenderingFlag();
-    }
+    reconcileChimeraxRenderingFlag();
     // force: post-Decode combined Render must proceed even when catalog anchors
     // lack client-side VTK blobs (cache-only Generate).
     if (!opts.force && !rerenderVolumesActionEnabled()) return false;
@@ -3163,8 +3101,7 @@
       }
     }
     if (!(trajectoryVolumesToRenderCount() > 0
-        || (typeof trajectoryVolumesOutstandingRenderCount === "function"
-          && trajectoryVolumesOutstandingRenderCount() > 0)
+        || (trajectoryVolumesOutstandingRenderCount() > 0)
         || forceCacheSlots.length > 0
         || (typeof pendingCombinedRenderBatchTotal === "number"
           && pendingCombinedRenderBatchTotal > 0))) {
@@ -3178,9 +3115,7 @@
       // leave indices unset so Session.inactiveVolumeTickIndices() drives the
       // full batch. Pinning exclusively to forceCacheSlots made the viewer say
       // "Rendering 2 volumes" after "Decode 2 and render 4".
-      var outstandingRender = typeof trajectoryVolumesToRenderCount === "function"
-        ? trajectoryVolumesToRenderCount()
-        : 0;
+      var outstandingRender = trajectoryVolumesToRenderCount();
       var frozenRender = (typeof pendingCombinedRenderBatchTotal === "number")
         ? pendingCombinedRenderBatchTotal
         : 0;
@@ -3200,45 +3135,33 @@
     // Just-decoded MRC cache slots (forceCacheSlots) must never be revived from
     // heap / Session catalog PNGs — that early-exited Decode+Render and left
     // endpoints showing adjacent interior frames (only a 2→3 transition).
-    if (!(typeof catalogAnchorRenderModeActive === "function"
-        && catalogAnchorRenderModeActive())
-        && typeof restoreChimeraxRenderingsFromHeap === "function") {
+    if (!(catalogAnchorRenderModeActive())) {
       restoreChimeraxRenderingsFromHeap({
         skipIndices: forceCacheSlots.length ? forceCacheSlots.slice() : null
       });
     }
     // If the heap covered every outstanding ChimeraX slot, skip the network
     // render — unless forceCacheSlots still owe a fresh MRC-cache ChimeraX.
-    if (typeof trajectoryVolumesToRenderCount === "function"
-        && trajectoryVolumesToRenderCount() < 1
+    if (trajectoryVolumesToRenderCount() < 1
         && !forceCacheSlots.length
         && !(typeof pendingCombinedRenderBatchTotal === "number"
           && pendingCombinedRenderBatchTotal > 0)) {
-      if (typeof applyVolumePayloadDisplay === "function") {
-        var heapPayload = activeVolumePayload() || lastVolumePayload || volumePayload();
-        if (heapPayload) applyVolumePayloadDisplay(heapPayload, "chimerax");
-      }
+      var heapPayload = activeVolumePayload() || lastVolumePayload || volumePayload();
+      if (heapPayload) applyVolumePayloadDisplay(heapPayload, "chimerax");
       clearPendingCombinedRenderAfterDecode();
       updateGenerateVolumesButtonLabel();
-      if (typeof updateGenerateVolumesButtonLabel === "function") {
-        updateGenerateVolumesButtonLabel();
-      }
+      updateGenerateVolumesButtonLabel();
       return true;
     }
-    if (typeof updateGenerateVolumesButtonLabel === "function") {
-      updateGenerateVolumesButtonLabel();
-    }
-    var session = typeof ensureTrajectorySession === "function"
-      ? ensureTrajectorySession()
-      : null;
+    updateGenerateVolumesButtonLabel();
+    var session = ensureTrajectorySession();
     // Cancel any stuck prior render so a fresh click always starts work.
     if (session && session._pipeline && typeof session._pipeline.cancel === "function"
         && session._pipeline.isRendering && session._pipeline.isRendering()) {
       session._pipeline.cancel();
     }
-    if (!session || typeof session.renderVolumes !== "function") {
-      if (typeof syncManualChimeraxDisplay === "function"
-          && (catalogAnchorRenderModeActive()
+    if (!session) {
+      if ((catalogAnchorRenderModeActive()
             || directEndpointAnchorRenderModeActive()
             || analyzeVolumeCatalogSelectionActive())) {
         trajRenderFetchContext = { mode: "catalog" };
@@ -3251,36 +3174,28 @@
       return false;
     }
     if (catalogAnchorRenderModeActive()) {
-      if (typeof alignSessionVolumeSlotsToIds === "function"
-          && manualSelectedVolIds.length >= 2) {
+      if (manualSelectedVolIds.length >= 2) {
         alignSessionVolumeSlotsToIds(manualSelectedVolIds.slice());
       }
       prepareCompactCatalogVolumeChromeForRender();
       trajRenderFetchContext = { mode: "catalog", userInitiated: true };
     } else if (directEndpointAnchorRenderModeActive()) {
-      if (typeof syncManualInterpolatedVolumeCatalogForCount === "function") {
-        syncManualInterpolatedVolumeCatalogForCount({ forceExpand: true });
-      }
+      syncManualInterpolatedVolumeCatalogForCount({ forceExpand: true });
       trajRenderFetchContext = { mode: "catalog", userInitiated: true };
     } else if (hasGeneratedTrajectoryVolumes() && lastTrajectoryVolumeCacheId) {
       // Catalog + cache bridge fills anchors/endpoints and decoded interiors together.
       var useCatalogBridge = analyzeVolumeCatalogSelectionActive()
         || (manualSelectedVolIds && manualSelectedVolIds.length >= 2)
-        || (typeof directTraceCatalogCacheRenderBridgeActive === "function"
-          && directTraceCatalogCacheRenderBridgeActive());
+        || (directTraceCatalogCacheRenderBridgeActive());
       trajRenderFetchContext = useCatalogBridge
         ? { mode: "catalog", userInitiated: true }
         : { mode: "cache", userInitiated: true };
     } else {
       trajRenderFetchContext = { mode: "catalog", userInitiated: true };
     }
-    if (typeof hydrateVolumeStateFromPage === "function") {
-      hydrateVolumeStateFromPage();
-    }
-    var pathN = typeof latentTrajectoryPointCount === "function"
-      ? latentTrajectoryPointCount()
-      : 0;
-    if (typeof ensureSessionSlotsAlignedToPath === "function" && pathN >= 2) {
+    hydrateVolumeStateFromPage();
+    var pathN = latentTrajectoryPointCount();
+    if (pathN >= 2) {
       ensureSessionSlotsAlignedToPath(pathN);
     }
     // Post-Decode combined Render uses inactive-tick indices (button debt).
@@ -3290,16 +3205,13 @@
       indices: Array.isArray(opts.indices) ? opts.indices : undefined
     };
     if (!renderOpts.forceAll
-        && (!Array.isArray(renderOpts.indices) || !renderOpts.indices.length)
-        && typeof catalogAnchorInactiveTickIndices === "function") {
+        && (!Array.isArray(renderOpts.indices) || !renderOpts.indices.length)) {
       var catalogBatch = catalogAnchorInactiveTickIndices();
       if (catalogBatch && catalogBatch.length) {
         renderOpts.indices = catalogBatch.slice();
-      } else if (typeof catalogAnchorRenderModeActive === "function"
-          && catalogAnchorRenderModeActive()
+      } else if (catalogAnchorRenderModeActive()
           && manualSelectedVolIds
           && manualSelectedVolIds.length >= 2
-          && typeof catalogAnchorsMissingChimeraxCount === "function"
           && catalogAnchorsMissingChimeraxCount() > 0) {
         renderOpts.indices = [];
         for (var cbi = 0; cbi < manualSelectedVolIds.length; cbi++) {
@@ -3309,10 +3221,11 @@
     }
     session.renderVolumes(renderOpts).then(function() {
       updateGenerateVolumesButtonLabel();
-    }).catch(function() {
+    }).catch(function(err) {
+      console.error("[cryodrgn] decode and render of trajectory volumes failed", err);
       clearPendingCombinedRenderAfterDecode();
       updateGenerateVolumesButtonLabel();
-      if (typeof setTrajStatus === "function") {
+      if (!ungeneratedCatalogVolumeSelection()) {
         setTrajStatus("ChimeraX rendering failed to start.", false);
       }
     });
@@ -3354,9 +3267,7 @@
     } else if (!hasVol) {
       ensureSliceBackendWhenVolumesMissing();
     }
-    if (typeof syncTrajVolumeColorCovariateControl === "function") {
-      syncTrajVolumeColorCovariateControl();
-    }
+    syncTrajVolumeColorCovariateControl();
   }
 
   function hasVolumeDisplayContent(backend) {
@@ -3374,24 +3285,12 @@
 
   function hideTrajVolPopoutModalDom() {
     if (!trajVolPopoutModal || trajVolPopoutModal.hidden) return;
-    if (window.CryoDashModal) {
-      CryoDashModal.close(trajVolPopoutModal, { restoreFocus: btnTrajVolDockBelow });
-    } else {
-      trajVolPopoutModal.hidden = true;
-      trajVolPopoutModal.setAttribute("aria-hidden", "true");
-      document.body.classList.remove("cryo-explorer-save-modal-open");
-    }
+    CryoDashModal.close(trajVolPopoutModal, { restoreFocus: btnTrajVolDockBelow });
   }
 
   function showTrajVolPopoutModalDom() {
     if (!trajVolPopoutModal || !trajVolPopoutModal.hidden) return;
-    if (window.CryoDashModal) {
-      CryoDashModal.open(trajVolPopoutModal);
-    } else {
-      trajVolPopoutModal.hidden = false;
-      trajVolPopoutModal.setAttribute("aria-hidden", "false");
-      document.body.classList.add("cryo-explorer-save-modal-open");
-    }
+    CryoDashModal.open(trajVolPopoutModal);
   }
 
   function closeTrajVolPopoutModal() {

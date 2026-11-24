@@ -374,7 +374,8 @@ class TestPairGridPointRaster:
 
     @staticmethod
     def _render(mode: str, x, y, rgb, size: float, alpha: float) -> np.ndarray:
-        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
 
         from cryodrgn.dashboard.plots_pair_grid import (
             _add_points_image,
@@ -382,7 +383,10 @@ class TestPairGridPointRaster:
             _panel_pixels,
         )
 
-        fig = plt.figure(figsize=(2.5, 2.5), dpi=100)
+        # No pyplot and an explicit facecolor: this module's live server may still be
+        # drawing a pair grid on its own thread, and rcParams are process-wide.
+        fig = Figure(figsize=(2.5, 2.5), dpi=100, facecolor="white")
+        FigureCanvasAgg(fig)
         ax = fig.add_axes((0, 0, 1, 1))
         ax.set_xlim(-3, 3)
         ax.set_ylim(-3, 3)
@@ -400,7 +404,6 @@ class TestPairGridPointRaster:
             ax.scatter(x, y, c=rgb, s=size, alpha=alpha, linewidths=0)
         fig.canvas.draw()
         image = np.asarray(fig.canvas.buffer_rgba())[..., :3].astype(int)
-        plt.close(fig)
         return image
 
     @pytest.mark.parametrize(

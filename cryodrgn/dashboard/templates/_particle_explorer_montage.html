@@ -79,6 +79,9 @@
       <fieldset id="cryo-explorer-image-cache-fieldset" class="cryo-explorer-montage-group cryo-explorer-montage-group--panel-body">
         <legend class="cryo-explorer-montage-group__legend--visually-hidden">Load particle images into cache to display in grid</legend>
         <div id="cryo-explorer-cache-load-body" class="cryo-explorer-cache-load-body">
+        {% if particle_images_notice %}
+        <p id="particle-images-notice" class="cryo-dash-legend-note">{{ particle_images_notice }}</p>
+        {% endif %}
         <div class="cryo-explorer-load-images-toolbar">
           <label class="cryo-explorer-cache-size-label" for="montage-cache-size-input">
             <span class="cryo-explorer-cache-size-label__text" id="montage-cache-size-label-text">Cache size</span>

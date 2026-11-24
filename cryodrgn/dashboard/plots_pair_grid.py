@@ -103,10 +103,9 @@ def _new_pair_grid_figure(
     ``j``. Call inside :func:`ezlab_matplotlib_rc`.
     """
     geom = _pair_grid_geometry(zdim)
-    with sns.axes_style(
-        "white",
-        rc={"axes.facecolor": _DASHBOARD_CREAM, "figure.facecolor": _DASHBOARD_CREAM},
-    ):
+    # The cream backgrounds are set on the figure and on each cell below, not through
+    # rcParams, which every thread's figures read.
+    with sns.axes_style("white"):
         fig, axes = plt.subplots(
             zdim,
             zdim,
@@ -667,15 +666,19 @@ def pair_grid_png(
                 if px is not None:
                     layers.append((ax, px, points))
 
-        def composite(layer: tuple) -> np.ndarray:
-            _, px, (x, y, colour, alpha, size) = layer
-            return _composite_points(px, x, y, colour, alpha, size, dpi)
+    # Compositing (about half the time) uses NumPy only: other renders may hold the
+    # Matplotlib lock meanwhile.
+    def composite(layer: tuple) -> np.ndarray:
+        _, px, (x, y, colour, alpha, size) = layer
+        return _composite_points(px, x, y, colour, alpha, size, dpi)
 
-        if workers > 1 and len(layers) > 1:
-            with ThreadPoolExecutor(max_workers=min(workers, len(layers))) as pool:
-                images = list(pool.map(composite, layers))
-        else:
-            images = [composite(layer) for layer in layers]
+    if workers > 1 and len(layers) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(layers))) as pool:
+            images = list(pool.map(composite, layers))
+    else:
+        images = [composite(layer) for layer in layers]
+
+    with ezlab_matplotlib_rc():
         for (ax, px, _), img in zip(layers, images):
             _add_points_image(ax, px, img)
 

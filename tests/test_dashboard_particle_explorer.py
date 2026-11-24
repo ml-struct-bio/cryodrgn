@@ -7,19 +7,31 @@ import json
 import os
 import pickle
 import re
+import shutil
 import tempfile
+import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
+import yaml
 
+from cryodrgn.dashboard import app as dash_app
 from cryodrgn.dashboard.context import (
     PRELOAD_CACHE,
     EXPERIMENT_STORE,
     clear_experiment_caches,
 )
-from cryodrgn.dashboard.data import DashboardExperiment
+from cryodrgn.dashboard.data import (
+    TILT_ABINIT_NO_EXPORT_MSG,
+    TILT_ABINIT_NO_IMAGES_MSG,
+    DashboardExperiment,
+    is_tilt_series_abinit,
+    list_z_epochs,
+    load_experiment,
+    particle_image_array,
+)
 from cryodrgn.dashboard.particle_explorer import (
     _chimerax_render_cmds,
     _coerce_z_decode_matrix,
@@ -64,6 +76,19 @@ pytestmark = pytest.mark.dashboard
 
 class TestChimeraxRenderCmds:
     """Pure-function sanity checks for the extracted ChimeraX helper."""
+
+    def test_cycle_fit_emits_view_pad_before_save(self) -> None:
+        cmds = _chimerax_render_cmds(
+            "/tmp/x.mrc",
+            "/tmp/x.png",
+            100,
+            vol_name="vol000",
+            turn_y=None,
+            fit_volume_in_view=True,
+        )
+        pad_idx = next(i for i, c in enumerate(cmds) if c.startswith("view #1 pad"))
+        save_idx = next(i for i, c in enumerate(cmds) if c.startswith("save "))
+        assert pad_idx < save_idx
 
     def test_static_view_has_no_turn(self) -> None:
         cmds = _chimerax_render_cmds(
@@ -1165,6 +1190,206 @@ class TestSaveSelectionRoundTrip:
         assert np.array_equal(inverse, np.setdiff1d(all_ds, expected))
 
 
+TILTS_PER_PARTICLE = 3
+
+
+def _copy_run_without_weights(src: str, dst: Path) -> str:
+    """Copy the fixture run for tests that never decode volumes.
+
+    The model weights make up 450 MB of the 475 MB fixture.
+    """
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("weights*.pkl"))
+    return str(dst)
+
+
+def _rewrite_as_tilt_abinit_run(workdir: str, *, ind: np.ndarray | None = None) -> None:
+    """Edit a copy of the fixture run so that it reads like a tilt-series ab initio run.
+
+    ``cryodrgn abinit`` on tilt series marks its config with
+    ``training.subtomogram_averaging`` and sets no ``model_args.encode_mode``. Its
+    ``z.N.pkl`` keeps one row per particle, while the CTF table, ``pose.N.pkl``
+    and an ``ind`` filter have one row per tilt image.
+    """
+    cfg_path = os.path.join(workdir, "config.yaml")
+    with open(cfg_path) as fh:
+        cfg = yaml.safe_load(fh)
+    ds_args = cfg["dataset_args"]
+
+    def _per_tilt(arr: np.ndarray) -> np.ndarray:
+        return np.repeat(np.asarray(arr), TILTS_PER_PARTICLE, axis=0)
+
+    with open(ds_args.pop("poses"), "rb") as fh:
+        rot, trans = pickle.load(fh)
+    epoch = max(list_z_epochs(workdir))
+    with open(os.path.join(workdir, f"pose.{epoch}.pkl"), "wb") as fh:
+        pickle.dump((_per_tilt(rot), _per_tilt(trans)), fh)
+    with open(ds_args["ctf"], "rb") as fh:
+        ctf = pickle.load(fh)
+    ds_args["ctf"] = os.path.join(workdir, "ctf_per_tilt.pkl")
+    with open(ds_args["ctf"], "wb") as fh:
+        pickle.dump(_per_tilt(ctf), fh)
+    if ind is not None:
+        ds_args["ind"] = os.path.join(workdir, "ind_tilt_images.pkl")
+        with open(ds_args["ind"], "wb") as fh:
+            pickle.dump(np.asarray(ind), fh)
+    cfg["model_args"].pop("encode_mode", None)
+    cfg["training"] = {"subtomogram_averaging": True}
+    with open(cfg_path, "w") as fh:
+        yaml.safe_dump(cfg, fh)
+
+
+@pytest.fixture(scope="module")
+def tilt_abinit_workdir(dashboard_workdir: str, tmp_path_factory) -> str:
+    workdir = _copy_run_without_weights(
+        dashboard_workdir, tmp_path_factory.mktemp("tilt_abinit") / "cryo_out"
+    )
+    _rewrite_as_tilt_abinit_run(workdir)
+    return workdir
+
+
+class TestTiltSeriesAbinitGuard:
+    """Tilt-series ab initio runs: plotted rows are particles, images are per tilt.
+
+    Row ``i`` of such a run is particle ``i``, but image ``i`` of its stack and
+    entry ``i`` of its ``--ind`` filter are tilt images of other particles. The
+    dashboard has no particle-to-tilt map yet, so it must refuse to show
+    thumbnails or write index files rather than use the wrong rows.
+    """
+
+    @pytest.fixture
+    def tilt_client(self, tilt_abinit_workdir: str):
+        app = dash_app.create_app(workdir=tilt_abinit_workdir)
+        with app.test_client() as client:
+            yield client
+
+    def test_detected_from_the_training_section_of_the_config(self) -> None:
+        assert is_tilt_series_abinit({"training": {"subtomogram_averaging": True}})
+        assert not is_tilt_series_abinit({"training": {"subtomogram_averaging": False}})
+        assert not is_tilt_series_abinit({"training": {}})
+        assert not is_tilt_series_abinit({"training": None})
+        assert not is_tilt_series_abinit({"model_args": {"encode_mode": "tilt"}})
+
+    def test_rows_are_particles(self, tilt_abinit_workdir: str) -> None:
+        exp = load_experiment(tilt_abinit_workdir)
+        n_particles = exp.z.shape[0]
+        assert exp.tilt_abinit is True
+        assert len(exp.plot_df) == n_particles
+        np.testing.assert_array_equal(exp.all_indices, np.arange(n_particles))
+        # Per-tilt poses and CTF values cannot be attached to per-particle rows.
+        for col in ("theta", "tx", "df1"):
+            assert col not in exp.plot_df.columns, col
+        assert exp.particle_images_unavailable == TILT_ABINIT_NO_IMAGES_MSG
+        assert exp.selection_export_unavailable == TILT_ABINIT_NO_EXPORT_MSG
+
+    def test_filter_over_tilt_images_does_not_renumber_the_particles(
+        self, dashboard_workdir: str, tmp_path
+    ) -> None:
+        workdir = _copy_run_without_weights(dashboard_workdir, tmp_path / "cryo_out")
+        n_tilt_images = 100 * TILTS_PER_PARTICLE
+        _rewrite_as_tilt_abinit_run(workdir, ind=np.arange(0, n_tilt_images, 2))
+        exp = load_experiment(workdir)
+        np.testing.assert_array_equal(exp.all_indices, np.arange(exp.z.shape[0]))
+
+    def test_saving_a_selection_is_refused_and_nothing_is_written(
+        self, tilt_client, tmp_path
+    ) -> None:
+        r = tilt_client.post(
+            "/api/save_selection",
+            json={
+                "rows": [0, 1, 2],
+                "basename": "picked",
+                "sel_dir": str(tmp_path),
+                "save_inverse": True,
+            },
+        )
+        assert r.status_code == 400
+        assert r.get_json()["error"] == TILT_ABINIT_NO_EXPORT_MSG
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "/api/preload_images?x=UMAP1&y=UMAP2&selected_rows=0,1,2,3",
+            "/api/preview_montage?rows=0,1",
+        ],
+    )
+    def test_thumbnails_are_refused_with_the_reason(self, tilt_client, url) -> None:
+        r = tilt_client.get(url)
+        assert r.status_code == 400
+        assert r.get_json()["error"] == TILT_ABINIT_NO_IMAGES_MSG
+
+    def test_image_helpers_do_not_read_another_particles_image(
+        self, tilt_abinit_workdir: str
+    ) -> None:
+        exp = load_experiment(tilt_abinit_workdir)
+        assert particle_thumbnail_b64_from_row(exp, 0) is None
+        with pytest.raises(RuntimeError, match="tilt-series ab initio"):
+            particle_image_array(exp, 0)
+
+    def test_plot_inds_file_is_ignored_with_a_warning(
+        self, tilt_abinit_workdir: str, tmp_path, caplog
+    ) -> None:
+        exp = load_experiment(tilt_abinit_workdir)
+        pkl = tmp_path / "plot_inds.pkl"
+        with open(pkl, "wb") as fh:
+            pickle.dump(np.array([2, 4, 6]), fh)
+        with caplog.at_level("WARNING"):
+            assert load_plot_df_rows_from_plot_inds_file(exp, str(pkl)) == []
+        assert "Ignoring --plot-inds" in caplog.text
+
+    def test_explorer_page_says_what_is_turned_off(self, tilt_client) -> None:
+        html = tilt_client.get("/explorer").get_data(as_text=True)
+        assert 'id="particle-images-notice"' in html
+        assert 'id="selection-export-notice"' in html
+        assert TILT_ABINIT_NO_IMAGES_MSG in html
+        assert TILT_ABINIT_NO_EXPORT_MSG in html
+
+    @pytest.mark.parametrize(
+        "path", ["/", "/explorer", "/pairplot", "/latent-3d", "/trajectory"]
+    )
+    def test_latent_space_views_stay_available(self, tilt_client, path: str) -> None:
+        assert tilt_client.get(path).status_code == 200, path
+
+    def test_scatter_plots_every_particle(self, tilt_client) -> None:
+        assert explorer_scatter_rows(tilt_client) == list(range(100))
+
+    def test_single_particle_runs_are_unaffected(
+        self, dashboard_experiment: DashboardExperiment, flask_client
+    ) -> None:
+        assert dashboard_experiment.tilt_abinit is False
+        assert dashboard_experiment.particle_images_unavailable is None
+        assert dashboard_experiment.selection_export_unavailable is None
+        html = flask_client.get("/explorer").get_data(as_text=True)
+        assert 'id="particle-images-notice"' not in html
+        assert 'id="selection-export-notice"' not in html
+
+
+class TestPoseFileWithoutTranslations:
+    """``abinit --no-trans`` saves the rotations alone, not a (rot, trans) pair."""
+
+    def test_rotations_only_pose_file_loads(
+        self, dashboard_workdir: str, tmp_path
+    ) -> None:
+        workdir = _copy_run_without_weights(dashboard_workdir, tmp_path / "cryo_out")
+        cfg_path = os.path.join(workdir, "config.yaml")
+        with open(cfg_path) as fh:
+            cfg = yaml.safe_load(fh)
+        with open(cfg["dataset_args"].pop("poses"), "rb") as fh:
+            rot, _trans = pickle.load(fh)
+        epoch = max(list_z_epochs(workdir))
+        with open(os.path.join(workdir, f"pose.{epoch}.pkl"), "wb") as fh:
+            pickle.dump(np.asarray(rot), fh)
+        with open(cfg_path, "w") as fh:
+            yaml.safe_dump(cfg, fh)
+
+        exp = load_experiment(workdir)
+        assert len(exp.plot_df) == exp.z.shape[0]
+        for col in ("theta", "phi", "psi"):
+            assert col in exp.plot_df.columns, col
+        for col in ("tx", "ty"):
+            assert col not in exp.plot_df.columns, col
+
+
 class TestApiCovariateThresholdRows:
     def test_threshold_api_returns_rows(self, flask_client) -> None:
         r = flask_client.post(
@@ -1735,6 +1960,262 @@ class TestParticleExplorerBrowserSmoke:
             playwright_page, dashboard_volumes_ineligible_live_url
         )
         assert out["volumes_panel"] is False
+
+
+class TestExplorerScatterSupersededRequest:
+    """Two quick colour changes whose replies arrive in the wrong order.
+
+    The colour menu then reads ``znorm``, and the plot must show ``znorm`` too:
+    the late reply to the first change belongs to a request that has been
+    replaced, so neither its figure nor its failure may reach the page.
+    """
+
+    pytestmark = pytest.mark.browser
+
+    _STATE_JS = """() => {
+      var gd = document.getElementById('scatter');
+      var meta = (gd.layout && gd.layout.meta) || {};
+      var status = document.getElementById('scatter-plot-status');
+      return {
+        menu: document.getElementById('sc').value,
+        colorMode: meta.cdrgn_color_mode || 'none',
+        legendTitle: (meta.cdrgn_color_legend || {}).title || null,
+        loading: !!document.querySelector('.cryo-plot-rendering-overlay--show'),
+        status: status ? status.textContent : ''
+      };
+    }"""
+
+    def _state_after_late_first_reply(
+        self, page, base_url: str, *, fails: bool
+    ) -> dict:
+        from tests.conftest import (
+            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+            explorer_open_scatter_ready,
+        )
+
+        explorer_open_scatter_ready(page, base_url)
+        held: list = []
+
+        def _hold_first_labels_request(route) -> None:
+            if "color=labels" in route.request.url and not held:
+                held.append(route)  # answered below, after the znorm reply
+                return
+            route.continue_()
+
+        page.route("**/api/scatter?*", _hold_first_labels_request)
+        try:
+            page.select_option("#sc", "labels")
+            deadline = time.monotonic() + DASHBOARD_BROWSER_FAST_TIMEOUT_MS / 1000
+            while not held and time.monotonic() < deadline:
+                page.wait_for_timeout(50)
+            assert held, "the first colour change did not request a scatter"
+
+            page.select_option("#sc", "znorm")
+            page.wait_for_function(
+                f"""() => {{
+                  var s = ({self._STATE_JS})();
+                  return s.legendTitle === 'znorm' && !s.loading;
+                }}""",
+                timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+            )
+
+            with page.expect_response(
+                lambda r: "color=labels" in r.url,
+                timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+            ) as late:
+                if fails:
+                    held[0].fulfill(
+                        status=500,
+                        content_type="application/json",
+                        body='{"error": "simulated failure"}',
+                    )
+                else:
+                    held[0].continue_()
+            late.value.finished()
+            # Time for the page to act on the late reply, were it to act on it.
+            page.wait_for_timeout(1500)
+            return page.evaluate(self._STATE_JS)
+        finally:
+            page.unroute("**/api/scatter?*")
+
+    def test_late_figure_does_not_replace_the_newer_one(
+        self, playwright_page, dashboard_live_url
+    ) -> None:
+        state = self._state_after_late_first_reply(
+            playwright_page, dashboard_live_url, fails=False
+        )
+        assert state["menu"] == "znorm"
+        assert state["colorMode"] == "continuous", state
+        assert state["legendTitle"] == "znorm", state
+        assert state["loading"] is False
+
+    def test_late_failure_is_not_reported_on_the_newer_plot(
+        self, playwright_page, dashboard_live_url, browser_problems
+    ) -> None:
+        browser_problems.allow(r"HTTP 500 GET /api/scatter", r"simulated failure")
+        state = self._state_after_late_first_reply(
+            playwright_page, dashboard_live_url, fails=True
+        )
+        assert state["legendTitle"] == "znorm", state
+        assert state["status"] == "", state
+        assert state["loading"] is False
+
+
+_COUNT_SCATTER_PLOTLY_CALLS_JS = """
+() => {
+  window.__scatterCalls = [];
+  if (window.__scatterCallsCounted) return;
+  window.__scatterCallsCounted = true;
+  ['newPlot', 'react', 'restyle', 'relayout', 'update', 'addTraces', 'deleteTraces',
+   'redraw'].forEach(function (name) {
+    var fn = Plotly[name];
+    Plotly[name] = function (gd) {
+      var el = typeof gd === 'string' ? document.getElementById(gd) : gd;
+      if (el && el.id === 'scatter') window.__scatterCalls.push(name);
+      return fn.apply(this, arguments);
+    };
+  });
+}
+"""
+
+_SCATTER_DRAWN_STATE_JS = """
+() => {
+  var gd = document.getElementById('scatter');
+  var shapes = (gd.layout && gd.layout.shapes) || [];
+  return {
+    calls: window.__scatterCalls.slice(),
+    traceTypes: gd.data.map(function (t) { return t.type; }),
+    selected: gd.data[0].selectedpoints ? gd.data[0].selectedpoints.length : 0,
+    regionShapes: shapes.filter(function (s) {
+      return String(s.name || '').indexOf('cdrgn_commit_shape') === 0;
+    }).length,
+    shapeNodes: gd.querySelectorAll('g[class*="shapelayer"] path[data-index]').length,
+    selections: ((gd.layout && gd.layout.selections) || []).length
+  };
+}
+"""
+
+
+class TestExplorerRedraws:
+    """A control change should draw the scatter once.
+
+    Every Plotly call that touches a trace or the selection redraws all the points. After
+    drawing a new figure the page used to add the highlight trace, re-apply the selection
+    and re-draw the region overlays as six more such calls (and a dozen more on an axis
+    change, on a plot it was about to replace).
+    """
+
+    pytestmark = pytest.mark.browser
+
+    BOX = dict(x0=0.05, x1=0.45, y0=0.05, y1=0.95)
+
+    @pytest.fixture
+    def explorer(self, playwright_page, dashboard_live_url):
+        from tests.conftest import explorer_open_scatter_ready
+
+        explorer_open_scatter_ready(playwright_page, dashboard_live_url)
+        return playwright_page
+
+    @staticmethod
+    def _change(page, select_id: str, value: str) -> dict:
+        """Change a menu, wait for the new scatter to settle, return what was drawn."""
+        from tests.conftest import (
+            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+            _dashboard_smoke_set_select_value,
+        )
+
+        page.evaluate(_COUNT_SCATTER_PLOTLY_CALLS_JS)
+        _dashboard_smoke_set_select_value(page, select_id, value)
+        page.wait_for_function(
+            "() => window.__scatterCalls.indexOf('react') >= 0",
+            timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+            polling=50,
+        )
+        page.wait_for_function(
+            """() => !document.getElementById('scatter-rendering-overlay')
+                  .classList.contains('cryo-plot-rendering-overlay--show')""",
+            timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+        )
+        # Past the page's fallback timer and the frames it queues after a draw.
+        page.wait_for_timeout(1200)
+        return page.evaluate(_SCATTER_DRAWN_STATE_JS)
+
+    def test_the_scatter_opens_with_its_hidden_highlight_trace(self, explorer) -> None:
+        """The trace is now part of the figure drawn, no longer added after the draw."""
+        state = explorer.evaluate(
+            """() => document.getElementById('scatter').data.map(function (t) {
+              return [t.type, t.visible === undefined ? true : t.visible];
+            })"""
+        )
+        assert state == [["scattergl", True], ["scatter", False]]
+
+    def test_a_colour_change_draws_the_scatter_once(self, explorer) -> None:
+        state = self._change(explorer, "sc", "labels")
+        assert state["calls"] == ["react"]
+        assert state["traceTypes"] == ["scattergl", "scatter"]
+
+    def test_selection_and_region_survive_a_colour_change_in_that_one_draw(
+        self, explorer
+    ) -> None:
+        from tests.conftest import (
+            explorer_commit_scatter_region,
+            explorer_scatter_region_state,
+        )
+
+        explorer_commit_scatter_region(explorer, expect_regions=1, **self.BOX)
+        before = explorer_scatter_region_state(explorer)
+        assert before["selectedPointCount"], "the box must select some particles"
+
+        state = self._change(explorer, "sc", "znorm")
+        assert state["calls"] == ["react"]
+        assert state["selected"] == before["selectedPointCount"]
+        assert state["regionShapes"] == 1
+        assert state["selections"] == 0
+        after = explorer_scatter_region_state(explorer)
+        assert after["shapeNames"] == before["shapeNames"]
+        assert after["selCountText"] == before["selCountText"]
+
+    def test_an_axis_change_takes_the_region_outline_off_the_plot(
+        self, explorer
+    ) -> None:
+        """Plotly keeps the SVG node of a removed shape that was drawn between grid and
+        traces, so a plot that is merely given fewer shapes still shows the old box."""
+        from tests.conftest import explorer_commit_scatter_region
+
+        explorer_commit_scatter_region(explorer, expect_regions=1, **self.BOX)
+        explorer.evaluate(_COUNT_SCATTER_PLOTLY_CALLS_JS)
+        with_region = explorer.evaluate(_SCATTER_DRAWN_STATE_JS)
+        assert with_region["shapeNodes"] >= 1, "the region outline should be drawn"
+
+        state = self._change(explorer, "sx", "PC1")
+        assert state["regionShapes"] == 0
+        assert state["shapeNodes"] == 0, "the old region outline is still on the plot"
+        assert state["selected"] == 0
+        assert state["selections"] == 0
+        assert state["calls"].count("react") == 1
+        # Deleting shapes redraws no points; nothing else may touch the old plot.
+        assert set(state["calls"]) <= {"react", "relayout"}
+        assert state["calls"].count("relayout") <= 2
+
+    def test_a_legend_switch_restyles_the_selection_without_relayouts(
+        self, explorer
+    ) -> None:
+        """With no lasso or box on the plot there is no selection geometry to clear."""
+        self._change(explorer, "sc", "labels")
+        explorer.evaluate(_COUNT_SCATTER_PLOTLY_CALLS_JS)
+        explorer.locator(
+            "#color-discrete-switches input[type='checkbox']"
+        ).first.click()
+        explorer.wait_for_function(
+            "() => (document.getElementById('scatter').data[0].selectedpoints || []).length > 0",
+            timeout=30_000,
+        )
+        explorer.wait_for_timeout(1200)
+        state = explorer.evaluate(_SCATTER_DRAWN_STATE_JS)
+        assert state["selected"] > 0
+        assert "relayout" not in state["calls"], state["calls"]
+        assert "react" not in state["calls"], state["calls"]
+        assert state["calls"].count("restyle") <= 2, state["calls"]
 
 
 class TestParticleExplorerMultiRegionSelection:

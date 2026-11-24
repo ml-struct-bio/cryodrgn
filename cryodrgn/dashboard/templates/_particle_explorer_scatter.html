@@ -41,6 +41,9 @@
         <legend>Create indices file</legend>
         <p class="cryo-dash-legend-note">Active after you select particles on the plot, with the color histogram, or
           with discrete color toggles.</p>
+        {% if selection_export_notice %}
+        <p id="selection-export-notice" class="cryo-dash-legend-note">{{ selection_export_notice }}</p>
+        {% endif %}
         <div class="cryo-explorer-save-btns">
           <button type="button" class="btn cryo-explorer-save-btn" id="save-indices-pkl">
             <span class="cryo-explorer-save-btn__text">

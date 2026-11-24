@@ -137,7 +137,7 @@ def montage_bytes(exp: DashboardExperiment, row_indices: list[int]) -> bytes:
             ax.imshow(disp, cmap="gray")
             ax.set_title(f"idx {int(exp.plot_df.iloc[rows[i]]['index'])}", fontsize=8)
             ax.axis("off")
-        plt.tight_layout()
+        fig.tight_layout()  # not ``plt.``: that lays out the current figure
         buf = io.BytesIO()
         fig.savefig(buf, format="png", bbox_inches="tight", dpi=120)
         plt.close(fig)

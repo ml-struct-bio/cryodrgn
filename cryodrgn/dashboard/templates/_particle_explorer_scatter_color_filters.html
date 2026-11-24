@@ -47,15 +47,8 @@
       }
       equalizeMontageActionButtonWidths();
       if (explorerColorLegend) {
-        if (typeof explorerColorLegend.fitDiscreteSwitchColumnWidths === "function") {
-          explorerColorLegend.fitDiscreteSwitchColumnWidths();
-        }
-        if (typeof explorerColorLegend.fitDiscreteLegendScrollRegion === "function") {
-          explorerColorLegend.fitDiscreteLegendScrollRegion();
-        }
-        if (typeof explorerColorLegend.measureDiscreteInvertAsideColumn === "function") {
-          explorerColorLegend.measureDiscreteInvertAsideColumn();
-        }
+        explorerColorLegend.fitDiscreteSwitchColumnWidths();
+        explorerColorLegend.fitDiscreteLegendScrollRegion();
       }
     });
   }

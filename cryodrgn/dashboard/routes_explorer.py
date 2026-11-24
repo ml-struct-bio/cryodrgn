@@ -79,7 +79,10 @@ from cryodrgn.dashboard.preload import (
     montage_bytes,
     sample_plot_df_rows_for_preload,
 )
-from cryodrgn.dashboard.chimerax_animation import chimerax_view_matrix_camera_arg
+from cryodrgn.dashboard.chimerax_animation import (
+    ChimeraxUnavailableError,
+    chimerax_view_matrix_camera_arg,
+)
 from cryodrgn.dashboard.volume_slice_viewer import (
     analyze_volume_by_id_payload,
     analyze_volume_markers_payload,
@@ -227,6 +230,8 @@ def api_save_selection():
     Optional inverse index included when requested.
     """
     e: DashboardExperiment = g.dashboard_exp
+    if e.selection_export_unavailable:
+        return jsonify(error=e.selection_export_unavailable), 400
     data = _request_json_dict()
     rows_raw = data.get("rows")
     if not isinstance(rows_raw, list) or len(rows_raw) == 0:
@@ -460,6 +465,8 @@ def explorer():
         explorer_scatter_max_points=_particle_explorer_scatter_max_points(),
         explorer_scatter_cap_from_env=_particle_explorer_scatter_cap_from_env(),
         scatter_plotted_n=scatter_plotted_n,
+        particle_images_notice=e.particle_images_unavailable or "",
+        selection_export_notice=e.selection_export_unavailable or "",
     )
 
 
@@ -539,7 +546,7 @@ def api_explorer_volume_media():
                 rows=rows,
             )
         return jsonify(error='mode must be "static" or "animate".'), 400
-    except EnvironmentError as err:
+    except ChimeraxUnavailableError as err:
         return jsonify(error=str(err), need_chimerax=True), 503
     except ValueError as err:
         return jsonify(error=str(err)), 400
@@ -691,7 +698,7 @@ def api_volume_viewer_analyze_volumes_chimerax_batch():
             volume_colors=volume_colors,
         )
         return jsonify(payload)
-    except EnvironmentError as err:
+    except ChimeraxUnavailableError as err:
         return jsonify(error=str(err), need_chimerax=True), 503
     except ValueError as err:
         return jsonify(error=str(err)), 400
@@ -1334,6 +1341,8 @@ def api_latent3d_discrete_gif():
 
 def api_preview_montage():
     e: DashboardExperiment = g.dashboard_exp
+    if e.particle_images_unavailable:
+        return jsonify(error=e.particle_images_unavailable), 400
     raw = request.args.get("rows", "")
     if not raw.strip():
         return Response(montage_bytes(e, []), mimetype="image/png")
@@ -1375,6 +1384,9 @@ def api_preload_images():
 
     if not e.can_preview_particles:
         return jsonify(rows=[], images=[], elapsed=0)
+    if e.particle_images_unavailable:
+        # The explorer shows this text in its image-cache status line.
+        return jsonify(error=e.particle_images_unavailable), 400
 
     cols = e.plot_df.columns
     restrict_list: list[int] | None = None

@@ -19,9 +19,9 @@
       hideColorHistogram();
       return;
     }
-    if (explorerColorLegend && typeof explorerColorLegend.refresh === "function") {
+    if (explorerColorLegend) {
       explorerColorLegend.refresh().then(function() {
-        if (explorerColorLegend && typeof explorerColorLegend.syncThresholdMirrorFromHost === "function") {
+        if (explorerColorLegend) {
           explorerColorLegend.syncThresholdMirrorFromHost({
             thresholdCol: sc.value,
             level: colorThresholdLevel,
@@ -69,8 +69,6 @@
     syncColorHistModeCheckboxCaption();
     if (explorerColorLegend) explorerColorLegend.setDiscreteCheckedKeys([]);
   }
-
-
 
   var PLOTLY = CryoPlotlyArrays;
   var customdataLength = PLOTLY.customdataLength;
@@ -219,8 +217,6 @@
   var GRID_HIGHLIGHT_LINE_WIDTH = 2.5;
   /** White ring around grid-letter marker circles (fill still reflects covariate / selection). */
   var GRID_HIGHLIGHT_MARKER_LINE_COLOR = "#ffffff";
-  /** Match ``scatter_json`` marker opacity for the main explorer scatter trace. */
-  var EXPLORER_SCATTER_MARKER_OPACITY = 0.35;
   var GRID_HIGHLIGHT_MARKER_OPACITY = 0.53;
   /** Grid letters on the scatter plot (HTML overlay + Plotly trace) are always white. */
   var GRID_HIGHLIGHT_TEXT_COLOR = "#ffffff";
@@ -335,8 +331,20 @@
     restyleData["unselected.textfont.opacity"] = [1];
   }
 
+  /* The nudge below is a full redraw of the scatter (it restyles ``type``). It is needed
+     after a selection restyle or a selection / shape relayout, which can leave the SVG
+     highlight trace dimmed; a call that follows nothing of the kind since the last full
+     draw would redraw every point for no visible change, so it is skipped. */
+  var highlightNudgePending = false;
+
+  function markHighlightNudgeNeeded() {
+    highlightNudgePending = true;
+  }
+
   function nudgeHighlightTraceAfterScatterglSelectRestyle() {
     if (!highlightTraceAdded || !gd || !gd.data || gd.data.length < 2) return;
+    if (!highlightNudgePending) return;
+    highlightNudgePending = false;
     try {
       Plotly.restyle(
         gd,
@@ -470,15 +478,6 @@
   // row (plot_df row index) → trace index lookup for the current scatter load.
   // This removes repeated O(N) scans during selection + geometry bucketing.
   var rowToTraceIndexMap = null;
-
-  function buildTraceMapFromRows(rows) {
-    rows = rows || [];
-    rowToTraceIndexMap = new Map();
-    for (var i = 0; i < rows.length; i++) {
-      var rowN = Number(rows[i]);
-      if (isFinite(rowN)) rowToTraceIndexMap.set(rowN, i);
-    }
-  }
 
   function buildTraceMap() {
     if (!gd || !gd.data || !gd.data[0]) return;
@@ -1714,15 +1713,107 @@
         : Date.now())
     };
     if (clearSel) patch.selections = [];
-    try {
-      if (clearSel) {
-        plotlyRelayoutShapesHardReplaceThenPatch(patch);
-      } else {
-        Plotly.relayout(gd, patch);
-      }
-    } catch (e) { /* ignore */ }
-    nudgeHighlightTraceAfterScatterglSelectRestyle();
+    /* The layout already shows exactly these shapes and annotations and has no selection
+       geometry to clear (the usual case right after a plot was drawn): each relayout here
+       would redraw the whole scatter for nothing. */
+    if (scatterLayoutAlreadyShows(patch.shapes, patch.annotations, clearSel)) {
+      scheduleScatterRegionLabelChipsSync();
+      return;
+    }
+    markHighlightNudgeNeeded();
+    if (!plotlyPatchRegionLayoutWithHighlightNudge(patch, clearSel)) {
+      try {
+        if (clearSel) {
+          plotlyRelayoutShapesHardReplaceThenPatch(patch);
+        } else {
+          Plotly.relayout(gd, patch);
+        }
+      } catch (e) { /* ignore */ }
+      nudgeHighlightTraceAfterScatterglSelectRestyle();
+    }
     scheduleScatterRegionLabelChipsSync();
+  }
+
+  /**
+   * Apply a shapes / annotations / selections ``layoutPatch`` together with the
+   * highlight-trace nudge, in one ``Plotly.update``.
+   *
+   * Done separately, the relayout and the nudge each redraw every point. Existing shapes
+   * are still deleted first when ``hardReplace`` is set (see
+   * ``plotlyRelayoutShapesHardReplaceThenPatch``), which redraws no points. Returns false,
+   * having changed nothing, when there is no highlight trace to nudge.
+   */
+  function plotlyPatchRegionLayoutWithHighlightNudge(layoutPatch, hardReplace) {
+    if (!highlightTraceAdded || !gd || !gd.data || gd.data.length < 2) return false;
+    if (hardReplace) {
+      try {
+        var cur = (gd.layout && gd.layout.shapes) ? gd.layout.shapes : [];
+        if (cur && cur.length) {
+          var patchDel = {};
+          for (var si = cur.length - 1; si >= 0; si--) {
+            patchDel["shapes[" + si + "]"] = null;
+          }
+          Plotly.relayout(gd, patchDel);
+        }
+      } catch (e0) {
+        try { Plotly.relayout(gd, { shapes: [] }); } catch (e0b) { /* ignore */ }
+      }
+    }
+    try {
+      Plotly.update(
+        gd,
+        {
+          type: "scatter",
+          selectedpoints: [null],
+          "unselected.marker.opacity": [1],
+          "unselected.textfont.opacity": [1]
+        },
+        layoutPatch,
+        [1]
+      );
+    } catch (e1) {
+      /* Fall back to the two separate calls. */
+      try { Plotly.relayout(gd, layoutPatch); } catch (e2) { /* ignore */ }
+      nudgeHighlightTraceAfterScatterglSelectRestyle();
+      return true;
+    }
+    highlightNudgePending = false;
+    return true;
+  }
+
+  function jsonEqualOrEmpty(a, b) {
+    a = a || [];
+    b = b || [];
+    if (!a.length && !b.length) return true;
+    if (a.length !== b.length) return false;
+    try {
+      return JSON.stringify(a) === JSON.stringify(b);
+    } catch (eJson) {
+      return false;
+    }
+  }
+
+  /** True when ``gd.layout`` holds these shapes and annotations (and, if asked, no selections). */
+  function scatterLayoutAlreadyShows(shapes, annotations, requireNoSelections) {
+    var lay = gd && gd.layout;
+    if (!lay || !gd._fullLayout) return false;
+    if (requireNoSelections) {
+      if (lay.selections && lay.selections.length) return false;
+      if (gd._fullLayout.selections && gd._fullLayout.selections.length) return false;
+    }
+    return jsonEqualOrEmpty(lay.shapes, shapes) && jsonEqualOrEmpty(lay.annotations, annotations);
+  }
+
+  /** Overlay shapes of the committed lasso / box regions, in drawing order. */
+  function committedScatterRegionOverlayShapes() {
+    var out = [];
+    for (var ri = 0; ri < committedScatterRegions.length; ri++) {
+      var rawDraw = committedScatterRegions[ri].raw;
+      if (!rawDraw) continue;
+      var sh = scatterRawSelectionToCommitShape(rawDraw, ri);
+      if (sh) out.push(sh);
+    }
+    return out;
   }
 
   var scatterRegionChipsOverlay = null;
@@ -1842,18 +1933,10 @@
           "aria-label",
           "Choose colour for selection region " + (regionIdx + 1)
         );
-        pick.innerHTML =
-          typeof CryoColorCovariateLegend !== "undefined"
-          && typeof CryoColorCovariateLegend.discreteColorWheelSvgInnerHTML === "function"
-            ? (function () {
-              var gid =
-                "cryo-cc-rainbow-r" + regionIdx + "-" + String(Math.random()).slice(2, 8);
-              return CryoColorCovariateLegend.discreteColorWheelSvgInnerHTML().replace(
-                /cryo-cc-rainbow/g,
-                gid
-              );
-            })()
-            : "";
+        pick.innerHTML = CryoColorCovariateLegend.discreteColorWheelSvgInnerHTML().replace(
+          /cryo-cc-rainbow/g,
+          "cryo-cc-rainbow-r" + regionIdx + "-" + String(Math.random()).slice(2, 8)
+        );
         pick.addEventListener("mousedown", function (ev) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -1861,12 +1944,7 @@
         pick.addEventListener("click", function (ev) {
           ev.preventDefault();
           ev.stopPropagation();
-          if (
-            !explorerColorLegend
-            || typeof explorerColorLegend._openDiscreteColorPopover !== "function"
-          ) {
-            return;
-          }
+          if (!explorerColorLegend) return;
           var hx = pst.line;
           explorerColorLegend._openDiscreteColorPopover(pick, cell, catKey, hx);
         });
@@ -1902,12 +1980,7 @@
           "aria-label",
           "Save indices for region " + (regionIdx + 1) + " as…"
         );
-        if (
-          typeof CryoDashboardIcons !== "undefined"
-          && typeof CryoDashboardIcons.decorateSaveButton === "function"
-        ) {
-          CryoDashboardIcons.decorateSaveButton(saveBtn, { iconOnly: true });
-        }
+        CryoDashboardIcons.decorateSaveButton(saveBtn, { iconOnly: true });
         saveBtn.addEventListener("mousedown", function (ev) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -1942,10 +2015,7 @@
         rowInner.appendChild(actions);
         cell.appendChild(rowInner);
 
-        if (
-          explorerColorLegend
-          && typeof explorerColorLegend._applyDiscreteCellPaint === "function"
-        ) {
+        if (explorerColorLegend) {
           explorerColorLegend._applyDiscreteCellPaint(cell, pst.line);
         }
 
@@ -1980,6 +2050,7 @@
   function pulseScatterglDragmodeToFlushSelectionPaint() {
     if (!gd || !gd.data || !gd.data[0] || gd.data[0].type !== "scattergl") return;
     var dm = gd.layout && gd.layout.dragmode != null ? gd.layout.dragmode : "zoom";
+    markHighlightNudgeNeeded();
     try {
       Plotly.relayout(gd, { selections: [], dragmode: false });
       Plotly.relayout(gd, { dragmode: dm });
@@ -2006,16 +2077,23 @@
         window.setTimeout(run, 0);
         window.setTimeout(run, 95);
         window.setTimeout(run, 210);
-        window.setTimeout(function() {
-          if (tok !== scatterglSelectionPaintFlushTok || !gd) return;
-          try {
-            if (Plotly.Plots && typeof Plotly.Plots.redraw === "function") {
-              Plotly.Plots.redraw(gd);
-            }
-          } catch (eR) { /* ignore */ }
-        }, 320);
       });
     });
+  }
+
+  /** True when the plot shows a lasso / box outline or holds Plotly selection geometry. */
+  function scatterHasSelectionGeometryOnPlot() {
+    if (!gd) return false;
+    var lay = gd.layout || {};
+    var full = gd._fullLayout || {};
+    if ((lay.selections && lay.selections.length) || (full.selections && full.selections.length)) {
+      return true;
+    }
+    try {
+      return !!gd.querySelector(".select-outline, .selectionlayer path");
+    } catch (eSel) {
+      return true;
+    }
   }
 
   function clearScatterGeometricSelection() {
@@ -2023,14 +2101,23 @@
       cancelAnimationFrame(committedScatterOverlayRaf);
       committedScatterOverlayRaf = null;
     }
+    var hadRegions = committedScatterRegions.length > 0;
     committedScatterRegions = [];
     if (!gd) return;
     var rawShapes = (gd.layout && gd.layout.shapes) ? gd.layout.shapes.slice() : [];
     var basesh = scatterExplorerShapesPurgeForGeometryClear(rawShapes);
+    /* No region, no region shape and no lasso / box outline on the plot (e.g. a selection
+       made with the legend): there is nothing geometric to remove. The relayouts below and
+       the selection-paint flush after them redraw the whole scatter about ten times. */
+    if (!hadRegions && basesh.length === rawShapes.length && !scatterHasSelectionGeometryOnPlot()) {
+      syncScatterRegionLabelChips();
+      return;
+    }
     var annb = scatterExplorerBaseAnnotations();
     var selRev = (gd.layout && gd.layout.selectionrevision != null
       ? gd.layout.selectionrevision + 1
       : Date.now());
+    markHighlightNudgeNeeded();
     try {
       plotlyRelayoutShapesHardReplaceThenPatch({
         shapes: basesh,
@@ -2045,7 +2132,44 @@
     }
     nudgeHighlightTraceAfterScatterglSelectRestyle();
     scheduleScatterglSelectionPaintFlushAfterClear();
-    scheduleScatterRegionLabelChipsSync();
+    /* No region is left, so there is no chip to place: take the old ones off now instead of
+       on the next frame, so that the page never shows chips of regions it no longer has. */
+    syncScatterRegionLabelChips();
+  }
+
+  /* Set while a cleared selection is still drawn on a plot that is being replaced. */
+  var scatterGeometryClearDeferred = false;
+
+  /**
+   * Forget the committed regions when a new scatter is about to replace the plot.
+   *
+   * ``clearScatterGeometricSelection`` removes the shapes and the selection paint from the
+   * plot on screen with a dozen relayouts and redraws spread over 0.3 s. When the plot is
+   * replaced anyway that work is thrown away, and with many points it holds back the
+   * request for the new figure. The new figure is drawn without the old geometry
+   * (``explorerCompleteFigureForOneDraw``); if it never arrives, ``loadPlot`` clears
+   * the old plot after all.
+   */
+  function clearScatterGeometricSelectionBeforeReload() {
+    if (committedScatterOverlayRaf != null) {
+      cancelAnimationFrame(committedScatterOverlayRaf);
+      committedScatterOverlayRaf = null;
+    }
+    committedScatterRegions = [];
+    /* Cancel selection-paint flushes still queued for the old plot. */
+    scatterglSelectionPaintFlushTok++;
+    scatterGeometryClearDeferred = true;
+    /* The region outlines do have to be taken off the plot here. Plotly leaves the SVG node
+       of a shape drawn between grid and traces in place when a later draw merely has fewer
+       shapes, so they are deleted one by one, which redraws no points. */
+    try {
+      var cur = (gd && gd.layout && gd.layout.shapes) ? gd.layout.shapes : [];
+      var keep = scatterExplorerShapesPurgeForGeometryClear(cur.slice());
+      if (keep.length !== cur.length) {
+        plotlyRelayoutShapesHardReplaceThenPatch({ shapes: keep });
+      }
+    } catch (eShapes) { /* ignore */ }
+    syncScatterRegionLabelChips();
   }
 
   /**
@@ -2123,27 +2247,45 @@
         text.push(labels[i]);
       }
     }
-    try {
-      Plotly.restyle(gd, {
-        mode: ["markers"],
-        text: [text],
-        visible: [showHighlights],
-        selectedpoints: [null],
-        "unselected.marker.opacity": [1],
-        "unselected.textfont.opacity": [1]
-      }, [1]);
-    } catch (err) {
-      console.error(err);
+    /* Restyling this small trace still makes Plotly redraw every point of the scatter, so
+       it is skipped when the trace already has this state (e.g. hidden with no labels,
+       as on an axis change that is about to replace the plot anyway). */
+    if (!highlightTraceAlreadyAnnotated(text, showHighlights)) {
+      try {
+        Plotly.restyle(gd, {
+          mode: ["markers"],
+          text: [text],
+          visible: [showHighlights],
+          selectedpoints: [null],
+          "unselected.marker.opacity": [1],
+          "unselected.textfont.opacity": [1]
+        }, [1]);
+      } catch (err) {
+        console.error(err);
+      }
     }
     refreshGridHighlightMarkerStylesFromLastRows();
     syncGridLetterGlyphOverlay();
   }
 
-  function ensureHighlightTrace() {
-    if (highlightTraceAdded) return;
-    highlightTraceAdded = true;
-    wireGridLetterGlyphOverlayHook();
-    Plotly.addTraces(gd, [{
+  function highlightTraceAlreadyAnnotated(text, visible) {
+    var tr = gd && gd.data ? gd.data[1] : null;
+    if (!tr || tr.mode !== "markers") return false;
+    if ((tr.visible === undefined ? true : tr.visible) !== visible) return false;
+    if (tr.selectedpoints != null) return false;
+    var un = tr.unselected || {};
+    if (!un.marker || un.marker.opacity !== 1 || !un.textfont || un.textfont.opacity !== 1) return false;
+    var cur = tr.text || [];
+    if (typeof cur === "string" || cur.length !== text.length) return false;
+    for (var i = 0; i < text.length; i++) {
+      if (String(cur[i]) !== String(text[i])) return false;
+    }
+    return true;
+  }
+
+  /** The (initially empty) trace that marks the image-grid particles on the scatter. */
+  function highlightTraceSpec() {
+    return {
       type: "scatter",
       x: [], y: [],
       mode: "markers",
@@ -2165,8 +2307,61 @@
       visible: showGridHighlightsOnPlot(),
       hoverinfo: "skip",
       showlegend: false
-    }]);
+    };
+  }
+
+  function ensureHighlightTrace() {
+    if (highlightTraceAdded) return;
+    highlightTraceAdded = true;
+    wireGridLetterGlyphOverlayHook();
+    Plotly.addTraces(gd, [highlightTraceSpec()]);
     syncGridLetterGlyphOverlay();
+  }
+
+  /**
+   * Complete a scatter figure from the server so that one draw shows the final state.
+   *
+   * After drawing the server's figure the page used to add the highlight trace, re-apply
+   * the saved selection and re-draw the region overlays, each as a separate Plotly call
+   * that redraws every point. Putting the same things into the figure first makes those
+   * calls find nothing left to do. Returns what was added, for ``loadPlot`` to record.
+   */
+  function explorerCompleteFigureForOneDraw(fig) {
+    var done = { highlightTrace: false };
+    if (!fig || !fig.data || fig.data.length !== 1 || !fig.layout) return done;
+    var tr = fig.data[0];
+
+    /* Saved selection -> ``selectedpoints`` (what ``applySavedSelectionToCurrentTrace`` sets). */
+    var rows = preselectRowsForNextFetch.length
+      ? preselectRowsForNextFetch
+      : (saveSelectionRows && saveSelectionRows.length ? saveSelectionRows : []);
+    if (rows.length && tr.customdata) {
+      var want = new Set();
+      for (var ri = 0; ri < rows.length; ri++) {
+        var rn = Number(rows[ri]);
+        if (isFinite(rn)) want.add(rn);
+      }
+      var cd = tr.customdata;
+      var n = customdataLength(cd);
+      var picked = [];
+      for (var i = 0; i < n; i++) {
+        var rv = PLOTLY.rowValue(cd, i, 1);
+        var rvn = rv == null ? NaN : Number(rv);
+        if (isFinite(rvn) && want.has(rvn)) picked.push(i);
+      }
+      if (picked.length) tr.selectedpoints = picked;
+    }
+
+    /* Region overlays, and no selection geometry carried over from the previous plot
+       (a new ``selectionrevision`` stops Plotly from restoring it). */
+    var baseShapes = scatterExplorerShapesPurgeForGeometryClear(fig.layout.shapes || []);
+    fig.layout.shapes = baseShapes.concat(committedScatterRegionOverlayShapes());
+    fig.layout.selections = [];
+    fig.layout.selectionrevision = Date.now();
+
+    fig.data = [tr, highlightTraceSpec()];
+    done.highlightTrace = true;
+    return done;
   }
 
   /* ---------- scatter load ---------- */
@@ -2215,6 +2410,9 @@
           "Scatter API did not return JSON"
         )
           .then(function(fig) {
+            /* A newer request has been issued since this one (two quick axis or colour
+               changes): drop this figure so it cannot replace the newer one. */
+            if (gen !== scatterLoadGeneration) return;
             fig.layout.title = "";
             fig.layout.margin = Object.assign({}, fig.layout.margin || {}, {
               l: 38,
@@ -2244,6 +2442,9 @@
             function finishScatterDraw() {
               if (gen !== scatterLoadGeneration) return;
               cancelPendingScatterAfterPlot();
+              if (highlightTraceAdded && (!gd.data || gd.data.length < 2)) {
+                highlightTraceAdded = false;
+              }
               wireUpPlotlyEvents();
               suppressSelectionEvents = true;
               renderedScatterAxes = {x: x, y: y};
@@ -2323,6 +2524,7 @@
             }
             var opts = {responsive: true, doubleClick: false};
             var p;
+            var oneDraw = explorerCompleteFigureForOneDraw(fig);
             try {
               if (!gd.data || gd.data.length === 0) {
                 p = Plotly.newPlot(gd, fig.data, fig.layout, opts);
@@ -2330,6 +2532,14 @@
                 p = Plotly.react(gd, fig.data, fig.layout, opts);
               }
             } catch (err) { throw err; }
+            /* The highlight trace came with the figure, and a full draw leaves it
+               correctly styled: nothing for ``ensureHighlightTrace`` or the nudge to do. */
+            if (oneDraw.highlightTrace) {
+              highlightTraceAdded = true;
+              wireGridLetterGlyphOverlayHook();
+            }
+            highlightNudgePending = false;
+            scatterGeometryClearDeferred = false;
             pendingScatterAfterPlot = finishScatterDraw;
             gd.on("plotly_afterplot", pendingScatterAfterPlot);
             setTimeout(function() {
@@ -2343,10 +2553,20 @@
           })
           .catch(function(e) {
             console.error(e);
+            /* A failed request that has been superseded must not end the newer
+               request's loading state. */
+            if (gen !== scatterLoadGeneration) return;
             cancelPendingScatterAfterPlot();
             clearScatterPlotWatchdog();
             setRendering(false);
             suppressSelectionEvents = false;
+            if (!gd.data || gd.data.length < 2) highlightTraceAdded = false;
+            /* The old plot stays on screen: now clear the selection geometry on it that
+               ``triggerRedraw`` left for the new plot to replace. */
+            if (scatterGeometryClearDeferred) {
+              scatterGeometryClearDeferred = false;
+              try { clearScatterGeometricSelection(); } catch (eClr) { /* ignore */ }
+            }
             if (plotStatus) plotStatus.textContent = e.message || "Could not load scatter.";
           });
       });

@@ -6,6 +6,7 @@ from contextlib import contextmanager
 
 import math
 import re
+import threading
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -215,12 +216,23 @@ EZLAB_SANS_SERIF = [
 ]
 
 
+# Matplotlib's rcParams and pyplot's figure list are shared by the whole process, and the
+# dashboard serves requests on threads. Two renders whose rc contexts overlap each restore
+# their own snapshot on exit, which can leave one render's settings (such as the pair
+# grid's seaborn style) in place for every later figure; ``plt.*`` calls can also act on
+# another thread's current figure. Every dashboard figure is drawn under this lock.
+_MATPLOTLIB_LOCK = threading.RLock()
+
+
 @contextmanager
 def ezlab_matplotlib_rc():
-    """Matplotlib rc context for consistent typography (lazy pyplot import)."""
+    """Matplotlib rc context for consistent typography (lazy pyplot import).
+
+    Holds the dashboard's Matplotlib lock, so build, draw and save the figure inside it.
+    """
     import matplotlib.pyplot as plt
 
-    with plt.rc_context(
+    with _MATPLOTLIB_LOCK, plt.rc_context(
         {
             "font.family": "sans-serif",
             "font.sans-serif": EZLAB_SANS_SERIF,

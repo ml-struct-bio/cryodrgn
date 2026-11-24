@@ -19,6 +19,7 @@ from typing import Sequence
 import numpy as np
 from cryodrgn.dashboard import chimerax_animation as cx
 from cryodrgn.dashboard.data import DashboardExperiment
+from cryodrgn.dashboard.tempdirs import make_tempdir, session_root
 from cryodrgn.dashboard.volume_caches import VolumeJobStore, VolumeMrcCache
 
 # Re-export unified ChimeraX animation API (backward compatible).
@@ -94,10 +95,6 @@ def _vol_cache_evict_unlocked(token: str) -> None:
     _mrc_cache.evict_unlocked(token)
 
 
-def _vol_cache_prune_unlocked() -> None:
-    _mrc_cache.prune_unlocked()
-
-
 def _register_vol_mrc_cache(
     mrc_dir: str, vol_files: list[str], rows: tuple[int, ...]
 ) -> str:
@@ -128,7 +125,9 @@ def volume_cell_gif_from_cache(
     if cell_index < 0 or cell_index >= len(vfs):
         raise ValueError("cell_index out of range for cached volumes.")
     mrc_path = vfs[cell_index]
-    with tempfile.TemporaryDirectory(prefix="cryodrgn_explorer_gif_") as gif_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="cryodrgn_explorer_gif_", dir=session_root()
+    ) as gif_dir:
         out_gif = os.path.join(gif_dir, "cell.gif")
         cx.render_rotating_gif(
             mrc_path,
@@ -202,10 +201,6 @@ def _config_yaml_path(workdir: str) -> str:
 
 def _is_drgnai_config(train_configs: dict) -> bool:
     return "data_norm_mean" in train_configs
-
-
-_DECODE_PROGRESS_LOCK = _job_store._progress_lock
-_VOLUME_JOB_PARTIAL_LOCK = _job_store._partial_lock
 
 
 def volume_job_progress_register(
@@ -712,7 +707,7 @@ def generate_trajectory_volume_b64_list(
     else:
         rows = tuple(range(n_total))
 
-    mrc_dir = tempfile.mkdtemp(prefix="cryodrgn_trajectory_mrc_")
+    mrc_dir = make_tempdir(prefix="cryodrgn_trajectory_mrc_")
     try:
         vol_files = _decode_z_values_to_vol_paths(
             exp, z_values, mrc_dir, progress_token=progress_token
@@ -803,7 +798,9 @@ def _chimerax_png_bytes_from_mrc_paths(
         ]
         return render_landscape_cycle_static_views(views, chimerax_cpus=cc)
 
-    with tempfile.TemporaryDirectory(prefix="cryodrgn_trajectory_png_") as png_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="cryodrgn_trajectory_png_", dir=session_root()
+    ) as png_dir:
         paths: list[str] = []
         view_matrix: str | None = None
 
@@ -1177,14 +1174,14 @@ def generate_trajectory_volume_pngs(
             f"z_values must be (n, {exp.z.shape[1]}); got shape {z_values.shape}"
         )
 
-    mrc_dir = tempfile.mkdtemp(prefix="cryodrgn_trajectory_mrc_")
+    mrc_dir = make_tempdir(prefix="cryodrgn_trajectory_mrc_")
     use_pipeline = (
         trajectory_volume_pipeline_enabled() if pipeline is None else bool(pipeline)
     )
     try:
         if use_pipeline:
             with tempfile.TemporaryDirectory(
-                prefix="cryodrgn_trajectory_png_"
+                prefix="cryodrgn_trajectory_png_", dir=session_root()
             ) as png_dir:
                 (
                     png_bytes_list,
@@ -1260,12 +1257,14 @@ def generate_montage_volume_pngs(
     if not rows or any(r < 0 or r >= n for r in rows):
         raise ValueError("Invalid plot row indices for volume generation.")
 
-    mrc_dir = tempfile.mkdtemp(prefix="cryodrgn_explorer_mrc_")
+    mrc_dir = make_tempdir(prefix="cryodrgn_explorer_mrc_")
     try:
         zsel = exp.z[np.asarray(rows, dtype=int)]
         vol_files = _decode_z_values_to_vol_paths(exp, zsel, mrc_dir)
         cc = max(1, min(int(chimerax_cpus), 32))
-        with tempfile.TemporaryDirectory(prefix="cryodrgn_explorer_png_") as png_dir:
+        with tempfile.TemporaryDirectory(
+            prefix="cryodrgn_explorer_png_", dir=session_root()
+        ) as png_dir:
             tasks = [
                 (i, vf, os.path.join(png_dir, f"cell_{i}.png"), 100)
                 for i, vf in enumerate(vol_files)

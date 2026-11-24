@@ -61,10 +61,29 @@
     return selected;
   }
 
+  /** True when trace 0 already has exactly these ``selectedpoints`` (in any order). */
+  function scatterSelectedPointsAlready(traceIndices) {
+    var cur = gd && gd.data && gd.data[0] ? gd.data[0].selectedpoints : null;
+    var nCur = cur && cur.length ? cur.length : 0;
+    var nNew = traceIndices && traceIndices.length ? traceIndices.length : 0;
+    if (!nCur && !nNew) return true;
+    if (nCur !== nNew) return false;
+    var have = new Set();
+    for (var i = 0; i < nCur; i++) have.add(Number(cur[i]));
+    if (have.size !== nCur) return false;
+    for (var j = 0; j < nNew; j++) {
+      if (!have.has(Number(traceIndices[j]))) return false;
+    }
+    return true;
+  }
+
   /** Scattergl dimming via ``selectedpoints`` (compact index list; preserves per-point colours). */
   function applyScatterSelectionHighlight(traceIndices) {
     if (!gd || !gd.data || !gd.data[0]) return null;
     traceIndices = traceIndices || [];
+    /* Restyling ``selectedpoints`` redraws every point: skip it when nothing would change. */
+    if (scatterSelectedPointsAlready(traceIndices)) return null;
+    markHighlightNudgeNeeded();
     try {
       return Plotly.restyle(
         gd,
@@ -79,10 +98,20 @@
   function clearScatterSelectionHighlight(flushScatterglPaint) {
     if (!gd || !gd.data || !gd.data[0]) return null;
     var ret = null;
-    try {
-      ret = Plotly.restyle(gd, { selectedpoints: [null] }, [0]);
-    } catch (e) { /* ignore */ }
-    if (flushScatterglPaint && gd.data[0].type === "scattergl") {
+    if (!scatterSelectedPointsAlready(null)) {
+      markHighlightNudgeNeeded();
+      try {
+        ret = Plotly.restyle(gd, { selectedpoints: [null] }, [0]);
+      } catch (e) { /* ignore */ }
+    }
+    /* The flush drops the lasso / box outline scattergl keeps painting; it redraws the
+       scatter several times, so it is not run for a selection that had no geometry
+       (one made with the legend's switches or the colour threshold). */
+    if (
+      flushScatterglPaint
+      && gd.data[0].type === "scattergl"
+      && (committedScatterRegions.length || scatterHasSelectionGeometryOnPlot())
+    ) {
       scheduleScatterglSelectionPaintFlushAfterClear();
     }
     return ret;
@@ -565,6 +594,7 @@
     }
 
     gd.on("plotly_selected", function(ev) {
+      markHighlightNudgeNeeded();
       if (suppressSelectionEvents) return;
       clearColorHistogramThresholdForGeometricSelection();
       var snap = snapshotSelectedPoints(ev);
@@ -701,6 +731,7 @@
       }, LASSO_SELECTION_DEBOUNCE_MS);
     });
     gd.on("plotly_deselect", function() {
+      markHighlightNudgeNeeded();
       if (suppressSelectionEvents) return;
       hideBoxSelectTooltip();
       // Keep the accumulated lasso/box selection unless the explicit "Clear selection"
@@ -743,7 +774,8 @@
       lassoSelectedRowSet = null;
       selectionTooltipText = "";
       setActiveSelectionMode("");
-      clearScatterGeometricSelectionSuppressed();
+      /* A new scatter replaces this plot right below, selection geometry included. */
+      clearScatterGeometricSelectionBeforeReload();
       lastMontageRows = [];
       colorThresholdLevel = null;
       colorThresholdRange = null;
@@ -832,29 +864,13 @@
     }
     syncSelectionSaveModalTitle();
     selectionSaveModalTriggerEl = document.activeElement;
-    if (window.CryoDashModal) {
-      CryoDashModal.open(selFileBrowserPanel, { focusEl: selFbSaveName });
-    } else {
-      selFileBrowserPanel.hidden = false;
-      selFileBrowserPanel.setAttribute("aria-hidden", "false");
-      document.body.classList.add("cryo-explorer-save-modal-open");
-    }
+    CryoDashModal.open(selFileBrowserPanel, { focusEl: selFbSaveName });
     loadSelectionFileBrowserDir(startDir || "");
   }
 
   function closeSelectionFileBrowser() {
     if (!selFileBrowserPanel) return;
-    if (window.CryoDashModal) {
-      CryoDashModal.close(selFileBrowserPanel, { restoreFocus: selectionSaveModalTriggerEl });
-    } else {
-      selFileBrowserPanel.hidden = true;
-      selFileBrowserPanel.setAttribute("aria-hidden", "true");
-      document.body.classList.remove("cryo-explorer-save-modal-open");
-      var restore = selectionSaveModalTriggerEl;
-      if (restore && typeof restore.focus === "function") {
-        try { restore.focus(); } catch (eRestore) { /* ignore */ }
-      }
-    }
+    CryoDashModal.close(selFileBrowserPanel, { restoreFocus: selectionSaveModalTriggerEl });
     selFbCurrentDir = null;
     clearPendingRegionSave();
     selectionSaveModalTriggerEl = null;
@@ -871,62 +887,17 @@
 
   function loadSelectionFileBrowserDir(dir) {
     if (!selFbList || !selFbPath) return;
-    if (window.CryoFileBrowser) {
-      CryoFileBrowser.loadDir({
-        listUrl: "{{ url_for('api_list_server_files') }}",
-        dir: dir || null,
-        listEl: selFbList,
-        pathEl: selFbPath,
-        onDir: function(next) { loadSelectionFileBrowserDir(next); },
-        onFile: function(path, ent) {
-          if (selFbSaveName) selFbSaveName.value = ent.name;
-        },
-        onLoaded: function(j) { selFbCurrentDir = j.dir; }
-      });
-      return;
-    }
-    selFbList.innerHTML = "<li class='cryo-file-browser-empty'>Loading…</li>";
-    var q = dir ? ("?dir=" + encodeURIComponent(dir)) : "";
-    fetch("{{ url_for('api_list_server_files') }}" + q)
-      .then(function(r) { return r.json(); })
-      .then(function(j) {
-        if (!j.ok) {
-          selFbList.innerHTML = "<li class='cryo-file-browser-empty'>" + (j.error || "Error") + "</li>";
-          return;
-        }
-        selFbCurrentDir = j.dir;
-        selFbPath.textContent = j.dir;
-        selFbPath.title = j.dir;
-        selFbList.innerHTML = "";
-        if (!j.entries || !j.entries.length) {
-          selFbList.innerHTML = "<li class='cryo-file-browser-empty'>No entries here</li>";
-          return;
-        }
-        j.entries.forEach(function(ent) {
-          var li = document.createElement("li");
-          var icon = document.createElement("span");
-          icon.className = "fb-icon";
-          icon.textContent = ent.type === "dir" ? "\uD83D\uDCC1" : "\uD83D\uDCC4";
-          var name = document.createElement("span");
-          name.className = "fb-name";
-          name.textContent = ent.name;
-          li.appendChild(icon);
-          li.appendChild(name);
-          if (ent.type === "dir") {
-            li.addEventListener("click", function() {
-              loadSelectionFileBrowserDir(j.dir + "/" + ent.name);
-            });
-          } else {
-            li.addEventListener("click", function() {
-              if (selFbSaveName) selFbSaveName.value = ent.name;
-            });
-          }
-          selFbList.appendChild(li);
-        });
-      })
-      .catch(function() {
-        selFbList.innerHTML = "<li class='cryo-file-browser-empty'>Could not list directory</li>";
-      });
+    CryoFileBrowser.loadDir({
+      listUrl: "{{ url_for('api_list_server_files') }}",
+      dir: dir || null,
+      listEl: selFbList,
+      pathEl: selFbPath,
+      onDir: function(next) { loadSelectionFileBrowserDir(next); },
+      onFile: function(path, ent) {
+        if (selFbSaveName) selFbSaveName.value = ent.name;
+      },
+      onLoaded: function(j) { selFbCurrentDir = j.dir; }
+    });
   }
 
   function saveSelectionViaBrowser() {
@@ -1004,14 +975,11 @@
   if (selFbUp) {
     selFbUp.addEventListener("click", function() {
       if (selFbCurrentDir) {
-        var parent = window.CryoFileBrowser
-          ? CryoFileBrowser.parentDir(selFbCurrentDir)
-          : (selFbCurrentDir.replace(/\/[^\/]*\/?$/, "") || "/");
-        loadSelectionFileBrowserDir(parent);
+        loadSelectionFileBrowserDir(CryoFileBrowser.parentDir(selFbCurrentDir));
       }
     });
   }
-  if (selFileBrowserPanel && window.CryoDashModal) {
+  if (selFileBrowserPanel) {
     CryoDashModal.wire(selFileBrowserPanel, {
       closeAttr: "data-sel-fb-close",
       cancelId: "sel-fb-cancel",
@@ -1024,25 +992,6 @@
           try { restore.focus(); } catch (eRestore) { /* ignore */ }
         }
       }
-    });
-  } else {
-    if (selFbCancel) {
-      selFbCancel.addEventListener("click", function() {
-        closeSelectionFileBrowser();
-      });
-    }
-    var selFbModalBackdrop = selFileBrowserPanel
-      ? selFileBrowserPanel.querySelector("[data-sel-fb-close]")
-      : null;
-    if (selFbModalBackdrop) {
-      selFbModalBackdrop.addEventListener("click", function() {
-        closeSelectionFileBrowser();
-      });
-    }
-    document.addEventListener("keydown", function(ev) {
-      if (ev.key !== "Escape" || !selFileBrowserPanel || selFileBrowserPanel.hidden) return;
-      ev.preventDefault();
-      closeSelectionFileBrowser();
     });
   }
   if (selFbSaveBtn) {
@@ -1203,28 +1152,26 @@
   window.addEventListener("resize", scheduleSyncMontageGridRegionLayout);
   window.addEventListener("resize", scheduleScatterRegionLabelChipsSync);
   syncScatterPaletteFieldset();
-  if (window.CryoCovariatePklLoader && sc) {
-    var covariatePklLoader = CryoCovariatePklLoader.create({
-      listFilesUrl: "{{ url_for('api_list_server_files') }}",
-      loadCovariateUrl: "{{ url_for('api_load_covariate_pkl') }}",
-      applyLoaded: function(j) {
-        if (j.color_cols || j.numeric_cols) {
-          colorCols = (j.color_cols || j.numeric_cols).slice();
-        }
-        if (j.covariate_display_map) {
-          Object.assign(covariateDisplayMap, j.covariate_display_map);
-        }
-        fillSelect(sc, colorCols, true);
-        covariatePklLoader.wireSelect(sc);
-        if (j.primary_column) sc.value = j.primary_column;
-      },
-      onLoaded: function() {
-        sc.dispatchEvent(new Event("change"));
-      },
-      onError: function(msg) {
-        if (plotStatus) plotStatus.textContent = msg;
+  var covariatePklLoader = CryoCovariatePklLoader.create({
+    listFilesUrl: "{{ url_for('api_list_server_files') }}",
+    loadCovariateUrl: "{{ url_for('api_load_covariate_pkl') }}",
+    applyLoaded: function(j) {
+      if (j.color_cols || j.numeric_cols) {
+        colorCols = (j.color_cols || j.numeric_cols).slice();
       }
-    });
-    covariatePklLoader.wireSelect(sc);
-  }
+      if (j.covariate_display_map) {
+        Object.assign(covariateDisplayMap, j.covariate_display_map);
+      }
+      fillSelect(sc, colorCols, true);
+      covariatePklLoader.wireSelect(sc);
+      if (j.primary_column) sc.value = j.primary_column;
+    },
+    onLoaded: function() {
+      sc.dispatchEvent(new Event("change"));
+    },
+    onError: function(msg) {
+      if (plotStatus) plotStatus.textContent = msg;
+    }
+  });
+  covariatePklLoader.wireSelect(sc);
   initializeExplorerView();

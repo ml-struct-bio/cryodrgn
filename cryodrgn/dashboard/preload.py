@@ -339,7 +339,7 @@ def sample_plot_df_rows_for_preload(
     )
     plot_rows_set = {inv_map[i] for i in local_sel}
     pairs = sorted(
-        ((r, int(exp.all_indices[r])) for r in plot_rows_set),
+        ((r, exp.image_stack_index(r, 0)) for r in plot_rows_set),
         key=lambda p: p[1],
     )
     return [p[0] for p in pairs], [p[1] for p in pairs]

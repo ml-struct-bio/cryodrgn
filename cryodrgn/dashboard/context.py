@@ -190,6 +190,7 @@ EXP_REQUIRED_ENDPOINTS = frozenset(
         "api_latent3d_landscape_full_discrete_gif",
         "api_latent3d_discrete_gif",
         "api_preview_montage",
+        "api_particle_tilt_image",
         "api_preload_images",
         "pairplot_page",
         "api_pairplot",

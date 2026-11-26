@@ -2,7 +2,8 @@
  * Keeping volume slots aligned with a mixed catalogue/custom path across
  * densify, deselection, append, restore, and reverse.
  *
- * Run by ``TestTrajectoryScenarioScripts`` in ``tests/test_dashboard_trajectory.py``.
+ * Run by ``TestTrajectoryScenarioScripts`` in
+ * ``tests/test_dashboard_trajectory_slots.py``.
  */
 "use strict";
 

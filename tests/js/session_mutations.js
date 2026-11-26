@@ -2,7 +2,8 @@
  * Session-level path mutations: reverse, render batching, and the rebuild that
  * keeps volume readiness aligned through a mutation rather than after it.
  *
- * Run by ``TestTrajectoryScenarioScripts`` in ``tests/test_dashboard_trajectory.py``.
+ * Run by ``TestTrajectoryScenarioScripts`` in
+ * ``tests/test_dashboard_trajectory_slots.py``.
  */
 "use strict";
 

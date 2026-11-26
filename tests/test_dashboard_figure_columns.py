@@ -1,10 +1,9 @@
-"""Compact "columns" wire format for the scatter endpoints.
+"""The compact "columns" format of the scatter figures.
 
-The contract under test: for any request, the figure decoded from
-``wire=columns`` equals the figure the JSON response carries — coordinates to
-float32 precision, everything else exactly (colours, ``customdata`` rows, hover
-strings, layout) — and a follow-up request that names the ``base_key`` it holds
-gets the colour-dependent columns only.
+A page asks a scatter route for ``wire=columns`` and decodes the reply in the browser. The
+contract: for any request, the figure decoded from the columns is the figure the JSON reply
+carries (coordinates to float32 precision, everything else exactly), and a request that
+names the ``base_key`` it holds gets the colour-dependent columns only.
 """
 
 from __future__ import annotations
@@ -12,12 +11,16 @@ from __future__ import annotations
 import json
 import random
 import struct
+import urllib.request
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import numpy as np
 import pytest
 
-from cryodrgn.dashboard.data import DashboardExperiment
+from cryodrgn import utils
+from cryodrgn.dashboard.covariate_pkl import merge_covariate_pkl
+from cryodrgn.dashboard.data import DashboardExperiment, load_experiment
 from cryodrgn.dashboard.figure_columns import (
     MAGIC,
     MIMETYPE,
@@ -34,6 +37,7 @@ from cryodrgn.dashboard.plots_color_covariate import (
 )
 from cryodrgn.dashboard.plots_scatter import scatter3d_z_json, scatter_json
 from tests.conftest import decode_plotly_figure
+from tests.dashboard_pages.explorer import ExplorerPage
 
 pytestmark = pytest.mark.dashboard
 
@@ -74,29 +78,141 @@ def _assert_same_figure(json_fig: dict, col_fig: dict) -> None:
     assert a["layout"] == b["layout"]
 
 
-def _color_columns(exp: DashboardExperiment) -> list[str | None]:
-    return [None, *exp.color_covariate_columns]
+# ---------------------------------------------------------------------------
+# Journey
+# ---------------------------------------------------------------------------
+
+
+class TestThePageDrawsTheFigureOfTheJsonReply:
+    """The particle explorer asks for its scatter as columns and decodes it itself."""
+
+    def test_first_in_full_then_with_the_coordinates_it_kept(
+        self, browser_page, dashboard_live_url
+    ):
+        asked: list[str] = []
+        browser_page.on(
+            "request",
+            lambda r: asked.append(r.url) if "/api/scatter?" in r.url else None,
+        )
+        keys = ("x", "y", "customdata")
+        explorer = ExplorerPage(browser_page, dashboard_live_url).open()
+        drawn = {"in full": (asked[-1], explorer.trace(keys=keys))}
+        explorer.choose_colour("znorm")
+        drawn["with the coordinates it kept"] = (asked[-1], explorer.trace(keys=keys))
+
+        asked_for = {}
+        for step, (url, trace) in drawn.items():
+            query = dict(parse_qsl(urlsplit(url).query))
+            held = query.pop("have", None)
+            asked_for[step] = (query.pop("wire"), held is not None, query["color"])
+            with urllib.request.urlopen(
+                f"{url.split('?')[0]}?{urlencode(query)}"
+            ) as reply:
+                carried = decode_plotly_figure(json.load(reply))["data"][0]
+            assert trace["customdata"] == carried["customdata"], step
+            for axis in ("x", "y"):
+                np.testing.assert_allclose(trace[axis], carried[axis], rtol=1e-6)
+        assert asked_for == {
+            "in full": ("columns", False, "none"),
+            "with the coordinates it kept": ("columns", True, "znorm"),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Server replies
+# ---------------------------------------------------------------------------
+
+
+class TestScatterRoutesSpeakBothFormats:
+    """JSON unless a page asks for columns; refusals are JSON either way."""
+
+    @pytest.mark.parametrize(
+        "method, route, request_for",
+        [
+            ("get", "/api/scatter", {"x": "z0", "y": "z1", "color": "labels"}),
+            ("get", "/api/scatter", {"x": "z0", "y": "z1", "color": "znorm"}),
+            (
+                "post",
+                "/api/scatter3d_z",
+                {"x": "z0", "y": "z1", "z": "z2", "color": "labels"},
+            ),
+        ],
+    )
+    def test_columns_decode_to_the_figure_the_json_reply_carries(
+        self, flask_client, method, route, request_for
+    ):
+        def ask(**more):
+            body = {**request_for, **more}
+            sent = {"query_string": body} if method == "get" else {"json": body}
+            return getattr(flask_client, method)(route, **sent)
+
+        as_json, as_columns = ask(), ask(wire="columns")
+        assert (as_json.status_code, as_json.mimetype) == (200, "application/json")
+        assert (as_columns.status_code, as_columns.mimetype) == (200, MIMETYPE)
+        figure, info = decode_figure_columns(as_columns.data)
+        _assert_same_figure(as_json.get_json(), figure)
+
+        again = ask(wire="columns", have=info["base_key"])
+        figure, kept = decode_figure_columns(again.data, cached=info["base"])
+        assert kept["base_omitted"] and len(again.data) < len(as_columns.data)
+        _assert_same_figure(as_json.get_json(), figure)
+
+    def test_a_refusal_is_json_whatever_was_asked_for(self, flask_client):
+        reply = flask_client.get("/api/scatter?x=nope&y=z1&wire=columns")
+        assert (reply.status_code, reply.mimetype) == (400, "application/json")
+        assert reply.get_json()["error"]
+
+
+# ---------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------
+
+#: Requests for the 3-D scatter, by what they exercise.
+SCATTERS_3D = {
+    "no colour": lambda exp: dict(color=None),
+    "categories": lambda exp: dict(color="labels"),
+    "a palette": lambda exp: dict(color="znorm", continuous_palette="Turbo"),
+    "every point": lambda exp: dict(color="labels", no_subsample=True),
+    "one category kept": lambda exp: dict(
+        color="labels",
+        color_filter={
+            "kind": "discrete",
+            "keys": [str(int(sorted(exp.plot_df["labels"].unique())[0]) + 1)],
+        },
+    ),
+    "values above a threshold": lambda exp: dict(
+        color="znorm",
+        color_filter={
+            "kind": "threshold",
+            "level": float(exp.plot_df["znorm"].median()),
+            "use_max": False,
+        },
+    ),
+}
 
 
 class TestScatterColumnsMatchFigureJson:
-    def test_explorer_scatter_every_colour_column(
+    """Whatever is asked of a scatter, its columns decode to its JSON figure."""
+
+    def test_the_explorer_scatter_for_every_colour(
         self, dashboard_experiment: DashboardExperiment
     ) -> None:
         exp = dashboard_experiment
         xcol, ycol = exp.numeric_columns[0], exp.numeric_columns[1]
-        for color in _color_columns(exp):
+        for color in [None, *exp.color_covariate_columns]:
             js = json.loads(scatter_json(exp, xcol, ycol, color, max_points=None))
             body = scatter_json(exp, xcol, ycol, color, max_points=None, wire="columns")
             assert isinstance(body, bytes) and body.startswith(MAGIC)
             fig, _info = decode_figure_columns(body)
             _assert_same_figure(js, fig)
 
-    def test_explorer_scatter_subsample_preselect_and_overrides(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
+    @pytest.mark.parametrize("color", ["labels", "znorm"])
+    def test_the_explorer_scatter_subsampled_preselected_and_restyled(
+        self, dashboard_experiment, color
+    ):
         exp = dashboard_experiment
         n = len(exp.plot_df)
-        kw: dict[str, Any] = dict(
+        options: dict[str, Any] = dict(
             max_points=max(2, n // 2),
             preselect_plot_df_rows=[0, 1, n - 1],
             marker_size=1.8,
@@ -104,47 +220,45 @@ class TestScatterColumnsMatchFigureJson:
             continuous_palette="Plasma",
             discrete_label_colors={"1": "#ff0000"},
         )
-        for color in ("labels", "znorm"):
-            js = json.loads(scatter_json(exp, "z0", "z1", color, **kw))
-            fig, _ = decode_figure_columns(
-                scatter_json(exp, "z0", "z1", color, wire="columns", **kw)
-            )
-            _assert_same_figure(js, fig)
+        js = json.loads(scatter_json(exp, "z0", "z1", color, **options))
+        fig, _ = decode_figure_columns(
+            scatter_json(exp, "z0", "z1", color, wire="columns", **options)
+        )
+        _assert_same_figure(js, fig)
 
-    def test_latent3d_scatter_colours_and_filters(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
+    @pytest.mark.parametrize(
+        "values", [np.nan, 2.5], ids=["no value at all", "one value for every particle"]
+    )
+    def test_a_covariate_that_cannot_be_spread_over_a_palette(
+        self, dashboard_workdir, tmp_path, values
+    ):
+        """On an experiment of its own: the column would be on every page's colour menu."""
+        exp = load_experiment(dashboard_workdir)
+        utils.save_pkl(np.full(len(exp.plot_df), values), str(tmp_path / "flat.pkl"))
+        merge_covariate_pkl(exp, str(tmp_path / "flat.pkl"))
+        js = json.loads(scatter_json(exp, "z0", "z1", "flat", max_points=None))
+        fig, _ = decode_figure_columns(
+            scatter_json(exp, "z0", "z1", "flat", max_points=None, wire="columns")
+        )
+        _assert_same_figure(js, fig)
+
+    @pytest.mark.parametrize("asked", sorted(SCATTERS_3D))
+    def test_the_3d_scatter(self, dashboard_experiment, asked):
         exp = dashboard_experiment
         if int(exp.z.shape[1]) < 3:
             pytest.skip("needs three latent dimensions")
-        first_key = str(int(sorted(exp.plot_df["labels"].unique())[0]) + 1)
-        variants: list[dict[str, Any]] = [
-            dict(color=None),
-            dict(color="labels"),
-            dict(color="znorm", continuous_palette="Turbo"),
-            dict(color="labels", no_subsample=True),
-            dict(
-                color="labels", color_filter={"kind": "discrete", "keys": [first_key]}
-            ),
-            dict(
-                color="znorm",
-                color_filter={
-                    "kind": "threshold",
-                    "level": float(exp.plot_df["znorm"].median()),
-                    "use_max": False,
-                },
-            ),
-        ]
-        for v in variants:
-            color = v.pop("color")
-            js = json.loads(scatter3d_z_json(exp, "z0", "z1", "z2", color, **v))
-            fig, _ = decode_figure_columns(
-                scatter3d_z_json(exp, "z0", "z1", "z2", color, wire="columns", **v)
-            )
-            _assert_same_figure(js, fig)
+        options = SCATTERS_3D[asked](exp)
+        color = options.pop("color")
+        js = json.loads(scatter3d_z_json(exp, "z0", "z1", "z2", color, **options))
+        fig, _ = decode_figure_columns(
+            scatter3d_z_json(exp, "z0", "z1", "z2", color, wire="columns", **options)
+        )
+        _assert_same_figure(js, fig)
 
 
 class TestBaseColumnReuse:
+    """A page that says which coordinates it holds is not sent them again."""
+
     def test_colour_change_omits_coordinates(
         self, dashboard_experiment: DashboardExperiment
     ) -> None:
@@ -213,44 +327,9 @@ class TestBaseColumnReuse:
             decode_figure_columns(body)
 
 
-class TestScatterColumnsApi:
-    def test_json_stays_the_default(self, flask_client) -> None:
-        r = flask_client.get("/api/scatter?x=z0&y=z1&color=labels")
-        assert r.status_code == 200 and r.mimetype == "application/json"
-        assert "data" in r.get_json()
-
-    def test_wire_columns_get_and_post(self, flask_client) -> None:
-        r = flask_client.get("/api/scatter?x=z0&y=z1&color=labels&wire=columns")
-        assert r.status_code == 200 and r.mimetype == MIMETYPE
-        fig, info = decode_figure_columns(r.data)
-        js = flask_client.get("/api/scatter?x=z0&y=z1&color=labels").get_json()
-        _assert_same_figure(js, fig)
-
-        r2 = flask_client.get(
-            f"/api/scatter?x=z0&y=z1&color=znorm&wire=columns&have={info['base_key']}"
-        )
-        fig2, info2 = decode_figure_columns(r2.data, cached=info["base"])
-        assert info2["base_omitted"]
-        _assert_same_figure(
-            flask_client.get("/api/scatter?x=z0&y=z1&color=znorm").get_json(), fig2
-        )
-
-        body = {"x": "z0", "y": "z1", "z": "z2", "color": "labels"}
-        r3 = flask_client.post("/api/scatter3d_z", json={**body, "wire": "columns"})
-        if r3.status_code == 400:
-            pytest.skip("fixture has fewer than three latent dimensions")
-        assert r3.mimetype == MIMETYPE
-        fig3, _ = decode_figure_columns(r3.data)
-        _assert_same_figure(
-            flask_client.post("/api/scatter3d_z", json=body).get_json(), fig3
-        )
-
-    def test_errors_stay_json(self, flask_client) -> None:
-        r = flask_client.get("/api/scatter?x=nope&y=z1&wire=columns")
-        assert r.status_code == 400 and r.get_json()["error"]
-
-
 class TestEncoderColumnKinds:
+    """Each kind of column comes back as it went in."""
+
     def _roundtrip(self, trace: dict, n: int, **kw: Any) -> tuple[dict, dict, bytes]:
         body = encode_figure_columns({"title": None}, trace, n_points=n, key="k", **kw)
         fig, info = decode_figure_columns(body)
@@ -332,6 +411,8 @@ class TestEncoderColumnKinds:
 
 
 class TestVectorizedColorscale:
+    """Per-point colours are sampled in one pass, and are Plotly's own to the last digit."""
+
     @pytest.mark.parametrize("palette", sorted(_DASHBOARD_PALETTE_TO_MPL))
     def test_identical_to_plotly_sample_colorscale(self, palette: str) -> None:
         rng = np.random.default_rng(7)

@@ -6,7 +6,8 @@
  * scenario script. Assertions run inside promises, so the file exports the chain
  * and the harness awaits it.
  *
- * Run by ``TestTrajectoryScenarioScripts`` in ``tests/test_dashboard_trajectory.py``.
+ * Run by ``TestTrajectoryScenarioScripts`` in
+ * ``tests/test_dashboard_trajectory_slots.py``.
  */
 "use strict";
 

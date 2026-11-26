@@ -2,7 +2,8 @@
  * Appending random waypoints to an existing path, for waypoint mode, direct
  * tracing, and editable polylines.
  *
- * Run by ``TestTrajectoryScenarioScripts`` in ``tests/test_dashboard_trajectory.py``.
+ * Run by ``TestTrajectoryScenarioScripts`` in
+ * ``tests/test_dashboard_trajectory_slots.py``.
  */
 "use strict";
 

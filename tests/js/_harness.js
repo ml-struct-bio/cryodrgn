@@ -6,7 +6,7 @@
  * straight to the behaviour it is describing.
  *
  * The scenario files are run by ``TestTrajectoryScenarioScripts`` in
- * ``tests/test_dashboard_trajectory.py``, which evaluates them in a real browser
+ * ``tests/test_dashboard_trajectory_slots.py``, which evaluates them in a real browser
  * realm. They also run under Node directly where it is available:
  *   node tests/js/<name>.js
  */

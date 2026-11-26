@@ -1,3214 +1,1451 @@
-"""Trajectory creator interface tests and trajectory helper coverage."""
+"""The trajectory creator's server routes for paths, asked as the page asks them.
+
+Who may ask and for which axes; the path through anchors and between two ends, with its
+colours; the anchor visit order; where anchors come from (a file, k-means centres,
+random waypoints, the default ends); the z-path and GIF files written for the user;
+several requests in a row. Tables of shortest routes and visit orders close the file.
+
+The routes that decode, draw and save volumes are tested in
+``test_dashboard_trajectory_decode.py``, the page's bookkeeping of slider slots in
+``test_dashboard_trajectory_slots.py``, and the page as a user drives it in
+``test_dashboard_trajectory_page.py``.
+"""
 
 from __future__ import annotations
 
-import argparse
+import dataclasses
+import heapq
 import io
+import itertools
+import json
 import os
+import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from cryodrgn.dashboard import app as dash_app
-from cryodrgn.dashboard import route_helpers as dash_route_helpers
-from cryodrgn.dashboard.route_helpers import (
-    _TRAJECTORY_INELIGIBLE_MSG,
-    _trajectory_eligibility_error,
-)
-from cryodrgn.dashboard.data import DashboardExperiment
 from cryodrgn.dashboard.trajectory import (
-    _compute_direct_anchor_trajectory,
     _dijkstra_path_from_neighbors,
-    _graph_neighbor_arrays,
-    _graph_neighbor_max_dist,
-    _path_has_crossings,
-    _round_direct_mode_traj_xy,
-    _snap_points_to_nearest_particles,
-    _xy_already_on_particle,
-    chimerax_volume_colors_for_slots,
     order_anchor_indices_for_direct_path,
-    order_points_noncrossing_path_heuristic,
     order_points_shortest_noncrossing_path,
-    parse_anchor_path_order,
-    _trajectory_xy_ok_for_direct,
-    _TRAJ_GRAPH_NEIGHBOR_CACHE,
-    compute_trajectory_latent_path,
-    default_trajectory_endpoints_xy,
-    direct_anchor_particle_indices_payload,
-    has_pc_columns,
-    has_umap_columns,
-    parse_anchor_indices_txt,
-    parse_int_from_dict as _parse_int_from_dict,
-    parse_traj_interpolation_value as _parse_traj_interpolation_value,
-    parse_traj_neighbor_value as _parse_traj_neighbor_value,
-    parse_traj_points_value as _parse_traj_points_value,
-    parse_trajectory_request_body,
-    plot_df_rows_for_dataset_indices,
-    random_dataset_indices,
-    request_wants_volume_covariate_colors,
-    resolve_request_chimerax_volume_colors,
-    resolve_trajectory_decode_plan,
-    trajectory_anchor_mode_params,
-    trajectory_anchor_payload_from_indices,
-    trajectory_default_xy_cols,
-    trajectory_marker_colors_for_rows,
-    trajectory_plot_axis_columns,
-    validate_trajectory_plot_axes,
-    z_traj_to_savetxt_str,
 )
-from tests.conftest import (
-    _monkeypatch_explorer_volumes_eligible,
-    dashboard_js_scenario_scripts,
-    make_fake_trajectory_volume_pngs,
-    run_dashboard_js_scenario_script,
+from tests.conftest import _monkeypatch_explorer_volumes_eligible, png_b64_rgb
+from tests.dashboard_trajectory_support import (
+    ANCHORS,
+    ask,
+    only,
+    path_for,
+    refused,
 )
 
 pytestmark = pytest.mark.dashboard
 
 
-def _traj_flask_200_or_ineligible(
-    r,
-    experiment: DashboardExperiment,
-    *,
-    force_eligible: bool | None = None,
-) -> bool:
-    """If volume exploration is eligible, require HTTP 200; otherwise require the standard 400.
+# Two clicked ends of a straight line.
+LINE = {"mode": "direct", "x": "z0", "y": "z1", "start": [0.0, 0.0], "end": [1.0, 1.0]}
+# Typed in an order that no visit order would choose; eleven for the other exact solver.
+SIX = [52, 14, 0, 89, 85, 84]
+ELEVEN = [60, 23, 28, 24, 50, 69, 93, 41, 52, 63, 55]
 
-    Pass ``force_eligible=True`` when the Flask client monkeypatches eligibility
-    (e.g. ``flask_client_volumes_eligible``) so this helper does not re-check GPU.
-    """
-    eligible = (
-        force_eligible
-        if force_eligible is not None
-        # Resolve via the module so monkeypatches of
-        # ``route_helpers.explorer_volumes_eligible`` are visible.
-        else dash_route_helpers.explorer_volumes_eligible(experiment)
+NEEDS_A_GPU = "needs a CUDA GPU"
+NOT_AN_AXIS = "That axis combination is not available in trajectory creator."
+
+
+def plot_xy(exp, x: str, y: str) -> np.ndarray:
+    """Every particle's position on the plot with these axes."""
+    return exp.plot_df[[x, y]].to_numpy(dtype=np.float64)
+
+
+def nearest_particle(xy: np.ndarray, point) -> int:
+    return int(np.argmin(((xy - np.asarray(point, dtype=np.float64)) ** 2).sum(axis=1)))
+
+
+def legs(points: np.ndarray, added: int) -> np.ndarray:
+    """``points`` with ``added`` evenly spaced points between each consecutive pair."""
+    t = np.linspace(0.0, 1.0, added + 2)[:-1, None]
+    parts = [(1 - t) * a + t * b for a, b in zip(points, points[1:])]
+    return np.vstack(parts + [points[-1:]])
+
+
+def path_length(points: np.ndarray) -> float:
+    return float(np.linalg.norm(np.diff(points, axis=0), axis=1).sum())
+
+
+def crossings(points: np.ndarray) -> int:
+    """How many pairs of segments of the line through ``points`` cross each other."""
+
+    def side(a, b, c) -> float:
+        return np.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+
+    segments = list(zip(points, points[1:]))
+    return sum(
+        side(a, b, c) != side(a, b, d) and side(c, d, a) != side(c, d, b)
+        for i, (a, b) in enumerate(segments)
+        for c, d in segments[i + 2 :]
     )
-    if eligible:
-        assert (
-            r.status_code == 200
-        ), f"{r.status_code}: {r.get_data(as_text=True)[:500]!r}"
-        return True
-    assert r.status_code == 400
-    err = (r.get_json() or {}).get("error")
-    assert err == _TRAJECTORY_INELIGIBLE_MSG, err
-    return False
 
 
-class TestParseIntFromDict:
-    """Cover the new ``_parse_int_from_dict`` helper + its three wrappers."""
+def neighbour_graph(z: np.ndarray, max_neighbors: int, avg_neighbors: int) -> dict:
+    """The graph of ``cryodrgn graph_traversal``: each particle's nearest neighbours,
+    less the edges longer than the ``n * avg_neighbors`` shortest of them all."""
+    dist = np.linalg.norm(z[:, None] - z[None], axis=2)
+    nearest = np.argsort(dist, axis=1, kind="stable")[:, 1 : max_neighbors + 1]
+    lengths = np.take_along_axis(dist, nearest, axis=1)
+    cutoff = np.sort(lengths.ravel())[min(len(z) * avg_neighbors, lengths.size) - 1]
+    return {
+        i: [(int(j), float(d)) for j, d in zip(nearest[i], lengths[i]) if d <= cutoff]
+        for i in range(len(z))
+    }
 
-    @pytest.mark.parametrize(
-        "raw,expected",
-        [(5, 5), ("7", 7), (3.7, 3), (-100, 0), (999, 20), (None, 4)],
-    )
-    def test_coerce_and_clamp(self, raw: object, expected: int) -> None:
-        got = _parse_int_from_dict(
-            {"n": raw} if raw is not None else {}, "n", default=4, lo=0, hi=20
+
+def shortest_route(graph: dict, src: int, dst: int) -> float | None:
+    """Length of the shortest route along the graph's edges, or ``None`` without one."""
+    best = {src: 0.0}
+    queue = [(0.0, src)]
+    while queue:
+        so_far, node = heapq.heappop(queue)
+        if node == dst:
+            return so_far
+        if so_far > best[node]:
+            continue
+        for nxt, step in graph[node]:
+            if so_far + step < best.get(nxt, np.inf):
+                best[nxt] = so_far + step
+                heapq.heappush(queue, (so_far + step, nxt))
+    return None
+
+
+@pytest.fixture
+def client(flask_client_volumes_eligible):
+    """The dashboard on the fixture run, on a machine with a GPU as far as it knows."""
+    return flask_client_volumes_eligible
+
+
+@pytest.fixture
+def no_gpu_client(flask_client, monkeypatch):
+    _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=False)
+    return flask_client
+
+
+@pytest.fixture
+def serve_run(client, dashboard_experiment, monkeypatch):
+    """``serve_run(field=value, ...)``: the client then answers for the fixture run with
+    these fields replaced (another latent space, missing analysis outputs)."""
+
+    def serve(**changes):
+        run = dataclasses.replace(dashboard_experiment, **changes)
+        monkeypatch.setattr(
+            "cryodrgn.dashboard.context.get_dashboard_exp", lambda app: run
         )
-        assert got == expected
+        return client
 
-    @pytest.mark.parametrize("bad", ["abc", [1, 2], {"x": 1}])
-    def test_non_numeric_falls_back_to_default(self, bad: object) -> None:
-        assert _parse_int_from_dict({"n": bad}, "n", default=7, lo=0, hi=20) == 7
+    return serve
 
-    def test_missing_key_returns_default(self) -> None:
-        assert _parse_int_from_dict({}, "missing", default=9, lo=0, hi=20) == 9
 
-    def test_bad_value_returns_default_unclamped(self) -> None:
-        # When ``int(...)`` raises, the default is returned *without* clamping,
-        # matching the pre-refactor fallback behaviour.
-        assert _parse_int_from_dict({"k": "oops"}, "k", default=-5, lo=0, hi=10) == -5
+# ---------------------------------------------------------------------------
+# Server replies: who may ask, and for which axes
+# ---------------------------------------------------------------------------
+
+
+class TestTrajectoryNeedsAGpu:
+    """A run opened on a machine without a GPU, or without weights for its epoch."""
 
     @pytest.mark.parametrize(
-        "func,kwargs,expected",
+        "route",
         [
-            # traj_points wrapper: lo=2, hi=20, default=4
-            (_parse_traj_points_value, {"data": {"n_points": 1}}, 2),
-            (_parse_traj_points_value, {"data": {"n_points": 99}}, 20),
-            (_parse_traj_points_value, {"data": {}}, 4),
-            # traj_interpolation wrapper: lo=0, hi=20, default=4
-            (_parse_traj_interpolation_value, {"data": {"n_points": 0}}, 0),
-            (_parse_traj_interpolation_value, {"data": {"n_points": -1}}, 0),
-            (_parse_traj_interpolation_value, {"data": {"n_points": 50}}, 20),
-            # traj_neighbor wrapper: lo=2, hi=200
-            (
-                _parse_traj_neighbor_value,
-                {"data": {"k": 1}, "key": "k", "default": 10},
-                2,
-            ),
-            (
-                _parse_traj_neighbor_value,
-                {"data": {"k": 9999}, "key": "k", "default": 10},
-                200,
-            ),
-            (_parse_traj_neighbor_value, {"data": {}, "key": "k", "default": 15}, 15),
+            "trajectory_coords",
+            "trajectory_volumes",
+            "trajectory_kmeans_centers",
+            "trajectory_random_indices",
+            "trajectory_import_anchors",
+            "trajectory_save_zpath",
+            "trajectory_save_volumes",
+            "trajectory_save_gif",
         ],
     )
-    def test_wrapper_functions(
-        self, func: callable, kwargs: dict, expected: int
-    ) -> None:
-        """Consolidated parametrized tests for all three wrapper functions."""
-        assert func(**kwargs) == expected
+    def test_every_route_says_what_is_missing(self, no_gpu_client, route):
+        assert NEEDS_A_GPU in refused(no_gpu_client, route)
+
+    def test_the_page_says_so_instead_of_opening(self, no_gpu_client):
+        page = no_gpu_client.get("/trajectory").get_data(as_text=True)
+        ends = no_gpu_client.get("/api/default_trajectory_endpoints?x=z0&y=z1")
+        assert "Trajectory creator needs a CUDA GPU and model weights" in page
+        assert ends.status_code == 400 and NEEDS_A_GPU in ends.get_json()["error"]
 
 
-class TestTrajectoryEligibilityError:
-    """Ensure the deduplicated trajectory guard returns the right response."""
-
-    def test_eligible_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        app = dash_app.create_app(workdir=None)
-        _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=True)
-        with app.test_request_context():
-            assert _trajectory_eligibility_error(object()) is None  # type: ignore[arg-type]
-
-    def test_ineligible_returns_400_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        app = dash_app.create_app(workdir=None)
-        _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=False)
-        with app.test_request_context():
-            resp, status = _trajectory_eligibility_error(object())  # type: ignore[arg-type,misc]
-        assert status == 400
-        assert "error" in resp.get_json()
+def page_offers(client) -> dict:
+    """The axes the served trajectory page offers, and the pair it opens on."""
+    body = client.get("/trajectory").get_data(as_text=True)
+    found = re.findall(r"^\s*(trajAxisCols|defaultX|defaultY): (.*),$", body, re.M)
+    return {key: json.loads(value) for key, value in found}
 
 
-class TestDashboardTrajectoryCoords:
-    """Flask tests for trajectory JSON APIs (gated by ``explorer_volumes_eligible`` in the app)."""
+class TestTrajectoryAxisConsistency:
+    """Someone choosing the plot's axes. What the page offers is what the routes accept:
+    a pair that one route takes and another refuses strands the user mid-way."""
 
-    def test_nearest_mode(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        r = flask_client.post(
-            "/api/trajectory_coords",
-            json={
-                "mode": "nearest",
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "start": [0.0, 0.0],
-                "end": [1.0, 1.0],
-                "n_points": 3,
-            },
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        assert r.get_json()["mode"] == "nearest"
+    ALL = ["z0", "z1", "z2", "z3", "PC1", "PC2", "PC3", "PC4", "UMAP1", "UMAP2"]
 
-    def test_nearest_mode_returns_marker_colors_for_color_scale(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        color_col = next(
-            (
-                c
-                for c in dashboard_experiment.numeric_columns
-                if c in dashboard_experiment.plot_df.columns
+    @staticmethod
+    def answers(client, anchors_file: Path, x: str, y: str) -> dict:
+        """Per route that takes axes: its status and error message for this pair."""
+        axes = {"x": x, "y": y, "mode": "direct"}
+        path = str(anchors_file)
+        replies = {
+            "default_trajectory_endpoints": client.get(
+                "/api/default_trajectory_endpoints", query_string={"x": x, "y": y}
             ),
-            None,
-        )
-        if color_col is None:
-            pytest.skip("experiment has no numeric color column")
-        r = flask_client.post(
-            "/api/trajectory_coords",
-            json={
-                "mode": "nearest",
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "start": [0.0, 0.0],
-                "end": [1.0, 1.0],
-                "n_points": 3,
-                "color": color_col,
-                "palette": "Viridis",
-            },
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        js = r.get_json()
-        assert js["mode"] == "nearest"
-        colors = js.get("traj_marker_colors")
-        assert isinstance(colors, list)
-        assert len(colors) == len(js["traj_rows"])
-        assert all(
-            c is None or (isinstance(c, str) and c.startswith("#")) for c in colors
-        )
-        assert any(isinstance(c, str) and c.startswith("#") for c in colors)
+            "trajectory_coords": client.post(
+                "/api/trajectory_coords", json={**axes, "anchor_indices": [0, 1]}
+            ),
+            "trajectory_kmeans_centers": client.post(
+                "/api/trajectory_kmeans_centers", json=axes
+            ),
+            "trajectory_import_anchors": client.post(
+                "/api/trajectory_import_anchors", json={**axes, "server_path": path}
+            ),
+        }
+        return {
+            route: (r.status_code, r.get_json().get("error"))
+            for route, r in replies.items()
+        }
 
-    def test_request_wants_volume_covariate_colors_defaults_on(self) -> None:
-        assert request_wants_volume_covariate_colors({}) is True
-        assert request_wants_volume_covariate_colors(None) is True
-        assert request_wants_volume_covariate_colors({"color_volumes": True}) is True
-        assert request_wants_volume_covariate_colors({"color_volumes": False}) is False
-        assert request_wants_volume_covariate_colors({"color_volumes": "off"}) is False
-        assert request_wants_volume_covariate_colors({"color_volumes": "0"}) is False
+    @pytest.fixture
+    def anchors_file(self, tmp_path) -> Path:
+        path = tmp_path / "anchors.txt"
+        path.write_text("0 1\n")
+        return path
 
-    def test_chimerax_volume_colors_for_slots_aligns_sparse_path(self) -> None:
-        colors = ["#111111", None, "#333333", "#444444"]
-        assert chimerax_volume_colors_for_slots(colors, [0, 2]) == [
-            "#111111",
-            "#333333",
+    def test_the_page_offers_latent_pc_and_umap_axes_and_opens_on_the_first_pcs(
+        self, client
+    ):
+        assert page_offers(client) == {
+            "trajAxisCols": self.ALL,
+            "defaultX": "PC1",
+            "defaultY": "PC2",
+        }
+
+    @pytest.mark.parametrize(
+        "axes, opens_on",
+        [
+            (["z0", "z1", "UMAP1", "UMAP2"], ["UMAP1", "UMAP2"]),
+            (["z0", "z1"], ["z0", "z1"]),
+        ],
+        ids=["two latent dimensions and a UMAP", "two latent dimensions alone"],
+    )
+    def test_a_run_without_pcs_opens_on_what_it_has(
+        self, serve_run, dashboard_experiment, axes, opens_on
+    ):
+        exp = dashboard_experiment
+        gone = [c for c in self.ALL if c not in axes]
+        offers = page_offers(
+            serve_run(
+                z=exp.z[:, :2],
+                plot_df=exp.plot_df.drop(columns=gone),
+                umap=exp.umap if "UMAP1" in axes else None,
+            )
+        )
+        assert [offers["trajAxisCols"], [offers["defaultX"], offers["defaultY"]]] == [
+            axes,
+            opens_on,
         ]
-        assert chimerax_volume_colors_for_slots(None) is None
-        assert chimerax_volume_colors_for_slots([None, None]) is None
 
-    def test_resolve_request_chimerax_volume_colors_honours_toggle(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        color_col = next(
-            (
-                c
-                for c in dashboard_experiment.numeric_columns
-                if c in dashboard_experiment.plot_df.columns
-            ),
-            None,
-        )
-        if color_col is None:
-            pytest.skip("experiment has no numeric color column")
-        rows = [0, min(1, len(dashboard_experiment.plot_df) - 1)]
-        marker = trajectory_marker_colors_for_rows(
-            dashboard_experiment, rows, color_col, continuous_palette="Viridis"
-        )
-        assert marker is not None
-        off = resolve_request_chimerax_volume_colors(
-            dashboard_experiment,
-            {"color": color_col, "color_volumes": False, "palette": "Viridis"},
-            traj_rows=rows,
-            marker_colors=marker,
-        )
-        assert off is None
-        on = resolve_request_chimerax_volume_colors(
-            dashboard_experiment,
-            {"color": color_col, "palette": "Viridis"},
-            traj_rows=rows,
-            marker_colors=marker,
-        )
-        assert on is not None
-        assert any(c is not None and str(c).startswith("#") for c in on)
-        none_cov = resolve_request_chimerax_volume_colors(
-            dashboard_experiment,
-            {"color": "none"},
-            traj_rows=rows,
-        )
-        assert none_cov is None
-        explicit = resolve_request_chimerax_volume_colors(
-            dashboard_experiment,
-            {
-                "color": color_col,
-                "volume_colors": ["#abcdef", "#123456", "#ffffff"],
-            },
-            slot_indices=[0, 2],
-        )
-        assert explicit == ["#abcdef", "#ffffff"]
+    def test_every_offered_axis_is_accepted_everywhere(self, client, anchors_file):
+        axes = page_offers(client)["trajAxisCols"]
+        for x in axes:
+            y = next(other for other in axes if other != x)
+            assert set(self.answers(client, anchors_file, x, y).values()) == {
+                (200, None)
+            }, f"({x}, {y})"
 
-    def test_anchor_driven_trajectory(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        r = flask_client.post(
-            "/api/trajectory_coords",
-            json={
-                "anchor_indices": [0, 5, 10],
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "n_points": 3,
-            },
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        js = r.get_json()
-        assert js.get("anchor_indices") == [0, 5, 10]
-        assert js.get("traj_particle_indices"), "missing anchor particle indices"
+    def test_columns_left_out_of_the_menu_are_refused_everywhere(
+        self, client, anchors_file, dashboard_experiment
+    ):
+        offered = page_offers(client)["trajAxisCols"]
+        left_out = [c for c in dashboard_experiment.plot_df.columns if c not in offered]
+        assert "labels" in left_out and "znorm" in left_out
+        for column in left_out:
+            assert set(self.answers(client, anchors_file, column, "z0").values()) == {
+                (400, NOT_AN_AXIS)
+            }, column
 
-    def test_kmeans_centers(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        r = flask_client.post(
-            "/api/trajectory_kmeans_centers",
-            json={"x": "z0", "y": "z1", "mode": "direct", "n_points": 2},
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
+    def test_an_unknown_column_is_refused_everywhere(self, client, anchors_file):
+        for x, y in [("not_a_column", "z0"), ("z0", "not_a_column"), ("", "")]:
+            assert set(self.answers(client, anchors_file, x, y).values()) == {
+                (400, "bad axis column")
+            }, (x, y)
 
-    def test_random_indices(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        r = flask_client.post(
-            "/api/trajectory_random_indices",
-            json={"count": 10, "exclude_indices": [0, 1]},
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        body = r.get_json()
-        assert body.get("ok") is True
-        indices = body.get("indices") or body.get("anchor_indices") or []
-        assert len(indices) >= 1
-        assert 0 not in indices and 1 not in indices
-
-    def test_random_indices_include_xy(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        r = flask_client.post(
-            "/api/trajectory_random_indices",
-            json={
-                "count": 5,
-                "exclude_indices": [0, 1],
-                "x": "z0",
-                "y": "z1",
-            },
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        body = r.get_json()
-        assert body.get("ok") is True
-        indices = body.get("indices") or []
-        xy = body.get("xy") or []
-        assert len(xy) == len(indices)
-        assert all(len(pt) == 2 for pt in xy)
-
-    def test_default_endpoints(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        r = flask_client.get("/api/default_trajectory_endpoints?x=z0&y=z1")
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-
-
-class TestParseAnchorIndicesTxt:
-    """Whitespace-delimited anchor-index parsing with user-supplied text."""
+    def test_random_waypoints_return_coordinates_only_for_real_axes(
+        self, client, dashboard_experiment
+    ):
+        """Here the axes are an optional hint: with them the reply also says where each
+        waypoint lies on the plot; coordinates read off a wrong column would put the
+        waypoints somewhere the user never looked."""
+        placed = ask(client, "trajectory_random_indices", count=3, x="z0", y="PC2")
+        unplaced = ask(client, "trajectory_random_indices", count=3, x="nope", y="PC2")
+        where = plot_xy(dashboard_experiment, "z0", "PC2")[placed["indices"]]
+        np.testing.assert_allclose(placed["xy"], where)
+        assert len(unplaced["indices"]) == 3 and "xy" not in unplaced
 
     @pytest.mark.parametrize(
-        "raw,expected",
-        [
-            (b"0 5 10\n", [0, 5, 10]),
-            (b"0,5;10\t12", [0, 5, 10, 12]),
-            (b"\n  1  2\r\n3\n", [1, 2, 3]),
-            # Range validation is caller-side; parser only requires int literals.
-            (b"-1 0 1", [-1, 0, 1]),
-        ],
-    )
-    def test_parses_ok(self, raw: bytes, expected: list[int]) -> None:
-        assert parse_anchor_indices_txt(raw) == expected
-
-    @pytest.mark.parametrize(
-        "raw,match",
-        [
-            (b"42", "at least two"),
-            (b"   \n  ", "at least two"),
-            (b"0 5 foo", "Invalid anchor index token"),
-            (b"0 5 3.14", "Invalid anchor index token"),
-            (b"\xff\xfe\xfd", "UTF-8"),
-        ],
-    )
-    def test_rejects_invalid(self, raw: bytes, match: str) -> None:
-        with pytest.raises(ValueError, match=match):
-            parse_anchor_indices_txt(raw)
-
-
-class TestZTrajSavetxtRoundTrip:
-    def test_roundtrip_through_numpy(self) -> None:
-        z = np.arange(12, dtype=np.float64).reshape(4, 3)
-        text = z_traj_to_savetxt_str(z)
-        loaded = np.loadtxt(io.StringIO(text))
-        np.testing.assert_allclose(loaded, z)
-
-
-class TestRoundDirectModeTrajXY:
-    def test_small_range_rounds_to_three_decimals(self) -> None:
-        arr = np.array([[0.123456, 0.987654], [0.111111, 0.999999]])
-        rounded = _round_direct_mode_traj_xy(arr)
-        np.testing.assert_allclose(rounded, [[0.123, 0.988], [0.111, 1.000]])
-
-    def test_large_range_rounds_to_two_decimals(self) -> None:
-        arr = np.array([[123.456789, 0.1234567], [5.5555, 200.98765]])
-        rounded = _round_direct_mode_traj_xy(arr)
-        assert rounded[0, 0] == pytest.approx(123.46)
-        # second column here has max |val| = 200.98 >= 100 -> 2 decimals.
-        assert rounded[1, 1] == pytest.approx(200.99)
-
-    def test_nan_entries_preserved(self) -> None:
-        arr = np.array([[np.nan, 1.234], [2.345, np.nan]])
-        rounded = _round_direct_mode_traj_xy(arr)
-        assert np.isnan(rounded[0, 0])
-        assert np.isnan(rounded[1, 1])
-        assert rounded[1, 0] == pytest.approx(2.345)
-
-
-class TestSnapPointsPreserveAlreadyOnParticle:
-    def test_exact_particle_xy_unchanged(self) -> None:
-        coords = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
-        pts = coords.copy()
-        rows, xy = _snap_points_to_nearest_particles(coords, pts)
-        assert rows == [0, 1, 2]
-        np.testing.assert_array_equal(xy, pts)
-
-    def test_rounded_particle_xy_preserved(self) -> None:
-        coords = np.array([[0.123456, 0.987654], [5.0, 5.0]], dtype=np.float64)
-        # Direct-mode display of particle 0 (3-decimal rounding).
-        rounded = _round_direct_mode_traj_xy(coords[0:1])[0]
-        assert _xy_already_on_particle(rounded, coords[0])
-        rows, xy = _snap_points_to_nearest_particles(
-            coords, np.array([rounded, [4.9, 4.9]])
-        )
-        assert rows[0] == 0
-        np.testing.assert_allclose(xy[0], rounded)
-        # Off-particle sample still snaps to true particle coordinates.
-        assert rows[1] == 1
-        np.testing.assert_allclose(xy[1], coords[1])
-
-    def test_nearest_custom_path_keeps_on_particle_samples(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        coords = dashboard_experiment.plot_df[["UMAP1", "UMAP2"]].to_numpy(
-            dtype=np.float64
-        )
-        p0 = coords[0]
-        # Midpoint between two particles — must move under snap.
-        p_mid = 0.5 * (coords[0] + coords[min(5, len(coords) - 1)])
-        p2 = coords[min(10, len(coords) - 1)]
-        path = [
-            [float(p0[0]), float(p0[1])],
-            [float(p_mid[0]), float(p_mid[1])],
-            [float(p2[0]), float(p2[1])],
-        ]
-        body = parse_trajectory_request_body(
-            dashboard_experiment,
-            {
-                "mode": "nearest",
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "start": path[0],
-                "end": path[-1],
-                "n_points": 3,
-                "traj_xy": path,
-            },
-        )
-        _z, rows, xy = compute_trajectory_latent_path(dashboard_experiment, body)
-        assert rows is not None and len(rows) == 3
-        # Endpoints already on particles: XY must be unchanged.
-        np.testing.assert_allclose(xy[0], path[0])
-        np.testing.assert_allclose(xy[2], path[2])
-        # Free midpoint moves onto a particle coordinate.
-        assert not np.allclose(xy[1], path[1])
-        np.testing.assert_allclose(xy[1], coords[rows[1]])
-
-
-class TestTrajectoryXYOkForDirect:
-    @pytest.mark.parametrize(
-        "x,y,expected",
+        "x, y, straight",
         [
             ("z0", "z1", True),
             ("PC1", "PC2", True),
             ("z0", "PC1", True),
             ("UMAP1", "z0", False),
             ("UMAP1", "UMAP2", False),
-            ("labels", "z0", False),
         ],
     )
-    def test_allowed_combinations(self, x: str, y: str, expected: bool) -> None:
-        assert _trajectory_xy_ok_for_direct(x, y) is expected
-
-
-class TestTrajectoryDefaultXYCols:
-    def test_prefers_pc_when_zdim_greater_than_2(self) -> None:
-        cols = ["z0", "z1", "z2", "PC1", "PC2", "UMAP1", "UMAP2"]
-        assert trajectory_default_xy_cols(cols, zdim=3) == ("PC1", "PC2")
-
-    def test_falls_back_to_umap_when_no_pc(self) -> None:
-        cols = ["z0", "z1", "UMAP1", "UMAP2"]
-        assert trajectory_default_xy_cols(cols, zdim=2) == ("UMAP1", "UMAP2")
-
-    def test_falls_back_to_first_two_when_no_embedding(self) -> None:
-        cols = ["z0", "z1"]
-        assert trajectory_default_xy_cols(cols, zdim=2) == ("z0", "z1")
-
-
-class TestTrajectoryPlotAxisColumns:
-    def test_includes_all_z_pc_umap(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        cols = trajectory_plot_axis_columns(dashboard_experiment)
-        zdim = int(dashboard_experiment.z.shape[1])
-        assert [f"z{i}" for i in range(zdim)] == cols[:zdim]
-        # zdim=4 > 2 so PC columns are included; UMAP has 2 axes.
-        assert "PC1" in cols and "PC4" in cols
-        assert "UMAP1" in cols and "UMAP2" in cols
-        assert "labels" not in cols
-
-    def test_validate_raises_for_disallowed_pair(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        with pytest.raises(ValueError, match="not available"):
-            validate_trajectory_plot_axes(dashboard_experiment, "z0", "labels")
-
-    def test_validate_accepts_allowed_pair(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        validate_trajectory_plot_axes(dashboard_experiment, "z0", "z1")
-        validate_trajectory_plot_axes(dashboard_experiment, "PC1", "PC2")
-
-
-class TestHasEmbeddingColumns:
-    def test_has_umap_and_pc_on_real_experiment(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        assert has_umap_columns(dashboard_experiment)
-        assert has_pc_columns(dashboard_experiment)
-
-
-class TestDijkstraFromNeighbors:
-    """Shortest-path algorithm on hand-constructed sparse neighbour graphs."""
-
-    @staticmethod
-    def _line_graph() -> tuple[np.ndarray, np.ndarray]:
-        # 0 - 1 - 2 - 3 each edge weight 1; pad inactive neighbour slot with -1.
-        neighbors = np.array([[1, -1], [0, 2], [1, 3], [2, -1]], dtype=np.int64)
-        inf = np.inf
-        dists = np.array(
-            [[1.0, inf], [1.0, 1.0], [1.0, 1.0], [1.0, inf]], dtype=np.float64
-        )
-        return neighbors, dists
-
-    def test_same_node_returns_singleton(self) -> None:
-        nb, d = self._line_graph()
-        assert _dijkstra_path_from_neighbors(nb, d, 2, 2) == [2]
-
-    def test_path_across_line(self) -> None:
-        nb, d = self._line_graph()
-        assert _dijkstra_path_from_neighbors(nb, d, 0, 3) == [0, 1, 2, 3]
-        assert _dijkstra_path_from_neighbors(nb, d, 3, 0) == [3, 2, 1, 0]
-
-    def test_disconnected_returns_none(self) -> None:
-        neighbors = np.array([[1, -1], [0, -1], [3, -1], [2, -1]], dtype=np.int64)
-        inf = np.inf
-        dists = np.array(
-            [[1.0, inf], [1.0, inf], [1.0, inf], [1.0, inf]], dtype=np.float64
-        )
-        assert _dijkstra_path_from_neighbors(neighbors, dists, 0, 3) is None
-
-    def test_prefers_shorter_edge(self) -> None:
-        # Triangle: 0-1-2 via 1 (weight 2+2=4) vs 0-2 directly (weight 1).
-        neighbors = np.array([[1, 2], [0, 2], [0, 1]], dtype=np.int64)
-        dists = np.array([[2.0, 1.0], [2.0, 2.0], [1.0, 2.0]], dtype=np.float64)
-        assert _dijkstra_path_from_neighbors(neighbors, dists, 0, 2) == [0, 2]
-
-
-class TestGraphNeighborMaxDist:
-    def test_partition_matches_full_sort(self) -> None:
-        rng = np.random.default_rng(0)
-        ndist = rng.uniform(0.1, 5.0, size=(40, 7))
-        n, avg = 40, 5
-        got = _graph_neighbor_max_dist(ndist, n, avg)
-        flat = np.sort(ndist.reshape(-1))
-        total_neighbors = max(1, min(int(n * avg), int(ndist.size)))
-        want = float(flat[total_neighbors - 1])
-        assert got == want
-
-
-class TestGraphNeighborArrays:
-    def test_shapes_and_cache(self, dashboard_experiment: DashboardExperiment) -> None:
-        _TRAJ_GRAPH_NEIGHBOR_CACHE.clear()
-        nb, d = _graph_neighbor_arrays(
-            dashboard_experiment, max_neighbors=5, avg_neighbors=5
-        )
-        n = dashboard_experiment.z.shape[0]
-        assert nb.shape[0] == n
-        assert d.shape == nb.shape
-        assert nb.shape[1] == 5  # k neighbours (self dropped)
-        # Cached on second call: same object identity.
-        nb2, d2 = _graph_neighbor_arrays(
-            dashboard_experiment, max_neighbors=5, avg_neighbors=5
-        )
-        assert nb2 is nb and d2 is d
-
-
-class TestOrderPointsShortestNoncrossingPath:
-    def test_square_visits_all_without_crossings_exact(self) -> None:
-        # Corners of a unit square; optimal non-crossing path has length 3.
-        points = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
-        order = order_points_shortest_noncrossing_path(points, path_order="exact")
-        assert sorted(order) == [0, 1, 2, 3]
-        assert not _path_has_crossings(order, points)
-        length = sum(
-            np.linalg.norm(points[order[i + 1]] - points[order[i]])
-            for i in range(len(order) - 1)
-        )
-        assert length == pytest.approx(3.0)
-
-    def test_heuristic_is_fast_and_noncrossing(self) -> None:
-        points = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
-        order = order_points_noncrossing_path_heuristic(points)
-        assert sorted(order) == [0, 1, 2, 3]
-        assert not _path_has_crossings(order, points)
-
-    def test_reorders_for_direct_anchors(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        anchors = [0, 10, 20, 30]
-        ordered = order_anchor_indices_for_direct_path(
-            dashboard_experiment, anchors, "z0", "z1", path_order="heuristic"
-        )
-        assert sorted(ordered) == sorted(anchors)
-        coords = dashboard_experiment.plot_df[["z0", "z1"]].values.astype(np.float64)
-        local = np.vstack([coords[int(a)] for a in ordered])
-        local_order = list(range(len(ordered)))
-        assert not _path_has_crossings(local_order, local)
-
-    def test_preserve_keeps_anchor_order(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        anchors = [12, 3, 8, 20]
-        ordered = order_anchor_indices_for_direct_path(
-            dashboard_experiment, anchors, "z0", "z1", path_order="preserve"
-        )
-        assert ordered == anchors
-
-
-class TestParseAnchorPathOrder:
-    def test_defaults_to_preserve(self) -> None:
-        assert parse_anchor_path_order({}) == "preserve"
-        assert parse_anchor_path_order({"anchor_path_order": ""}) == "preserve"
-
-    def test_accepts_heuristic_aliases(self) -> None:
-        assert (
-            parse_anchor_path_order({"anchor_path_order": "heuristic"}) == "heuristic"
-        )
-        assert parse_anchor_path_order({"anchor_path_order": "inexact"}) == "heuristic"
-
-    def test_accepts_exact_aliases(self) -> None:
-        assert parse_anchor_path_order({"anchor_path_order": "exact"}) == "exact"
-        assert parse_anchor_path_order({"anchor_path_order": "held-karp"}) == "exact"
-
-    def test_accepts_preserve_aliases(self) -> None:
-        assert parse_anchor_path_order({"anchor_path_order": "preserve"}) == "preserve"
-        assert parse_anchor_path_order({"anchor_path_order": "selection"}) == "preserve"
-        assert parse_anchor_path_order({"anchor_path_order": "original"}) == "preserve"
-
-
-class TestComputeDirectAnchorTrajectory:
-    def test_zero_interpolation_is_pure_anchor_permutation(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Exact/inexact path order with n_points=0 must not densify the path."""
-        anchors = [0, 10, 20, 30]
-        ordered = order_anchor_indices_for_direct_path(
-            dashboard_experiment, anchors, "z0", "z1", path_order="exact"
-        )
-        z_traj, traj_rows, traj_xy = _compute_direct_anchor_trajectory(
-            dashboard_experiment, ordered, "z0", "z1", 0
-        )
-        assert traj_rows == ordered
-        assert z_traj.shape[0] == len(ordered)
-        assert traj_xy.shape == (len(ordered), 2)
-        assert sorted(ordered) == sorted(anchors)
-
-    def test_endpoints_and_interpolation_count(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        anchors = [0, 10, 20]
-        ordered = order_anchor_indices_for_direct_path(
-            dashboard_experiment, anchors, "z0", "z1", path_order="heuristic"
-        )
-        interp = 3
-        z_traj, traj_rows, traj_xy = _compute_direct_anchor_trajectory(
-            dashboard_experiment, ordered, "z0", "z1", interp
-        )
-        assert traj_rows is None
-        # (len(anchors) - 1) * (interp + 1) + 1 = 2 * 4 + 1 = 9 rows.
-        assert z_traj.shape[0] == 9
-        assert traj_xy.shape == (9, 2)
-        # Endpoints match the ordered anchor latents exactly.
-        np.testing.assert_allclose(z_traj[0], dashboard_experiment.z[ordered[0]])
-        np.testing.assert_allclose(z_traj[-1], dashboard_experiment.z[ordered[-1]])
-
-    def test_requires_two_anchors(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        with pytest.raises(ValueError, match="at least two"):
-            _compute_direct_anchor_trajectory(dashboard_experiment, [5], "z0", "z1", 3)
-
-    def test_out_of_range_raises(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        with pytest.raises(ValueError, match="out of range"):
-            _compute_direct_anchor_trajectory(
-                dashboard_experiment, [0, 9999], "z0", "z1", 2
-            )
-
-
-class TestParseTrajectoryRequestBody:
-    def test_anchor_direct_happy_path(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        p = parse_trajectory_request_body(
-            dashboard_experiment,
-            {
-                "anchor_indices": [0, 5, 10],
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "n_points": 3,
-            },
-        )
-        assert p["use_anchors"] is True
-        assert p["anchor_indices"] == [0, 5, 10]
-        assert p["mode"] == "direct"
-        assert p["n_points"] == 3
-
-    def test_anchor_graph_happy_path(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        p = parse_trajectory_request_body(
-            dashboard_experiment,
-            {
-                "anchor_indices": [0, 10, 20],
-                "mode": "graph",
-                "x": "z0",
-                "y": "z1",
-                "n_points": 2,
-            },
-        )
-        assert p["mode"] == "graph"
-        assert p["max_neighbors"] >= 2
-        assert p["avg_neighbors"] >= 2
-
-    @pytest.mark.parametrize(
-        "payload,error_match",
-        [
-            # Anchor mode with invalid mode
-            (
-                {"anchor_indices": [0, 5], "mode": "spline", "x": "z0", "y": "z1"},
-                '"direct" or "graph"',
-            ),
-            # Anchor indices not integers
-            (
-                {"anchor_indices": [0, "bogus"], "x": "z0", "y": "z1"},
-                "list of integers",
-            ),
-            # Direct mode requires PC or z axes
-            (
-                {
-                    "mode": "direct",
-                    "x": "UMAP1",
-                    "y": "UMAP2",
-                    "start": [0.0, 0.0],
-                    "end": [1.0, 1.0],
-                    "n_points": 3,
-                },
-                "principal-component or z latent",
-            ),
-            # Non-anchor mode with invalid mode
-            (
-                {
-                    "mode": "spline",
-                    "x": "z0",
-                    "y": "z1",
-                    "start": [0.0, 0.0],
-                    "end": [1.0, 1.0],
-                },
-                '"direct" or "nearest"',
-            ),
-            # Bad start/end length
-            ({"mode": "direct", "x": "z0", "y": "z1", "start": [0.0]}, "start and end"),
-            # Non-numeric endpoints
-            (
-                {
-                    "mode": "direct",
-                    "x": "z0",
-                    "y": "z1",
-                    "start": ["a", "b"],
-                    "end": [1.0, 1.0],
-                },
-                "numeric",
-            ),
-        ],
-    )
-    def test_validation_errors(
-        self, dashboard_experiment: DashboardExperiment, payload: dict, error_match: str
-    ) -> None:
-        """Consolidated parametrized tests for request validation errors."""
-        with pytest.raises(ValueError, match=error_match):
-            parse_trajectory_request_body(dashboard_experiment, payload)
-
-    def test_traj_xy_custom_overrides_start_end(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        pts = [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]
-        p = parse_trajectory_request_body(
-            dashboard_experiment,
-            {"mode": "nearest", "x": "z0", "y": "z1", "traj_xy": pts},
-        )
-        assert p["traj_xy_custom"] == pts
-
-
-class TestComputeTrajectoryLatentPath:
-    def test_nearest_rows_land_on_real_particles(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        p = parse_trajectory_request_body(
-            dashboard_experiment,
-            {
-                "mode": "nearest",
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "start": [0.0, 0.0],
-                "end": [1.0, 1.0],
-                "n_points": 4,
-            },
-        )
-        z, rows, xy = compute_trajectory_latent_path(dashboard_experiment, p)
-        assert z.shape == (4, dashboard_experiment.z.shape[1])
-        assert rows is not None and len(rows) == 4
-        for i, r in enumerate(rows):
-            np.testing.assert_allclose(z[i], dashboard_experiment.z[r])
-
-    def test_nearest_with_traj_xy_snaps_present_path_not_linear_start_end(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Custom traj_xy (edited direct-trace) must drive nearest snap, not start/end."""
-        coords = dashboard_experiment.plot_df[["UMAP1", "UMAP2"]].to_numpy(
-            dtype=np.float64
-        )
-        # Build a bent path whose midpoints differ from the linear start→end chord.
-        p0 = coords[0]
-        p1 = coords[min(5, len(coords) - 1)]
-        p2 = coords[min(10, len(coords) - 1)]
-        bent = [
-            [float(p0[0]), float(p0[1])],
-            [float(p1[0]), float(p1[1])],
-            [float(p2[0]), float(p2[1])],
-        ]
-        linear_p = parse_trajectory_request_body(
-            dashboard_experiment,
-            {
-                "mode": "nearest",
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "start": bent[0],
-                "end": bent[-1],
-                "n_points": 3,
-            },
-        )
-        bent_p = parse_trajectory_request_body(
-            dashboard_experiment,
-            {
-                "mode": "nearest",
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "start": bent[0],
-                "end": bent[-1],
-                "n_points": 3,
-                "traj_xy": bent,
-            },
-        )
-        _z_lin, rows_lin, _xy_lin = compute_trajectory_latent_path(
-            dashboard_experiment, linear_p
-        )
-        _z_bent, rows_bent, xy_bent = compute_trajectory_latent_path(
-            dashboard_experiment, bent_p
-        )
-        assert rows_bent is not None and len(rows_bent) == 3
-        assert xy_bent.shape == (3, 2)
-        # Each custom point snaps to its own neighbourhood particle.
-        for i, pt in enumerate(bent):
-            nearest = int(np.argmin(np.sum((coords - np.asarray(pt)) ** 2, axis=1)))
-            assert rows_bent[i] == nearest
-        # A bent path must not collapse to the linear start→end snap when midpoints differ.
-        mid_linear = 0.5 * (np.asarray(bent[0]) + np.asarray(bent[-1]))
-        if np.linalg.norm(np.asarray(bent[1]) - mid_linear) > 1e-6:
-            assert rows_bent != rows_lin
-
-    def test_direct_endpoints_equal_data_points(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        p = parse_trajectory_request_body(
-            dashboard_experiment,
-            {
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "start": [0.0, 0.0],
-                "end": [1.0, 1.0],
-                "n_points": 5,
-            },
-        )
-        z, rows, xy = compute_trajectory_latent_path(dashboard_experiment, p)
-        assert rows is None
-        assert z.shape == (5, dashboard_experiment.z.shape[1])
-        # First and last in xy match interpolation endpoints (rounded).
-        assert xy.shape == (5, 2)
-
-
-class TestRandomDatasetIndices:
-    def test_returns_distinct_indices_in_range(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        out = random_dataset_indices(dashboard_experiment, k=7)
-        assert len(out) == 7
-        assert len(set(out)) == 7
-        n = int(dashboard_experiment.z.shape[0])
-        assert all(0 <= i < n for i in out)
-
-    def test_clips_to_available(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        n = int(dashboard_experiment.z.shape[0])
-        out = random_dataset_indices(dashboard_experiment, k=n + 100)
-        assert len(out) == n
-
-    def test_excludes_existing_indices(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        n = int(dashboard_experiment.z.shape[0])
-        exclude = list(range(min(5, n)))
-        out = random_dataset_indices(dashboard_experiment, k=7, exclude=exclude)
-        assert len(out) == min(7, n - len(exclude))
-        assert not set(out).intersection(exclude)
-
-    def test_large_n_samples_without_full_candidate_list(self) -> None:
-        """Regression: must not build an O(n) Python list for large stacks."""
-        n = 250_000
-
-        class _Exp:
-            z = np.zeros((n, 2), dtype=np.float32)
-
-        out = random_dataset_indices(_Exp(), k=10, exclude=[0, 1, 2])
-        assert len(out) == 10
-        assert len(set(out)) == 10
-        assert not set(out).intersection({0, 1, 2})
-        assert all(0 <= i < n for i in out)
-
-
-class TestDefaultTrajectoryEndpointsXY:
-    def test_endpoints_span_long_axis(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        start, end = default_trajectory_endpoints_xy(
-            dashboard_experiment, "UMAP1", "UMAP2"
-        )
-        assert len(start) == 2 and len(end) == 2
-        # Endpoints should not coincide for real data.
-        assert start != end
-
-    def test_synthetic_tight_cluster_follows_pc1(self) -> None:
-        # Build a minimal DashboardExperiment-like stub with a line in XY.
-        xy = np.stack(
-            [np.linspace(-10, 10, 50), np.zeros(50) + 0.01 * np.arange(50)],
-            axis=1,
-        )
-        stub = argparse.Namespace(
-            plot_df=pd.DataFrame({"Ax": xy[:, 0], "Ay": xy[:, 1]}),
-        )
-        start, end = default_trajectory_endpoints_xy(stub, "Ax", "Ay")
-        # Long axis is roughly X; endpoints span near [-10, +10].
-        assert start[0] < 0 < end[0] or end[0] < 0 < start[0]
-
-
-class TestResolveTrajectoryDecodePlan:
-    def test_full_decode_by_default(self) -> None:
-        z = np.arange(12, dtype=np.float64).reshape(4, 3)
-        z_decode, slots, n_traj = resolve_trajectory_decode_plan({}, z)
-        assert n_traj == 4
-        assert slots == [0, 1, 2, 3]
-        np.testing.assert_array_equal(z_decode, z)
-
-    def test_partial_decode_indices(self) -> None:
-        z = np.arange(12, dtype=np.float64).reshape(4, 3)
-        z_decode, slots, n_traj = resolve_trajectory_decode_plan(
-            {"decode_indices": [1, 3]}, z
-        )
-        assert n_traj == 4
-        assert slots == [1, 3]
-        np.testing.assert_array_equal(z_decode, z[[1, 3]])
-
-    def test_rejects_out_of_range(self) -> None:
-        z = np.zeros((3, 2), dtype=np.float64)
-        with pytest.raises(ValueError, match="out of range"):
-            resolve_trajectory_decode_plan({"decode_indices": [0, 3]}, z)
-
-
-class TestTrajectoryAnchorModeParams:
-    def test_direct_mode_clamps_interpolation(self) -> None:
-        mode, n_points, maxn, avgn = trajectory_anchor_mode_params(
-            {"mode": "direct", "n_points": 100}
-        )
-        assert mode == "direct"
-        assert n_points == 20
-        assert maxn >= 2 and avgn >= 2
-
-    def test_graph_mode_clamps_anchor_count(self) -> None:
-        mode, n_points, _, _ = trajectory_anchor_mode_params(
-            {"mode": "graph", "n_points": 999}
-        )
-        assert mode == "graph"
-        assert n_points == 20
-
-
-class TestDirectAnchorParticleIndicesPayload:
-    def test_no_interp_is_straight_passthrough(self) -> None:
-        pidx = direct_anchor_particle_indices_payload(
-            anchor_indices=[3, 7, 11], interpolation_points=0, n_total=3
-        )
-        assert pidx == [3, 7, 11]
-
-    def test_interpolated_fills_none_between_anchors(self) -> None:
-        pidx = direct_anchor_particle_indices_payload(
-            anchor_indices=[1, 2, 3], interpolation_points=2, n_total=7
-        )
-        # Anchors at positions 0, 3, 6; intermediate slots are None.
-        assert pidx == [1, None, None, 2, None, None, 3]
-
-    def test_total_mismatch_returns_none(self) -> None:
-        assert (
-            direct_anchor_particle_indices_payload(
-                anchor_indices=[1, 2, 3], interpolation_points=2, n_total=5
-            )
-            is None
-        )
-
-    def test_too_few_anchors_returns_none(self) -> None:
-        assert (
-            direct_anchor_particle_indices_payload(
-                anchor_indices=[1], interpolation_points=2, n_total=3
-            )
-            is None
-        )
-
-
-class TestTrajectoryAnchorPayloadFromIndices:
-    def test_direct_shape(self, dashboard_experiment: DashboardExperiment) -> None:
-        payload = trajectory_anchor_payload_from_indices(
-            dashboard_experiment,
-            [0, 10, 20],
-            "z0",
-            "z1",
-            mode="direct",
-            n_points=2,
-            anchor_path_order="preserve",
-        )
-        assert payload["ok"] is True
-        assert payload["mode"] == "direct"
-        assert payload["anchor_indices"] == [0, 10, 20]
-        assert "traj_particle_indices" in payload  # direct pidx merged in
-
-
-class TestPlotDfRowsForDatasetIndices:
-    def test_roundtrip_from_all_indices(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        ds_ids = np.asarray(dashboard_experiment.all_indices[[1, 3, 5]], dtype=int)
-        rows = plot_df_rows_for_dataset_indices(dashboard_experiment, ds_ids)
-        assert sorted(rows) == [1, 3, 5]
-
-    def test_empty_input_returns_empty(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        assert (
-            plot_df_rows_for_dataset_indices(
-                dashboard_experiment, np.asarray([], dtype=int)
-            )
-            == []
-        )
-
-
-class TestTrajectoryImportAnchors:
-    def test_import_happy_path(
-        self,
-        flask_client,
-        dashboard_experiment: DashboardExperiment,
-        tmp_path,
-    ) -> None:
-        anchors_file = tmp_path / "anchors.txt"
-        anchors_file.write_text("0 5 10\n")
-        r = flask_client.post(
-            "/api/trajectory_import_anchors",
-            json={
-                "server_path": str(anchors_file),
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "n_points": 2,
-            },
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        js = r.get_json()
-        assert js["ok"] is True
-        assert js["anchor_indices"] == [0, 5, 10]
-
-    def test_rejects_non_txt(self, flask_client, tmp_path) -> None:
-        bad = tmp_path / "anchors.csv"
-        bad.write_text("0,5,10")
-        r = flask_client.post(
-            "/api/trajectory_import_anchors",
-            json={"server_path": str(bad), "mode": "direct", "x": "z0", "y": "z1"},
-        )
-        assert r.status_code == 400
-
-    def test_missing_file(self, flask_client, tmp_path) -> None:
-        r = flask_client.post(
-            "/api/trajectory_import_anchors",
-            json={
-                "server_path": str(tmp_path / "missing.txt"),
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-            },
-        )
-        assert r.status_code == 400
-
-    def test_missing_path_field(self, flask_client) -> None:
-        r = flask_client.post("/api/trajectory_import_anchors", json={})
-        assert r.status_code == 400
-
-
-class TestSaveZPath:
-    def test_roundtrip(
-        self, flask_client, tmp_path, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        z_arr = np.arange(8, dtype=np.float64).reshape(2, 4)
-        txt = z_traj_to_savetxt_str(z_arr)
-        out_path = str(tmp_path / "z-path.txt")
-        r = flask_client.post(
-            "/api/trajectory_save_zpath",
-            json={"z_path_txt": txt, "out_path": out_path},
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        assert os.path.isfile(out_path)
-        loaded = np.loadtxt(out_path)
-        np.testing.assert_allclose(loaded, z_arr)
-
-    def test_non_string_txt_rejected(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/trajectory_save_zpath",
-            json={"z_path_txt": 12345, "out_path": "x.txt"},
-        )
-        assert r.status_code == 400
-
-
-class TestTrajectoryAnchorSaveImportRoundtrip:
-    """Import anchors → coords → save z-path in one Flask session."""
-
-    def test_trajectory_anchor_save_import_roundtrip(
-        self,
-        flask_client,
-        dashboard_experiment: DashboardExperiment,
-        tmp_path,
-    ) -> None:
-        anchors_file = tmp_path / "anchors.txt"
-        anchors_file.write_text("0 5 10\n")
-        r = flask_client.post(
-            "/api/trajectory_import_anchors",
-            json={
-                "server_path": str(anchors_file),
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "n_points": 2,
-            },
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        js = r.get_json()
-        assert js["ok"] is True
-        anchors = js["anchor_indices"]
-        assert anchors == [0, 5, 10]
-
-        r = flask_client.post(
-            "/api/trajectory_coords",
-            json={
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "anchor_indices": anchors,
-                "n_points": 2,
-            },
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        coords = r.get_json()
-        assert len(coords["z_traj"]) >= 2
-        z_txt = z_traj_to_savetxt_str(np.asarray(coords["z_traj"], dtype=np.float64))
-        out_path = str(tmp_path / "z-path-roundtrip.txt")
-        r = flask_client.post(
-            "/api/trajectory_save_zpath",
-            json={"z_path_txt": z_txt, "out_path": out_path},
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        assert r.get_json().get("ok") is True
-        assert os.path.isfile(out_path)
-        loaded = np.loadtxt(out_path)
-        assert loaded.ndim == 2
-        assert loaded.shape[0] >= 2
-
-
-class TestTrajectoryVolumeApis:
-    """HTTP coverage for trajectory volume generation and save routes."""
-
-    _DIRECT_BODY = {
-        "mode": "direct",
-        "x": "z0",
-        "y": "z1",
-        "start": [0.0, 0.0],
-        "end": [1.0, 1.0],
-        "n_points": 3,
-    }
-
-    @pytest.mark.parametrize(
-        "path,payload",
-        [
-            ("/api/trajectory_volumes", _DIRECT_BODY),
-            (
-                "/api/trajectory_save_volumes",
-                {"volume_cache_id": "tok", "out_dir": "/tmp/out"},
-            ),
-            ("/api/trajectory_save_gif", {"images": ["a", "b"], "fps": 4}),
-        ],
-        ids=["volumes", "save_volumes", "save_gif"],
-    )
-    def test_ineligible_volume_apis_are_400(
-        self,
-        flask_client,
-        monkeypatch: pytest.MonkeyPatch,
-        path: str,
-        payload: dict,
-    ) -> None:
-        _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=False)
-        r = flask_client.post(path, json=payload)
-        assert r.status_code == 400
-        assert r.get_json().get("error") == _TRAJECTORY_INELIGIBLE_MSG
-
-    def test_trajectory_save_volumes_requires_cache_id(
-        self, flask_client_volumes_eligible
-    ) -> None:
-        r = flask_client_volumes_eligible.post(
-            "/api/trajectory_save_volumes",
-            json={"out_dir": "/tmp/out"},
-        )
-        assert r.status_code == 400
-        assert "volume_cache_id" in r.get_json().get("error", "").lower()
-
-    def test_trajectory_save_volumes_requires_out_dir(
-        self, flask_client_volumes_eligible
-    ) -> None:
-        r = flask_client_volumes_eligible.post(
-            "/api/trajectory_save_volumes",
-            json={"volume_cache_id": "tok"},
-        )
-        assert r.status_code == 400
-        assert "folder" in r.get_json().get("error", "").lower()
-
-    def test_trajectory_save_volumes_api_mocked(
-        self,
-        flask_client_volumes_eligible,
-        tmp_path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        out_dir = tmp_path / "saved_vols"
-        saved_path = str(out_dir / "trajectory_volume_001.mrc")
-
-        def _fake_save(token: str, directory: str, *, filename_prefix: str = "volume"):
-            assert token == "cache-tok"
-            assert directory == str(out_dir)
-            assert filename_prefix == "trajectory_volume"
-            return [saved_path]
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.routes_analysis.save_cached_volumes_to_dir",
-            _fake_save,
-        )
-        r = flask_client_volumes_eligible.post(
-            "/api/trajectory_save_volumes",
-            json={"volume_cache_id": "cache-tok", "out_dir": str(out_dir)},
-        )
-        assert r.status_code == 200
-        j = r.get_json()
-        assert j["ok"] is True
-        assert j["n_saved"] == 1
-        assert j["files"] == [saved_path]
-
-    def test_trajectory_save_gif_requires_two_frames(
-        self, flask_client_volumes_eligible
-    ) -> None:
-        r = flask_client_volumes_eligible.post(
-            "/api/trajectory_save_gif",
-            json={"images": ["only"], "fps": 4},
-        )
-        assert r.status_code == 400
-        assert "two" in r.get_json().get("error", "").lower()
-
-    def test_trajectory_save_gif_roundtrip(
-        self,
-        flask_client_volumes_eligible,
-        tmp_path,
-    ) -> None:
-        from tests.conftest import png_b64_rgb
-
-        a = png_b64_rgb(rgb=(10, 20, 30))
-        b = png_b64_rgb(rgb=(200, 180, 40))
-        out_path = str(tmp_path / "traj-movie.gif")
-        r = flask_client_volumes_eligible.post(
-            "/api/trajectory_save_gif",
-            json={"images": [a, b], "fps": 5, "out_path": out_path},
-        )
-        # Eligibility is forced by flask_client_volumes_eligible; do not re-check GPU.
-        assert r.status_code == 200, r.get_data(as_text=True)[:500]
-        assert r.get_json().get("ok") is True
-        assert os.path.isfile(out_path)
-        raw = open(out_path, "rb").read()
-        assert raw[:6] in (b"GIF87a", b"GIF89a")
-
-    def test_trajectory_volumes_api_mocked(
-        self,
-        flask_client_volumes_eligible,
-        dashboard_experiment: DashboardExperiment,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        z_traj = dashboard_experiment.z[:3]
-
-        def _fake_compute(exp, params):
-            return z_traj, None, np.zeros((3, 2), dtype=np.float64)
-
-        from tests.conftest import make_fake_trajectory_volume_pngs
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.routes_analysis.compute_trajectory_latent_path",
-            _fake_compute,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.routes_analysis.generate_trajectory_volume_pngs",
-            make_fake_trajectory_volume_pngs(),
-        )
-        r = flask_client_volumes_eligible.post(
-            "/api/trajectory_volumes",
-            json={**self._DIRECT_BODY, "render_backend": "chimerax"},
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)[:500]
-        j = r.get_json()
-        assert j["ok"] is True
-        assert j["volume_cache_id"] == "cache-tok"
-        assert len(j["images"]) == 3
-        assert all(isinstance(b64, str) and b64 for b64 in j["images"])
-        assert len(j["z_traj"]) >= 2
-
-    def test_trajectory_volumes_from_cache_api_mocked(
-        self,
-        flask_client_volumes_eligible,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        fake_payloads = [
-            {"index": 1, "volume_b64": "AAA=", "D": 32},
-            {"index": 8, "volume_b64": "BBB=", "D": 32},
-        ]
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.routes_analysis.trajectory_volume_b64_list_from_cache",
-            lambda token, exp: fake_payloads,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.routes_analysis.volume_cache_slot_indices",
-            lambda token: (1, 8),
-        )
-        r = flask_client_volumes_eligible.post(
-            "/api/trajectory_volumes",
-            json={
-                "volume_cache_id": "cache-tok",
-                "volumes_from_cache": True,
-                "render_backend": "vtk",
-            },
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)[:500]
-        j = r.get_json()
-        assert j["ok"] is True
-        assert j["volume_cache_id"] == "cache-tok"
-        assert j["render_backend"] == "vtk"
-        assert j["volumes"] == fake_payloads
-        assert j["slot_indices"] == [1, 8]
-
-    """Headless Chromium: default trajectory overlay and random anchor coords."""
-
-    @pytest.mark.browser
-    @pytest.mark.slow
-    def test_default_trajectory_and_random_anchors(
-        self, playwright_page, dashboard_volumes_eligible_live_url
-    ) -> None:
-        from tests.conftest import (
-            DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-            dashboard_smoke_trajectory,
-            playwright_route_volume_viewer_render_stub,
-        )
-
-        playwright_route_volume_viewer_render_stub(playwright_page)
-        out = dashboard_smoke_trajectory(
-            playwright_page,
-            dashboard_volumes_eligible_live_url,
-            timeout_ms=DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-        )
-        assert out is not None
-        assert out["glyph_markers_before_anchor"] >= 2
-        assert out["active_picker_before_anchor"] >= 2
-        assert out["glyph_markers_after_anchor"] >= 2
-
-
-class TestTrajectoryPageWithMockEligibility:
-    """Trajectory shell renders without CUDA when eligibility is mocked."""
-
-    def test_eligible_workdir_gets_the_creator_rather_than_the_gpu_notice(
-        self, flask_client_volumes_eligible
-    ) -> None:
-        """The page's own contents are asserted in ``test_dashboard_volume_slice_viewer``;
-        what matters here is that eligibility routes to the real UI at all."""
-        body = flask_client_volumes_eligible.get("/trajectory").get_data(as_text=True)
-        assert 'id="scatter"' in body
-        assert "CUDA GPU" not in body
-
-    def test_trajectory_coords_direct_mode(self, flask_client_volumes_eligible) -> None:
-        r = flask_client_volumes_eligible.post(
-            "/api/trajectory_coords",
-            json={
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "start": [0.0, 0.0],
-                "end": [1.0, 1.0],
-                "n_points": 3,
-            },
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)[:500]
-        js = r.get_json()
-        assert js["mode"] == "direct"
-        # 3 interpolation points plus the two endpoints.
-        assert len(js["z_traj"]) >= 2
-        assert all(len(z) == 4 for z in js["z_traj"])
-        assert js["mode"] == "direct"
-
-
-class TestManualTrajectoryParticleSnap:
-    def test_snap_request_body_flag(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        p = parse_trajectory_request_body(
-            dashboard_experiment,
-            {
-                "anchor_indices": [0, 5, 10],
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "n_points": 2,
-                "snap_to_nearest_particles": True,
-            },
-        )
-        assert p["snap_to_nearest_particles"] is True
-
-    def test_midpoint_snap_uses_nearest_particles_in_plot_axes(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        coords = dashboard_experiment.plot_df[["z0", "z1"]].values.astype(np.float64)
-        rows = [0, min(10, len(coords) - 1), min(20, len(coords) - 1)]
-        p = {
-            "use_anchors": True,
-            "anchor_indices": rows,
-            "xcol": "z0",
-            "ycol": "z1",
-            "mode": "direct",
-            "n_points": 1,
-            "snap_to_nearest_particles": True,
-            "anchor_path_order": "preserve",
-        }
-        z_traj, traj_rows, traj_xy = compute_trajectory_latent_path(
-            dashboard_experiment, p
-        )
-        assert traj_rows is not None
-        assert len(traj_rows) == len(z_traj) == len(traj_xy)
-        expected_n = (len(rows) - 1) * (p["n_points"] + 1) + 1
-        assert len(traj_rows) == expected_n
-        n = int(dashboard_experiment.z.shape[0])
-        for i, r in enumerate(traj_rows):
-            ri = int(r)
-            assert 0 <= ri < n
-            np.testing.assert_allclose(z_traj[i], dashboard_experiment.z[ri])
-            np.testing.assert_allclose(traj_xy[i], coords[ri])
-        mid = 0.5 * (coords[rows[0]] + coords[rows[1]])
-        expected_mid = int(np.argmin(np.sum((coords - mid) ** 2, axis=1)))
-        assert traj_rows[1] == expected_mid
-
-    def test_ten_anchors_one_interp_point_yields_nineteen_samples(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        n = int(dashboard_experiment.z.shape[0])
-        rows = [int(i * (n - 1) / 9) for i in range(10)]
-        p = {
-            "use_anchors": True,
-            "anchor_indices": rows,
-            "xcol": "z0",
-            "ycol": "z1",
-            "mode": "direct",
-            "n_points": 1,
-            "snap_to_nearest_particles": True,
-            "anchor_path_order": "preserve",
-        }
-        z_traj, traj_rows, traj_xy = compute_trajectory_latent_path(
-            dashboard_experiment, p
-        )
-        assert len(traj_rows) == len(z_traj) == len(traj_xy) == 19
-
-    def test_direct_line_custom_traj_xy_preserved_for_display(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Client densified PC/catalog polyline must not be replaced by particle XY."""
-        n = int(dashboard_experiment.z.shape[0])
-        rows = [0, min(10, n - 1), min(20, n - 1)]
-        custom = [[float(i), float(i) * 0.5] for i in range(5)]
-        p = parse_trajectory_request_body(
-            dashboard_experiment,
-            {
-                "anchor_indices": rows,
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "n_points": 1,
-                "traj_xy": custom,
-            },
-        )
-        assert p["traj_xy_custom"] == custom
-        assert p["snap_to_nearest_particles"] is False
-        z_traj, traj_rows, traj_xy = compute_trajectory_latent_path(
-            dashboard_experiment, p
-        )
-        assert traj_rows is None
-        assert len(z_traj) == len(traj_xy) == 5
-        np.testing.assert_allclose(traj_xy, np.asarray(custom, dtype=np.float64))
-
-    def test_snap_coords_api_payload(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        rows = [0, min(10, len(dashboard_experiment.z) - 1)]
-        r = flask_client.post(
-            "/api/trajectory_coords",
-            json={
-                "anchor_indices": rows,
-                "mode": "direct",
-                "x": "z0",
-                "y": "z1",
-                "n_points": 1,
-                "snap_to_nearest_particles": True,
-                "anchor_path_order": "preserve",
-            },
-        )
-        if not _traj_flask_200_or_ineligible(r, dashboard_experiment):
-            return
-        js = r.get_json()
-        assert js.get("traj_rows")
-        assert not js.get("analyze_volume_ids")
-        assert len(js["traj_rows"]) == 3
-
-
-class TestTrajectoryVolumeSliderAccounting:
-    """The Decode/Render button and the volume slider must agree on what is ready.
-
-    ``TrajectoryVolumeState`` defines render debt as the count of inactive ChimeraX
-    slider ticks, and the ``jsunit`` tests in this module hold it to that. This checks the same invariant end to end in the rendered page, where the
-    counter has previously drifted from the ticks the slider actually offers.
-    """
-
-    pytestmark = pytest.mark.browser
-
-    @pytest.fixture
-    def volume_panel(self, playwright_page, dashboard_volumes_eligible_live_url):
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            _dashboard_smoke_volume_viewer_ready,
-            playwright_route_volume_viewer_render_stub,
-        )
-
-        playwright_route_volume_viewer_render_stub(playwright_page)
-        ready = _dashboard_smoke_volume_viewer_ready(
-            playwright_page,
-            dashboard_volumes_eligible_live_url,
-            timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-        )
-        if ready is None:
-            pytest.skip("volume viewer did not become ready on this runner")
-        return playwright_page
-
-    def test_every_tick_starts_inactive_and_the_button_offers_the_work(
-        self, volume_panel
+    def test_a_straight_line_needs_latent_or_pc_axes_and_snapping_works_on_all(
+        self, client, x, y, straight
     ):
-        from tests.conftest import trajectory_volume_slider_state
-
-        state = trajectory_volume_slider_state(volume_panel)
-        assert state["tickCount"] > 1, "expected a multi-point trajectory"
-        assert state["inactiveTicks"] == state["tickCount"]
-        assert (
-            state["buttonDisabled"] is False
-        ), "every slot still needs rendering, so Decode/Render must be offered"
-
-    def test_slider_span_matches_the_tick_count(self, volume_panel):
-        """An off-by-one here lets the slider land on a slot that has no volume."""
-        from tests.conftest import trajectory_volume_slider_state
-
-        state = trajectory_volume_slider_state(volume_panel)
-        assert state["sliderMax"] == state["tickCount"] - 1
-
-    def test_rendering_activates_every_tick_and_retires_the_button(self, volume_panel):
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            dashboard_smoke_rerender_manual_volumes,
-            trajectory_volume_slider_state,
-        )
-
-        before = trajectory_volume_slider_state(volume_panel)
-        dashboard_smoke_rerender_manual_volumes(
-            volume_panel, timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        volume_panel.wait_for_function(
-            """() => {
-              var host = document.getElementById('traj-vol-volume-slider-ticks');
-              if (!host) return false;
-              var ticks = Array.from(host.querySelectorAll('[data-vol-index]'));
-              return ticks.length > 0 && ticks.every(function (t) {
-                return !t.disabled
-                  && !t.classList.contains('cryo-vslice-volume-slider-tick--inactive');
-              });
-            }""",
-            timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-        )
-
-        after = trajectory_volume_slider_state(volume_panel)
-        assert after["tickCount"] == before["tickCount"]
-        assert after["inactiveTicks"] == 0
-        assert (
-            after["buttonDisabled"] is True
-        ), "with no inactive ticks left there is no outstanding decode or render work"
-
-    def test_button_availability_tracks_outstanding_ticks(self, volume_panel):
-        """The button and the ticks are two views of one debt, before and after."""
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            dashboard_smoke_rerender_manual_volumes,
-            trajectory_volume_slider_state,
-        )
-
-        observations = [trajectory_volume_slider_state(volume_panel)]
-        dashboard_smoke_rerender_manual_volumes(
-            volume_panel, timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        volume_panel.wait_for_timeout(800)
-        observations.append(trajectory_volume_slider_state(volume_panel))
-
-        for state in observations:
-            has_debt = state["inactiveTicks"] > 0
-            assert state["buttonDisabled"] is not has_debt, (
-                f"button disabled={state['buttonDisabled']} with "
-                f"{state['inactiveTicks']} inactive ticks: {state!r}"
+        ends = {"x": x, "y": y, "start": [0.0, 0.0], "end": [1.0, 1.0]}
+        if straight:
+            assert ask(client, "trajectory_coords", mode="direct", **ends)["ok"]
+        else:
+            assert refused(client, "trajectory_coords", mode="direct", **ends) == (
+                "Direct traversal is only available for principal-component "
+                "or z latent axes."
             )
+        assert ask(client, "trajectory_coords", mode="nearest", **ends)["ok"]
 
 
 # ---------------------------------------------------------------------------
-# Trajectory JavaScript state machines (headless module tests)
+# Server replies: the path through anchors, and between two ends
 # ---------------------------------------------------------------------------
 
-
-TRAJECTORY_JS_MODULES = (
-    "trajectory_volume_state.js",
-    "trajectory_volume_display.js",
-    "trajectory_path.js",
-    "trajectory_path_mutations.js",
-    "trajectory_volume_pipeline.js",
-    "trajectory_session.js",
-    "trajectory_direct_trace_ui.js",
+BOTH_PATH_ROUTES = pytest.mark.parametrize(
+    "route", ["trajectory_coords", "trajectory_volumes"]
 )
 
 
-_BUILD_STATE_JS = """
-function buildState(spec) {
-  var st = new window.CryoTrajectoryVolumeState();
-  var ids = spec.map(function (s, i) { return s.id === undefined ? "v" + i : s.id; });
-  var vols = spec.map(function (s) {
-    if (s.vtk) return { volume_b64: "BLOB" };
-    if (s.marker) return { decoded: true };
-    return null;
-  });
-  var imgs = spec.map(function (s) { return s.img ? "PNG" : null; });
-  st.replaceSlots(ids, vols, imgs);
-  spec.forEach(function (s, i) { if (s.stale) st.markStale(i); });
-  return st;
-}
-function debtSummary(st) {
-  var d = st.decodeRenderDebts();
-  return {
-    slots: st.slotCount(),
-    decode: d.decode,
-    render: d.render,
-    decodeIndices: d.decodeIndices,
-    renderIndices: d.renderIndices,
-    renderDebtCount: st.renderDebtCount(),
-    inactiveChimerax: st.inactiveTickIndices("chimerax"),
-    inactiveVtk: st.inactiveTickIndices("vtk"),
-    decodeDebtIndices: st.decodeDebtIndices(),
-    decodedCount: st.decodedCount(),
-    renderedCount: st.renderedCount()
-  };
-}
-"""
-
-
-# Slot mixtures spanning the states the volume slider actually reaches: freshly
-# generated, partially decoded, ChimeraX-rendered, cache-marker-only, and stale.
-
-
-DEBT_SCENARIOS = {
-    "empty": [],
-    "all_undecoded": [{}, {}, {}, {}],
-    "all_vtk_no_render": [{"vtk": True}] * 4,
-    "all_rendered": [{"vtk": True, "img": True}] * 4,
-    "partial_decode": [{"vtk": True}, {}, {"vtk": True}, {}],
-    "partial_render": [
-        {"vtk": True, "img": True},
-        {"vtk": True},
-        {},
-        {"vtk": True, "img": True},
-    ],
-    "cache_markers_only": [{"marker": True}] * 4,
-    "markers_plus_endpoints": [
-        {"vtk": True, "img": True},
-        {"marker": True},
-        {"marker": True},
-        {"vtk": True, "img": True},
-    ],
-    "stale_rendered": [
-        {"vtk": True, "img": True, "stale": True},
-        {"vtk": True, "img": True},
-        {"vtk": True},
-        {},
-    ],
-    "densified_interior": [
-        {"id": "pc1:0", "vtk": True, "img": True},
-        {"id": None},
-        {"id": None},
-        {"id": None},
-        {"id": "pc1:9", "vtk": True, "img": True},
-    ],
-}
-
-
-@pytest.mark.jsunit
-class TestTrajectoryVolumeStateInvariants:
-    """``trajectory_volume_state.js`` decode/render accounting.
-
-    The class docstring states two invariants that the Decode/Render button label and
-    the volume slider both depend on. Mismatches between them have been fixed at least
-    three separate times (a stack overflow in the counter, dense re-render results that
-    could not be re-aligned, and cache markers zeroing decode debt while slider ticks
-    stayed empty), so they are asserted directly here rather than inferred.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _load(self, dashboard_js):
-        self.js = dashboard_js.load("trajectory_volume_state.js").define(
-            _BUILD_STATE_JS
-        )
-
-    def _debts(self, spec):
-        return self.js.evaluate("(spec) => debtSummary(buildState(spec))", spec)
-
-    @pytest.mark.parametrize("name", sorted(DEBT_SCENARIOS))
-    def test_render_debt_equals_inactive_chimerax_ticks(self, name):
-        got = self._debts(DEBT_SCENARIOS[name])
-        assert got["renderDebtCount"] == len(got["inactiveChimerax"])
-        assert got["render"] == len(got["renderIndices"])
-        assert got["renderIndices"] == got["inactiveChimerax"]
-
-    @pytest.mark.parametrize("name", sorted(DEBT_SCENARIOS))
-    def test_decode_debt_is_subset_of_inactive_ticks(self, name):
-        got = self._debts(DEBT_SCENARIOS[name])
-        assert set(got["decodeDebtIndices"]) <= set(got["inactiveChimerax"])
-        assert got["decode"] <= got["render"], "Decode n / render m must never invert"
-
-    @pytest.mark.parametrize("name", sorted(DEBT_SCENARIOS))
-    def test_debts_never_exceed_slot_count(self, name):
-        got = self._debts(DEBT_SCENARIOS[name])
-        assert 0 <= got["decode"] <= got["slots"]
-        assert 0 <= got["render"] <= got["slots"]
-
-    def test_cache_marker_counts_as_decoded_but_leaves_vtk_tick_inactive(self):
-        """Regression: bare ``{decoded: true}`` zeroed decode debt on empty ticks."""
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              return {
-                decoded: st.isDecoded(0),
-                vtkHydrated: st.isVtkHydrated(0),
-                readyVtk: st.isReady(0, "vtk"),
-                readySlice: st.isReady(0, "slice"),
-                readyChimerax: st.isReady(0, "chimerax"),
-                inactiveVtk: st.inactiveTickIndices("vtk")
-              };
-            }""",
-            [{"marker": True}, {"vtk": True}],
-        )
-        assert got["decoded"] is True
-        assert got["vtkHydrated"] is False
-        assert got["readyVtk"] is False, "marker must not activate an empty VTK tick"
-        assert got["readySlice"] is False
-        assert got["readyChimerax"] is False
-        assert got["inactiveVtk"] == [0]
-
-    def test_rendered_chimerax_slot_still_owes_a_vtk_tick_without_a_blob(self):
-        """The three backends disagree by design; each must report its own debt."""
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              return {
-                chimerax: st.inactiveTickIndices("chimerax"),
-                vtk: st.inactiveTickIndices("vtk")
-              };
-            }""",
-            [{"marker": True, "img": True}, {"vtk": True, "img": True}],
-        )
-        assert got["chimerax"] == [], "both slots have a PNG"
-        assert got["vtk"] == [0], "slot 0 has no volume_b64 to raycast"
-
-    def test_marking_stale_returns_a_slot_to_render_debt(self):
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              var before = debtSummary(st);
-              st.markStale(1);
-              return { before: before, after: debtSummary(st) };
-            }""",
-            [{"vtk": True, "img": True}] * 3,
-        )
-        assert got["before"]["render"] == 0
-        assert got["after"]["render"] == 1
-        assert got["after"]["renderIndices"] == [1]
-
-    def test_decoding_a_stale_slot_does_not_clear_its_render_debt(self):
-        """A moved direct-trace slot stays in render debt until a frame lands at its new XY."""
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              st.setDecoded(0, { volume_b64: "FRESH" });
-              var afterDecode = debtSummary(st);
-              st.setRendered(0, "NEWPNG");
-              return { afterDecode: afterDecode, afterRender: debtSummary(st) };
-            }""",
-            [{"vtk": True, "img": True, "stale": True}, {"vtk": True, "img": True}],
-        )
-        assert got["afterDecode"]["renderIndices"] == [0]
-        assert got["afterRender"]["renderIndices"] == []
-
-    def test_align_to_ids_carries_media_with_durable_ids_not_positions(self):
-        got = self.js.evaluate(
-            """() => {
-              var st = new window.CryoTrajectoryVolumeState();
-              st.replaceSlots(
-                ["a", "b", "c"],
-                [{ volume_b64: "A" }, null, { volume_b64: "C" }],
-                ["ia", null, "ic"]
-              );
-              st.alignToIds(["c", "a", "d"]);
-              return {
-                ids: [0, 1, 2].map(i => st.slotIdAt(i)),
-                decoded: [0, 1, 2].map(i => st.isDecoded(i)),
-                rendered: [0, 1, 2].map(i => st.isRendered(i))
-              };
-            }"""
-        )
-        assert got["ids"] == ["c", "a", "d"]
-        assert got["decoded"] == [True, True, False]
-        assert got["rendered"] == [True, True, False]
-
-    def test_reverse_is_a_pure_permutation_of_readiness(self):
-        """Reverse must not re-derive ids: that shifted Decode/Render counts."""
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              var before = debtSummary(st);
-              st.reverse();
-              var after = debtSummary(st);
-              return {
-                before: before,
-                after: after,
-                ids: [0, 1, 2, 3].map(i => st.slotIdAt(i)),
-                ready: [0, 1, 2, 3].map(i => st.isReady(i, "chimerax"))
-              };
-            }""",
-            [
-                {"id": "a", "vtk": True, "img": True},
-                {"id": "b", "vtk": True},
-                {"id": "c"},
-                {"id": "d", "vtk": True, "img": True},
-            ],
-        )
-        assert got["ids"] == ["d", "c", "b", "a"]
-        assert got["ready"] == [True, False, False, True]
-        assert got["after"]["render"] == got["before"]["render"]
-        assert got["after"]["decode"] == got["before"]["decode"]
-
-    def test_reverse_twice_restores_the_original_slot_order(self):
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              st.reverse();
-              st.reverse();
-              return {
-                ids: [0, 1, 2, 3].map(i => st.slotIdAt(i)),
-                debts: debtSummary(st)
-              };
-            }""",
-            [
-                {"id": "a", "vtk": True, "img": True},
-                {"id": "b", "vtk": True},
-                {"id": "c"},
-                {"id": "d", "vtk": True, "img": True},
-            ],
-        )
-        assert got["ids"] == ["a", "b", "c", "d"]
-        assert got["debts"]["renderIndices"] == [1, 2]
-
-
-@pytest.mark.jsunit
-class TestTrajectoryVolumeStatePartialResults:
-    """Partial decode/render merges — the source of the sparse-vs-compact array bugs.
-
-    ChimeraX renders arrive either as a dense full-path list or as a compact list
-    paired with ``slot_indices``. Treating one as the other lost already-rendered
-    frames or copied one PNG onto an adjacent tick.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _load(self, dashboard_js):
-        self.js = dashboard_js.load("trajectory_volume_state.js").define(
-            _BUILD_STATE_JS
-        )
-
-    def test_compact_images_land_on_their_slot_indices(self):
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              st.applyRenderResult({ images: ["P1", "P3"], slot_indices: [1, 3] });
-              return {
-                rendered: [0, 1, 2, 3].map(i => st.isRendered(i)),
-                images: st.images()
-              };
-            }""",
-            [{"vtk": True}] * 4,
-        )
-        assert got["rendered"] == [False, True, False, True]
-        assert got["images"][1] == "P1" and got["images"][3] == "P3"
-
-    def test_full_length_images_stay_positional_despite_stale_slot_indices(self):
-        """A leftover subset ``slot_indices`` must not remap a dense array."""
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              st.setSubsetSlotIndices([1, 3]);
-              st.applyRenderResult({ images: ["A", "B", "C", "D"] });
-              return st.images();
-            }""",
-            [{"vtk": True}] * 4,
-        )
-        assert got == ["A", "B", "C", "D"]
-
-    def test_render_results_do_not_grow_past_the_current_path(self):
-        """A stale 10-point batch finishing after a shrink to 4 must be dropped."""
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              st.applyRenderResult({
-                images: ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
-              });
-              return { slots: st.slotCount(), images: st.images() };
-            }""",
-            [{"vtk": True}] * 4,
-        )
-        assert got["slots"] == 4
-        assert got["images"] == ["A", "B", "C", "D"]
-
-    def test_partial_render_preserves_frames_already_on_other_slots(self):
-        """Regression: merges dropped already-rendered tail frames."""
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              st.applyRenderResult({ images: ["NEW"], slot_indices: [1] });
-              return st.images();
-            }""",
-            [
-                {"vtk": True, "img": True},
-                {"vtk": True},
-                {"vtk": True},
-                {"vtk": True, "img": True},
-            ],
-        )
-        assert got[0] == "PNG" and got[3] == "PNG", "existing frames must survive"
-        assert got[1] == "NEW"
-
-    def test_decode_result_marks_generated_and_records_the_cache_token(self):
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              st.applyDecodeResult({
-                volume_cache_id: "tok-42",
-                volumes: [{ volume_b64: "A" }, { volume_b64: "B" }]
-              });
-              return {
-                cacheId: st.cacheId(),
-                generated: st.hasGeneratedTrajectory(),
-                decoded: st.decodedCount()
-              };
-            }""",
-            [{}, {}],
-        )
-        assert got["cacheId"] == "tok-42"
-        assert got["generated"] is True
-        assert got["decoded"] == 2
-
-
-@pytest.mark.jsunit
-class TestTrajectoryPathMutations:
-    """``trajectory_path_mutations.js`` command objects, driven against a stub session."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self, dashboard_js):
-        self.js = dashboard_js.load(
-            "trajectory_volume_state.js", "trajectory_path_mutations.js"
-        ).define(self._STUB)
-
-    # Minimal stand-ins for TrajectoryPath / TrajectorySession: the mutations only
-    # touch this surface, so a stub keeps the test on the command semantics.
-    _STUB = """
-    function stubSession(opts) {
-      opts = opts || {};
-      var rows = (opts.rows || [1, 2, 3]).slice();
-      var path = {
-        kind: opts.kind || "waypoint",
-        reversed: false,
-        cleared: false,
-        sampleCount: function () { return rows.length; },
-        getAnchorRows: function () { return rows.slice(); },
-        reverse: function () { rows.reverse(); this.reversed = true; },
-        setAnchorsFromOrderedRows: function (r) { rows = r.slice(); },
-        clearGeometry: function () { rows = []; this.cleared = true; },
-        rows: function () { return rows.slice(); }
-      };
-      var volumes = opts.volumes || new window.CryoTrajectoryVolumeState();
-      var session = {
-        hooks: opts.hooks || {},
-        path: function () { return path; },
-        volumes: function () { return volumes; }
-      };
-      return { session: session, path: path, volumes: volumes };
-    }
-    """
-
-    def test_reverse_mutation_reverses_path_and_volume_view(self):
-        got = self.js.evaluate(
-            """() => {
-              var vs = new window.CryoTrajectoryVolumeState();
-              vs.replaceSlots(["a", "b", "c"], [{ volume_b64: "A" }, null, null], []);
-              var s = stubSession({ rows: [1, 2, 3], volumes: vs });
-              var res = window.CryoTrajectoryPathMutations.reverse().apply(s.session);
-              return {
-                res: res,
-                rows: s.path.rows(),
-                ids: [0, 1, 2].map(i => vs.slotIdAt(i))
-              };
-            }"""
-        )
-        assert got["res"]["ok"] is True
-        assert got["rows"] == [3, 2, 1]
-        assert got["ids"] == ["c", "b", "a"]
-
-    def test_reverse_mutation_refuses_a_path_shorter_than_two_points(self):
-        got = self.js.evaluate(
-            """() => window.CryoTrajectoryPathMutations.reverse()
-                 .apply(stubSession({ rows: [7] }).session)"""
-        )
-        assert got == {"ok": False, "reason": "too-short"}
-
-    def test_reverse_mutation_reports_no_path_when_the_session_has_none(self):
-        got = self.js.evaluate(
-            """() => window.CryoTrajectoryPathMutations.reverse().apply({
-              hooks: {}, path: function () { return null; },
-              volumes: function () { return null; }
-            })"""
-        )
-        assert got == {"ok": False, "reason": "no-path"}
-
-    def test_reverse_mutation_prefers_the_compact_catalog_hook_when_offered(self):
-        """Compact catalogue reversal must win over the plain volume permutation."""
-        got = self.js.evaluate(
-            """() => {
-              var calls = [];
-              var vs = new window.CryoTrajectoryVolumeState();
-              vs.replaceSlots(["a", "b", "c"], [], []);
-              var s = stubSession({
-                rows: [1, 2, 3],
-                volumes: vs,
-                hooks: {
-                  shouldReverseCompactCatalog: function () {
-                    calls.push("should"); return true;
-                  },
-                  reverseCompactCatalogVolumes: function () {
-                    calls.push("compact"); return true;
-                  }
-                }
-              });
-              window.CryoTrajectoryPathMutations.reverse().apply(s.session);
-              return { calls: calls, ids: [0, 1, 2].map(i => vs.slotIdAt(i)) };
-            }"""
-        )
-        assert got["calls"] == ["should", "compact"]
-        assert got["ids"] == ["a", "b", "c"], "compact hook owns the reordering"
-
-    def test_visit_order_mutation_is_a_noop_below_two_rows(self):
-        got = self.js.evaluate(
-            """() => window.CryoTrajectoryPathMutations.visitOrder("exact", [5])
-                 .apply(stubSession({}).session)"""
-        )
-        assert got["ok"] is True and got["noop"] is True
-
-    def test_visit_order_mutation_applies_ordered_rows_and_records_the_mode(self):
-        got = self.js.evaluate(
-            """() => {
-              var seen = {};
-              var s = stubSession({
-                rows: [1, 2, 3],
-                hooks: {
-                  reorderSelectionFromRows: function (r) { seen.reorder = r; },
-                  setVisitOrderMode: function (m) { seen.mode = m; }
-                }
-              });
-              var res = window.CryoTrajectoryPathMutations
-                .visitOrder("exact", [3, 1, 2]).apply(s.session);
-              return { res: res, rows: s.path.rows(), seen: seen };
-            }"""
-        )
-        assert got["res"]["ok"] is True and got["res"]["order"] == "exact"
-        assert got["rows"] == [3, 1, 2]
-        assert got["seen"] == {"reorder": [3, 1, 2], "mode": "exact"}
-
-    def test_append_plot_rows_rejects_an_empty_row_list(self):
-        got = self.js.evaluate(
-            """() => window.CryoTrajectoryPathMutations.appendPlotRows([])
-                 .apply(stubSession({}).session)"""
-        )
-        assert got == {"ok": False, "reason": "empty"}
-
-    def test_append_plot_rows_reports_failure_from_the_append_hook(self):
-        got = self.js.evaluate(
-            """() => window.CryoTrajectoryPathMutations.appendPlotRows([4, 5])
-                 .apply(stubSession({
-                   hooks: { appendPlotRows: function () { return false; } }
-                 }).session)"""
-        )
-        assert got == {"ok": False, "reason": "append-failed"}
-
-    def test_clear_mutation_empties_both_geometry_and_volumes(self):
-        got = self.js.evaluate(
-            """() => {
-              var vs = new window.CryoTrajectoryVolumeState();
-              vs.replaceSlots(["a", "b"], [{ volume_b64: "A" }, null], []);
-              var s = stubSession({ volumes: vs });
-              var res = window.CryoTrajectoryPathMutations.clear().apply(s.session);
-              return { res: res, cleared: s.path.cleared, slots: vs.slotCount() };
-            }"""
-        )
-        assert got["res"]["ok"] is True
-        assert got["cleared"] is True
-        assert got["slots"] == 0
-
-    def test_align_volumes_clears_when_fewer_than_two_ids_remain(self):
-        got = self.js.evaluate(
-            """() => {
-              var vs = new window.CryoTrajectoryVolumeState();
-              vs.replaceSlots(["a", "b"], [{ volume_b64: "A" }, null], []);
-              var s = stubSession({ volumes: vs });
-              var res = window.CryoTrajectoryPathMutations.alignVolumes(["only"])
-                .apply(s.session);
-              return { res: res, slots: vs.slotCount() };
-            }"""
-        )
-        assert got["res"]["cleared"] is True
-        assert got["slots"] == 0
-
-    def test_align_volumes_reorders_slots_by_id(self):
-        got = self.js.evaluate(
-            """() => {
-              var vs = new window.CryoTrajectoryVolumeState();
-              vs.replaceSlots(["a", "b", "c"], [null, { volume_b64: "B" }, null], []);
-              var s = stubSession({ volumes: vs });
-              var res = window.CryoTrajectoryPathMutations
-                .alignVolumes(["c", "b", "a"]).apply(s.session);
-              return {
-                res: res,
-                ids: [0, 1, 2].map(i => vs.slotIdAt(i)),
-                decoded: [0, 1, 2].map(i => vs.isDecoded(i))
-              };
-            }"""
-        )
-        assert got["res"]["ok"] is True and got["res"]["count"] == 3
-        assert got["ids"] == ["c", "b", "a"]
-        assert got["decoded"] == [False, True, False]
-
-
-@pytest.mark.jsunit
-class TestTrajectorySessionDebts:
-    """``trajectory_session.js`` must report the same debts as the state it wraps."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self, dashboard_js):
-        self.js = dashboard_js.load(*TRAJECTORY_JS_MODULES).define(_BUILD_STATE_JS)
-
-    @pytest.mark.parametrize("name", sorted(DEBT_SCENARIOS))
-    def test_session_debts_match_the_underlying_volume_state(self, name):
-        got = self.js.evaluate(
-            """(spec) => {
-              var st = buildState(spec);
-              var session = new window.CryoTrajectorySession({ volumes: st });
-              return {
-                state: debtSummary(st),
-                sessionDecode: session.decodeDebtCount(),
-                sessionRender: session.renderDebtCount(),
-                sessionJoint: session.decodeRenderDebts()
-              };
-            }""",
-            DEBT_SCENARIOS[name],
-        )
-        assert got["sessionRender"] == got["state"]["render"]
-        assert got["sessionDecode"] == got["state"]["decode"]
-        assert got["sessionJoint"]["decode"] <= got["sessionJoint"]["render"]
-
-    def test_session_forwards_volume_state_change_notifications(self):
-        got = self.js.evaluate(
-            """() => {
-              var st = new window.CryoTrajectoryVolumeState();
-              var session = new window.CryoTrajectorySession({ volumes: st });
-              var seen = [];
-              session.on(function (type, detail) {
-                if (type === "volumes") seen.push(detail.reason);
-              });
-              st.replaceSlots(["a", "b"], [], []);
-              st.setDecoded(0, { volume_b64: "A" });
-              return seen;
-            }"""
-        )
-        assert "replace" in got and "decode" in got
-
-
-@pytest.mark.jsunit
-class TestTrajectoryScenarioScripts:
-    """Run each scenario script in ``tests/js/`` as its own test.
-
-    These cover behaviour whose fixtures are JavaScript rather than data — display
-    hooks, raycast view objects, path stores — which is why they stay as ``.js``
-    instead of being folded into the parametrized classes above. Splitting them by
-    theme means a failure names the area that broke rather than the whole stack.
-
-    Shimming ``require``/``fs``/``vm`` runs them in Chromium, so no Node is needed.
-    """
+class TestPathThroughAnchors:
+    """A user with anchors on the plot (typed, imported, or the k-means centres) and a
+    choice of how to add points between them: evenly in latent space, at the particles
+    nearest the midpoints, or along the neighbour graph."""
 
     @pytest.mark.parametrize(
-        "script", dashboard_js_scenario_scripts(), ids=lambda p: p.stem
+        "added, particles",
+        [(0, [0, 5, 10]), (3, [0, None, None, None, 5, None, None, None, 10])],
+        ids=["the anchors alone", "three points added to each leg"],
     )
-    def test_scenario_script_passes(self, dashboard_js_page, script: Path) -> None:
-        result = run_dashboard_js_scenario_script(
-            dashboard_js_page, script, TRAJECTORY_JS_MODULES
-        )
-        assert result["ok"], "\n".join(
-            result.get("logs", []) + [result.get("error", "")]
-        )
-        assert any(
-            f"{script.stem}: ok" in line for line in result["logs"]
-        ), f"{script.name} did not reach its success line: {result['logs']}"
-
-
-# ---------------------------------------------------------------------------
-# Volume-state path realignment (headless JS module tests)
-# ---------------------------------------------------------------------------
-
-# These scenarios are pure data — slots in, slots out — so they live here as
-# parametrize tables rather than in ``tests/js/``: each case is named, runs on its
-# own, and reports which resampling behaviour broke.
-_VOLUME_STATE_DRIVER_JS = """
-function cryoBuildState(spec) {
-  var st = new window.CryoTrajectoryVolumeState();
-  if (spec.seed) {
-    st.seedCompactCatalog(spec.seed.ids, spec.seed.vols || [],
-                          spec.seed.imgs || [], spec.seed.layout || {});
-  } else {
-    st.replaceSlots(spec.ids || [], spec.vols || [], spec.imgs || [], spec.xy || []);
-  }
-  (spec.ops || []).forEach(function (op) {
-    var a = op.args || {};
-    if (op.name === "alignToIds") st.alignToIds(a.ids);
-    else if (op.name === "alignToPath") st.alignToPath(a.samples || null, a.opts || {});
-    else if (op.name === "realignToPathXy") st.realignToPathXy(a.xy, a.opts || {});
-    else if (op.name === "rematchToPath") st.rematchToPath(a.samples, a.opts || {});
-    else if (op.name === "applyDecodeResult") st.applyDecodeResult(a);
-    else if (op.name === "applyRenderResult") st.applyRenderResult(a);
-    else if (op.name === "applyOwnPayloadAsRender") st.applyRenderResult(st.toPayload());
-    else if (op.name === "setSubsetSlotIndices") st.setSubsetSlotIndices(a.indices);
-    else if (op.name === "forgetIdsExcept") st.forgetIdsExcept(a.ids);
-    else if (op.name === "setDecoded") st.setDecoded(a.index, a.vol);
-    else if (op.name === "markStale") st.markStale(a.index);
-    else if (op.name === "reverse") st.reverse();
-    else throw new Error("unknown op " + op.name);
-  });
-  return st;
-}
-
-function cryoRunState(spec) {
-  var st = cryoBuildState(spec);
-  var n = st.slotCount();
-  var range = [];
-  for (var i = 0; i < n; i++) range.push(i);
-  return {
-    n: n,
-    ids: range.map(function (i) { return st.slotIdAt(i); }),
-    decoded: range.map(function (i) { return st.isDecoded(i); }),
-    rendered: range.map(function (i) { return st.isRendered(i); }),
-    blobs: st.volumes().map(function (v) { return (v && v.volume_b64) || null; }),
-    images: st.images(),
-    labels: range.map(function (i) { return st.tickLabelAt(i); }),
-    tickReady: range.map(function (i) { return st.tickReadyAt(i, "chimerax"); }),
-    pathT: st.volumes().map(function (v) {
-      return v && v.path_t != null ? Number(Number(v.path_t).toFixed(3)) : null;
-    }),
-    missingDecode: st.missingDecodeIndices(),
-    missingRender: st.missingRenderIndices(),
-    undecoded: st.undecodedIndices(),
-    decodeDebtIndices: st.decodeDebtIndices(),
-    decodeDebt: st.decodeDebtCount(),
-    renderDebt: st.renderDebtCount(),
-    inactiveChimerax: st.inactiveTickIndices("chimerax"),
-    renderedCount: st.renderedCount(),
-    payloadSlotIndices: (st.toPayload() || {}).slot_indices || null
-  };
-}
-"""
-
-
-def _even_path(n: int, span: float = 3.0) -> list[list[float]]:
-    """``n`` evenly spaced samples along the x axis, as the resampler emits them."""
-    return [[(i * span) / (n - 1), 0.0] for i in range(n)]
-
-
-# A four-point path whose interiors carry decoded volumes and ChimeraX frames.
-_DENSIFY_SOURCE = {
-    "ids": ["pc1:0", None, None, "pc1:9"],
-    "vols": [
-        {"volume_b64": "E0", "decoded": True},
-        {"volume_b64": "I1", "decoded": True},
-        {"volume_b64": "I2", "decoded": True},
-        {"volume_b64": "E1", "decoded": True},
-    ],
-    "imgs": ["png0", "png1", "png2", "png3"],
-    "xy": [[0, 0], [1, 0], [2, 0], [3, 0]],
-}
-
-_SHRINK_SOURCE = {
-    "ids": [f"pc1:{i}" if i in (0, 9) else None for i in range(10)],
-    "vols": [{"volume_b64": f"V{i}"} if i in (0, 9) else None for i in range(10)],
-}
-
-_SHRINK_TO_FOUR = {
-    "name": "alignToPath",
-    "args": {
-        "opts": {
-            "pathN": 4,
-            "nAnchors": 2,
-            "nInterp": 2,
-            "compactIds": ["pc1:0", "pc1:9"],
-        }
-    },
-}
-
-
-@pytest.mark.jsunit
-class TestTrajectoryVolumeStatePathRealignment:
-    """Resampling a path must carry media by latent position, not by slot index.
-
-    Densifying or thinning a trajectory renumbers every interior slot. Matching on
-    ``path_t`` proximity instead of latent XY stamped stale volumes onto new samples,
-    and reading the layout off a leftover dense catalogue produced decode counts that
-    changed as soon as they were recomputed.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _load(self, dashboard_js):
-        self.js = dashboard_js.load("trajectory_volume_state.js").define(
-            _VOLUME_STATE_DRIVER_JS
-        )
-
-    def _run(self, spec) -> dict:
-        return self.js.evaluate("(spec) => cryoRunState(spec)", spec)
-
-    def test_media_follows_durable_ids_when_slots_are_reordered(self):
-        got = self._run(
-            {
-                "ids": ["a", "b", "c"],
-                "vols": [{"volume_b64": "A"}, None, {"volume_b64": "C"}],
-                "imgs": ["ia", None, "ic"],
-                "ops": [{"name": "alignToIds", "args": {"ids": ["c", "a", "d"]}}],
-            }
-        )
-        assert got["ids"] == ["c", "a", "d"]
-        assert got["decoded"] == [True, True, False]
-
-    def test_reverse_carries_readiness_along_with_the_ids(self):
-        got = self._run(
-            {
-                "ids": ["a", "b", "c"],
-                "vols": [{"volume_b64": "A"}, None, {"volume_b64": "C"}],
-                "imgs": ["ia", None, "ic"],
-                "ops": [
-                    {"name": "alignToIds", "args": {"ids": ["c", "a", "d"]}},
-                    {"name": "reverse"},
-                ],
-            }
-        )
-        assert got["ids"] == ["d", "a", "c"]
-        assert got["decoded"] == [False, True, True]
-
-    def test_shared_permute_helper_pads_and_reorders(self):
-        got = self.js.evaluate(
-            """() => window.CryoTrajectoryVolumeStateUtils
-                 .permuteArray(['x', 'y'], [1, 0, 2]).join(',')"""
-        )
-        assert got == "y,x,"
-
-    def test_an_explicit_path_length_shrinks_the_slot_array(self):
-        """Trajectory-controls 10 → 4: the endpoints keep their media by id."""
-        got = self._run({**_SHRINK_SOURCE, "ops": [_SHRINK_TO_FOUR]})
-        assert got["n"] == 4
-        assert got["ids"][0] == "pc1:0" and got["ids"][3] == "pc1:9"
-        assert got["decoded"][0] and got["decoded"][3]
-
-    def test_a_late_render_for_a_longer_path_cannot_regrow_it(self):
-        """A stale ten-frame batch arriving after a shrink must not reinflate."""
-        got = self._run(
-            {
-                **_SHRINK_SOURCE,
-                "ops": [
-                    _SHRINK_TO_FOUR,
-                    {
-                        "name": "applyRenderResult",
-                        "args": {"images": [f"png{i}" for i in range(10)]},
-                    },
-                ],
-            }
-        )
-        assert got["n"] == 4
-        assert got["rendered"][0] and got["rendered"][1]
-
-    def test_each_slot_is_stamped_with_its_normalised_position(self):
-        got = self._run(dict(_DENSIFY_SOURCE))
-        assert got["n"] == 4
-        assert got["pathT"][1] == 0.333
-
-    @pytest.mark.parametrize(
-        "new_path,expected_blobs,expected_decode_debt",
-        [
-            # Exact resample: the old interior positions land on samples 1 and 2.
-            (
-                [[float(i), 0.0] for i in range(10)],
-                {1: "I1", 2: "I2"},
-                [3, 4, 5, 6, 7, 8],
-            ),
-            # Arc-length resample of the same segment: they reappear at 3 and 6.
-            (_even_path(10), {3: "I1", 6: "I2"}, [1, 2, 4, 5, 7, 8]),
-            # Thinner resample: interiors snap to the nearest new sample.
-            (_even_path(6), {2: "I1", 3: "I2"}, [1, 4]),
-        ],
-        ids=["exact_4_to_10", "arclength_4_to_10", "snap_4_to_6"],
-    )
-    def test_densify_keeps_media_whose_latent_position_reappears(
-        self, new_path, expected_blobs, expected_decode_debt
+    def test_added_points_divide_each_leg_evenly_in_latent_space(
+        self, client, dashboard_experiment, added, particles
     ):
-        got = self._run(
-            {
-                **_DENSIFY_SOURCE,
-                "ops": [
-                    {
-                        "name": "realignToPathXy",
-                        "args": {
-                            "xy": new_path,
-                            "opts": {"compactIds": ["pc1:0", "pc1:9"]},
-                        },
-                    }
-                ],
-            }
-        )
-        assert got["n"] == len(new_path)
-        assert got["ids"][0] == "pc1:0" and got["ids"][-1] == "pc1:9"
-        for slot, blob in expected_blobs.items():
-            assert got["blobs"][slot] == blob, f"slot {slot} lost its volume"
-            assert got["rendered"][slot], f"slot {slot} lost its ChimeraX frame"
-            assert got["tickReady"][slot], f"slot {slot} should be an active tick"
-        assert got["missingDecode"] == expected_decode_debt
-
-    def test_a_much_denser_resample_still_keeps_every_prior_frame(self):
-        got = self._densified_to_twelve()
-        assert got["n"] == 12
-        assert got["renderedCount"] == 4, "all four prior renders should survive"
-        assert got["rendered"][0] and got["rendered"][11]
-        assert sum(got["tickReady"][1:11]) == 2, "both prior interiors stay active"
-        assert len(got["missingDecode"]) == 8
-
-    def test_densified_interiors_do_not_inherit_catalogue_labels(self):
-        """Only the endpoints are catalogue volumes; interiors are path samples."""
-        got = self._densified_to_twelve()
-        assert got["labels"][0] == "pc1:0"
-        assert got["labels"][11] == "pc1:9"
-        assert all(label is None for label in got["labels"][1:11])
-
-    def test_debt_invariants_hold_after_a_densify(self):
-        got = self._densified_to_twelve()
-        assert got["decodeDebt"] == len(got["missingDecode"])
-        assert got["renderDebt"] == len(got["inactiveChimerax"]) == 8
-        assert got["renderDebt"] == len(got["missingRender"])
-        assert got["decodeDebt"] <= got["renderDebt"]
-
-    def _densified_to_twelve(self) -> dict:
-        return self._run(
-            {
-                **_DENSIFY_SOURCE,
-                "ops": [
-                    {
-                        "name": "realignToPathXy",
-                        "args": {
-                            "xy": _even_path(12),
-                            "opts": {"compactIds": ["pc1:0", "pc1:9"]},
-                        },
-                    }
-                ],
-            }
-        )
-
-    def test_a_rendered_slot_without_a_blob_does_not_inflate_decode_debt(self):
-        """Decode debt is inactive ticks that still need decoding, not every gap."""
-        got = self._run(
-            {
-                "ids": ["a", "b", "c"],
-                "vols": [None, None, {"volume_b64": "C", "decoded": True}],
-                "imgs": ["pngA", None, "pngC"],
-            }
-        )
-        assert got["undecoded"] == [0, 1], "slot 0 genuinely has no volume"
-        assert got["decodeDebtIndices"] == [1], "slot 0 is active, so it owes nothing"
-        assert got["decodeDebt"] <= len(got["inactiveChimerax"])
-
-    def test_a_sparse_path_layout_is_not_read_off_leftover_catalogue_ids(self):
-        """Taking the layout from a dense catalogue reported decode 6, then 2."""
-        sparse = ["pc1:0"] + [None] * 10 + ["pc1:9"]
-        got = self._run(
-            {
-                **_DENSIFY_SOURCE,
-                "ops": [
-                    {
-                        "name": "rematchToPath",
-                        "args": {
-                            "samples": [
-                                {"xy": xy, "membership": sparse[i]}
-                                for i, xy in enumerate(_even_path(12))
-                            ],
-                            "opts": {"ids": sparse, "compactIds": ["pc1:0", "pc1:9"]},
-                        },
-                    }
-                ],
-            }
-        )
-        assert got["n"] == 12
-        assert len(got["missingDecode"]) == 8
-        assert [i for i in got["ids"] if i] == ["pc1:0", "pc1:9"]
-
-
-@pytest.mark.jsunit
-class TestTrajectoryVolumeStateSeedingAndPayloads:
-    """Seeding a compact catalogue onto a path, and the slot map sent back to it."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self, dashboard_js):
-        self.js = dashboard_js.load("trajectory_volume_state.js").define(
-            _VOLUME_STATE_DRIVER_JS
-        )
-
-    def _run(self, spec) -> dict:
-        return self.js.evaluate("(spec) => cryoRunState(spec)", spec)
-
-    def test_catalogue_endpoints_seed_onto_the_ends_of_the_path(self):
-        """A fully rendered PC1×10 handoff has ends at 0 and 9, not a packed prefix."""
-        got = self._run(
-            {
-                "seed": {
-                    "ids": [f"pc1:{i}" for i in range(10)],
-                    "vols": [
-                        {"volume_b64": f"V{i}", "decoded": True} for i in range(10)
-                    ],
-                    "imgs": [f"img{i}" for i in range(10)],
-                    "layout": {"pathN": 10, "nAnchors": 2, "nInterp": 8},
-                }
-            }
-        )
-        assert got["ids"][0] == "pc1:0" and got["ids"][9] == "pc1:9"
-        assert got["rendered"][0] and got["images"][9] == "img9"
-        assert not got["rendered"][1], "the second frame is not an endpoint"
-        assert got["labels"][0] == "pc1:0" and got["labels"][9] == "pc1:9"
-
-    def test_anchor_slots_are_spaced_by_the_interpolation_count(self):
-        got = self.js.evaluate(
-            """() => window.CryoTrajectoryVolumeStateUtils
-                 .anchorSlotIndices(10, 1, 19).join(',')"""
-        )
-        assert got == "0,2,4,6,8,10,12,14,16,18"
-
-    def test_catalogue_frames_land_on_anchor_ticks_and_interiors_fill_in(self):
-        interior = [1, 3, 5, 7, 9, 11, 13, 15, 17]
-        got = self._run(
-            {
-                "seed": {
-                    "ids": [f"pc1:{i}" for i in range(10)],
-                    "imgs": [f"img{i}" for i in range(10)],
-                    "layout": {"pathN": 19, "nAnchors": 10, "nInterp": 1},
-                },
-                "ops": [
-                    {
-                        "name": "applyDecodeResult",
-                        "args": {
-                            "cacheId": "cache-1",
-                            "slot_indices": interior,
-                            "volumes": [
-                                {"index": i, "decoded": True} for i in interior
-                            ],
-                        },
-                    },
-                    {
-                        "name": "applyRenderResult",
-                        "args": {
-                            "slot_indices": interior,
-                            "images": [f"render{i}" for i in interior],
-                        },
-                    },
-                ],
-            }
-        )
-        assert got["renderedCount"] == 19
-        assert all(got["rendered"][i] for i in (10, 12, 14, 16, 18))
-
-    def test_a_rendered_batch_activates_exactly_the_slots_it_names(self):
-        base = {
-            "ids": [f"pc1:{i}" if i in (0, 9) else None for i in range(10)],
-            "vols": [
-                {"volume_b64": f"V{i}", "decoded": True} if i in (0, 9) else None
-                for i in range(10)
-            ],
-            "imgs": [f"img{i}" if i in (0, 9) else None for i in range(10)],
-            "xy": [[i, 0] for i in range(10)],
+        """Only the anchors are particles; the page lists the points between as "—"."""
+        exp = dashboard_experiment
+        on = {**ANCHORS, "x": "PC1", "y": "UMAP2"}
+        reply = path_for(client, **on, n_points=added)
+        assert only(reply, "ok", "mode", "n_points", "xcol", "ycol") == {
+            "ok": True,
+            "mode": "direct",
+            "n_points": added,
+            "xcol": "PC1",
+            "ycol": "UMAP2",
         }
-        path4 = [[0, 0], [3, 0], [6, 0], [9, 0]]
-        shrink = {
-            "name": "alignToPath",
-            "args": {
-                "opts": {
-                    "pathN": 4,
-                    "nAnchors": 2,
-                    "nInterp": 2,
-                    "compactIds": ["pc1:0", "pc1:9"],
-                    "pathXY": path4,
-                    "pathSamples": [
-                        {
-                            "xy": xy,
-                            "membership": (
-                                "pc1:0" if i == 0 else ("pc1:9" if i == 3 else None)
-                            ),
-                        }
-                        for i, xy in enumerate(path4)
-                    ],
-                }
-            },
+        assert only(reply, "anchor_indices", "traj_rows", "traj_particle_indices") == {
+            "anchor_indices": [0, 5, 10],
+            "traj_rows": None if added else [0, 5, 10],
+            "traj_particle_indices": particles,
         }
-
-        after_shrink = self._run({**base, "ops": [shrink]})
-        assert after_shrink["tickReady"] == [True, False, False, True]
-
-        after_render = self._run(
-            {
-                **base,
-                "ops": [
-                    shrink,
-                    {
-                        "name": "applyRenderResult",
-                        "args": {"slot_indices": [1, 2], "images": ["new-1", "new-2"]},
-                    },
-                ],
-            }
+        np.testing.assert_allclose(reply["z_traj"], legs(exp.z[[0, 5, 10]], added))
+        np.testing.assert_allclose(
+            reply["traj_xy"], legs(plot_xy(exp, "PC1", "UMAP2")[[0, 5, 10]], added)
         )
-        assert after_render["tickReady"] == [True, True, True, True]
-        assert after_render["labels"][1] is None and after_render["labels"][2] is None
+        np.testing.assert_allclose(
+            np.loadtxt(io.StringIO(reply["z_path_txt"])), reply["z_traj"]
+        )
 
-    def test_a_moved_slot_stays_inactive_until_a_frame_lands_at_its_new_position(self):
-        base = {
-            "ids": [f"pc1:{i}" if i in (0, 3) else None for i in range(4)],
-            "vols": [
-                {"volume_b64": "V", "decoded": True} if i in (0, 3) else None
-                for i in range(4)
-            ],
-            "imgs": ["img0", "img1", "img2", "img9"],
+    @pytest.mark.parametrize(
+        "sent, used",
+        [
+            (0, 0),
+            (3, 3),
+            ("7", 7),
+            (3.7, 3),
+            (-100, 0),
+            (999, 20),
+            ("abc", 0),
+            ([1, 2], 0),
+            (None, 0),
+        ],
+    )
+    def test_the_number_of_added_points_is_kept_between_0_and_20(
+        self, client, sent, used
+    ):
+        reply = path_for(client, **ANCHORS, n_points=sent)
+        assert (reply["n_points"], len(reply["z_traj"])) == (used, 2 * (used + 1) + 1)
+
+    @pytest.mark.parametrize("added", [1, 3])
+    def test_snapped_points_are_the_particles_nearest_the_midpoints(
+        self, client, dashboard_experiment, added
+    ):
+        """One added point is the particle nearest the middle of its leg; three are that
+        one and the particles nearest the middles of the two halves it makes."""
+        exp = dashboard_experiment
+        xy = plot_xy(exp, "z0", "z1")
+        reply = path_for(
+            client, **ANCHORS, n_points=added, snap_to_nearest_particles=True
+        )
+        rows = reply["traj_rows"]
+
+        def middle(a: int, b: int) -> int:
+            return nearest_particle(xy, (xy[a] + xy[b]) / 2)
+
+        expected = []
+        for a, b in [(0, 5), (5, 10)]:
+            m = middle(a, b)
+            expected += [a, m] if added == 1 else [a, middle(a, m), m, middle(m, b)]
+        assert rows == expected + [10]
+        np.testing.assert_allclose(reply["z_traj"], exp.z[rows])
+        np.testing.assert_allclose(reply["traj_xy"], xy[rows])
+
+    def test_snapping_keeps_one_slot_per_point_when_particles_repeat(
+        self, client, dashboard_experiment
+    ):
+        """Ten anchors with one point between each make 19 slider positions, also where
+        the particle nearest a midpoint is one of its own two anchors."""
+        anchors = [i * 11 for i in range(10)]
+        reply = path_for(
+            client,
+            **{**ANCHORS, "anchor_indices": anchors},
+            n_points=1,
+            snap_to_volume_points=True,  # what older pages call the same request
+        )
+        assert len(reply["traj_rows"]) == len(reply["z_traj"]) == 19
+        assert reply["traj_rows"][::2] == anchors
+
+    @pytest.mark.parametrize(
+        "drawn, kept",
+        [
+            ([[float(i), i * 0.5004] for i in range(5)], True),
+            ([[float(i), i * 0.5] for i in range(4)], False),
+        ],
+        ids=["as many points as the path", "another number of points"],
+    )
+    def test_the_line_the_page_drew_is_kept_when_it_fits_the_path(
+        self, client, dashboard_experiment, drawn, kept
+    ):
+        """The page draws PC and catalog paths itself and sends that line along: the
+        reply keeps it (rounded for display) while the latents still come from the
+        anchors. A line of another length belongs to another path and is ignored."""
+        exp = dashboard_experiment
+        reply = path_for(client, **ANCHORS, n_points=1, traj_xy=drawn)
+        own = legs(plot_xy(exp, "z0", "z1")[[0, 5, 10]], 1)
+        np.testing.assert_allclose(reply["z_traj"], legs(exp.z[[0, 5, 10]], 1))
+        np.testing.assert_allclose(
+            reply["traj_xy"], np.round(drawn, 3) if kept else own, rtol=0, atol=1e-9
+        )
+
+    @pytest.mark.parametrize("neighbours", [(20, 20), (200, 200), (12, 9)])
+    def test_graph_traversal_takes_the_shortest_route_over_neighbours(
+        self, client, dashboard_experiment, neighbours
+    ):
+        z = np.asarray(dashboard_experiment.z, dtype=np.float64)
+        graph = neighbour_graph(z, min(neighbours[0], len(z) - 1), neighbours[1])
+        some = range(0, len(z), 7)
+        route = {
+            (a, b): shortest_route(graph, a, b)
+            for a, b in itertools.permutations(some, 2)
         }
-        stale = {"name": "markStale", "args": {"index": 1}}
-        cache_marker = {
-            "name": "setDecoded",
-            "args": {"index": 1, "vol": {"index": 1, "decoded": True}},
-        }
-        rerender = {
-            "name": "applyRenderResult",
-            "args": {"slot_indices": [1], "images": ["rerendered-1"]},
+        a, b, c = next(
+            (a, b, c)
+            for a, b, c in itertools.permutations(some, 3)
+            if route[a, b] and route[b, c]
+        )
+        reply = path_for(
+            client,
+            anchor_indices=[a, b, c],
+            mode="graph",
+            x="z0",
+            y="z1",
+            max_neighbors=neighbours[0],
+            avg_neighbors=neighbours[1],
+        )
+        rows = reply["traj_rows"]
+        steps = list(zip(rows, rows[1:]))
+        assert (rows[0], rows[-1], b in rows) == (a, c, True)
+        assert all(nxt in dict(graph[node]) for node, nxt in steps), "leaves the graph"
+        assert path_length(z[rows]) == pytest.approx(route[a, b] + route[b, c])
+        assert reply["traj_particle_indices"] == rows
+        np.testing.assert_allclose(reply["z_traj"], z[rows])
+
+    def test_graph_traversal_names_the_anchors_it_cannot_join(
+        self, client, dashboard_experiment
+    ):
+        z = np.asarray(dashboard_experiment.z, dtype=np.float64)
+        graph = neighbour_graph(z, 2, 2)
+        a, b = next(
+            (a, b)
+            for a, b in itertools.permutations(range(len(z)), 2)
+            if shortest_route(graph, a, b) is None
+        )
+        apart = {"anchor_indices": [a, b], "mode": "graph", "x": "z0", "y": "z1"}
+        assert (
+            refused(
+                client, "trajectory_coords", **apart, max_neighbors=2, avg_neighbors=2
+            )
+            == f"Could not find graph path between anchors {a} and {b}."
+        )
+
+    @BOTH_PATH_ROUTES
+    @pytest.mark.parametrize(
+        "changed, message",
+        [
+            ({"mode": "spline"}, 'anchor mode must be "direct" or "graph".'),
+            (
+                {"anchor_indices": [0, "five"]},
+                "anchor_indices must be a list of integers",
+            ),
+            (
+                {"anchor_indices": [0, None]},
+                "anchor_indices must be a list of integers",
+            ),
+            (
+                {"anchor_indices": [0, 100]},
+                "Anchor index 100 out of range for z embeddings [0, 100).",
+            ),
+            (
+                {"anchor_indices": [-1, 5]},
+                "Anchor index -1 out of range for z embeddings [0, 100).",
+            ),
+            ({"x": None}, "bad axis column"),
+            ({"y": "labels"}, NOT_AN_AXIS),
+            ({"traj_xy": [[0, 0], [1]]}, "traj_xy[1] must be [x, y]."),
+            (
+                {"traj_xy": [[0, 0], ["a", 1]]},
+                "traj_xy[1] has non-numeric coordinates.",
+            ),
+            (
+                {"discrete_label_colors": "red"},
+                "discrete_label_colors must be an object.",
+            ),
+            (
+                {"discrete_label_colors": {"1": "red"}},
+                "Bad hex colour for key '1' (use #RRGGBB — got 'red').",
+            ),
+        ],
+    )
+    def test_what_is_wrong_with_a_request_is_said(
+        self, client, route, changed, message
+    ):
+        assert refused(client, route, **{**ANCHORS, **changed}) == message
+
+
+class TestPathBetweenTwoEnds:
+    """A user of the direct tab: two ends clicked on the plot, a number of points, and
+    either a straight line in latent space or the particles nearest the line."""
+
+    def test_a_straight_line_joins_the_particles_nearest_the_two_ends(
+        self, client, dashboard_experiment
+    ):
+        exp = dashboard_experiment
+        xy = plot_xy(exp, "z0", "z1")
+        start, end = xy[3] + 0.002, xy[77] - 0.002
+        nearest = [nearest_particle(xy, start), nearest_particle(xy, end)]
+        reply = path_for(
+            client, **{**LINE, "start": list(start), "end": list(end)}, n_points=5
+        )
+        np.testing.assert_allclose(reply["z_traj"], legs(exp.z[nearest], 3))
+        np.testing.assert_allclose(
+            reply["traj_xy"], np.round(legs(np.array([start, end]), 3), 3), atol=1e-12
+        )
+        assert only(
+            reply, "mode", "n_points", "traj_rows", "traj_particle_indices"
+        ) == {
+            "mode": "direct",
+            "n_points": 5,
+            "traj_rows": None,
+            "traj_particle_indices": None,
         }
 
-        assert not self._run({**base, "ops": [stale]})["tickReady"][1]
-        assert not self._run({**base, "ops": [stale, cache_marker]})["tickReady"][
-            1
-        ], "a cache-only decode marker must not clear stale before a render"
-        assert self._run({**base, "ops": [stale, cache_marker, rerender]})["tickReady"][
-            1
+    @pytest.mark.parametrize(
+        "start, end, drawn",
+        [
+            (
+                [0.123456, 0.987654],
+                [0.111111, 0.999999],
+                [[0.123, 0.988], [0.111, 1.0]],
+            ),
+            (
+                [123.456789, 0.1234567],
+                [5.5555, 200.98765],
+                [[123.46, 0.12], [5.56, 200.99]],
+            ),
+        ],
+        ids=["three decimals", "two decimals on an axis that reaches 100"],
+    )
+    def test_the_line_comes_back_rounded_for_display(self, client, start, end, drawn):
+        reply = path_for(client, **{**LINE, "start": start, "end": end}, n_points=2)
+        assert reply["traj_xy"] == drawn
+
+    @pytest.mark.parametrize(
+        "sent, used", [(None, 4), (1, 2), (2, 2), (7, 7), (99, 20), ("abc", 4)]
+    )
+    def test_the_number_of_points_is_kept_between_2_and_20(self, client, sent, used):
+        reply = path_for(client, **LINE, n_points=sent)
+        assert (reply["n_points"], len(reply["z_traj"])) == (used, used)
+
+    def test_snapping_takes_the_particle_nearest_each_point_of_the_line(
+        self, client, dashboard_experiment
+    ):
+        exp = dashboard_experiment
+        xy = plot_xy(exp, "UMAP1", "UMAP2")
+        ends = {"x": "UMAP1", "y": "UMAP2", "start": [0.0, 0.0], "end": [10.0, 5.0]}
+        reply = path_for(client, mode="nearest", **ends, n_points=5)
+        rows = [nearest_particle(xy, p) for p in np.linspace([0, 0], [10, 5], 5)]
+        assert only(reply, "mode", "traj_rows", "traj_particle_indices") == {
+            "mode": "nearest",
+            "traj_rows": rows,
+            "traj_particle_indices": rows,
+        }
+        np.testing.assert_allclose(reply["z_traj"], exp.z[rows])
+        np.testing.assert_allclose(reply["traj_xy"], xy[rows])
+
+    def test_dragged_points_snap_one_by_one_and_points_on_a_particle_stay_put(
+        self, client, dashboard_experiment
+    ):
+        """The page sends the line as the user bent it. A point already on a particle,
+        to the digits the page displays, keeps the coordinates it was sent with, so
+        snapping moves nothing the user can see there; the others move onto theirs."""
+        exp = dashboard_experiment
+        xy = plot_xy(exp, "UMAP1", "UMAP2")
+        between = (xy[7] + xy[40]) / 2
+        bent = [list(np.round(xy[7], 3)), list(between), list(xy[40])]
+        reply = path_for(client, mode="nearest", x="UMAP1", y="UMAP2", traj_xy=bent)
+        landed = nearest_particle(xy, between)
+        assert reply["traj_rows"] == [7, landed, 40]
+        assert reply["traj_xy"][0] == bent[0]
+        np.testing.assert_allclose(reply["traj_xy"][1:], xy[[landed, 40]])
+        np.testing.assert_allclose(reply["z_traj"], exp.z[[7, landed, 40]])
+
+    def test_a_dragged_straight_line_takes_the_latents_of_the_nearest_particles(
+        self, client, dashboard_experiment
+    ):
+        exp = dashboard_experiment
+        xy = plot_xy(exp, "z0", "z1")
+        bent = [list(xy[3]), list(xy[50] + 0.0004), list(xy[77])]
+        reply = path_for(client, mode="direct", x="z0", y="z1", traj_xy=bent)
+        assert reply["traj_rows"] is None
+        nearest = [nearest_particle(xy, point) for point in bent]
+        np.testing.assert_allclose(reply["z_traj"], exp.z[nearest])
+        np.testing.assert_allclose(reply["traj_xy"], np.round(bent, 3), atol=1e-12)
+
+    @BOTH_PATH_ROUTES
+    @pytest.mark.parametrize(
+        "changed, message",
+        [
+            ({"mode": "spline"}, 'mode must be "direct" or "nearest".'),
+            ({"mode": "graph"}, 'mode must be "direct" or "nearest".'),
+            ({"start": [0.0]}, "start and end must be [x, y] coordinate pairs."),
+            ({"end": None}, "start and end must be [x, y] coordinate pairs."),
+            ({"start": ["a", "b"]}, "start/end coordinates must be numeric."),
+            ({"x": "nope"}, "bad axis column"),
+            ({"y": "znorm"}, NOT_AN_AXIS),
+            ({"traj_xy": [[0, 0], 5]}, "traj_xy[1] must be [x, y]."),
+        ],
+    )
+    def test_what_is_wrong_with_a_request_is_said(
+        self, client, route, changed, message
+    ):
+        assert refused(client, route, **{**LINE, **changed}) == message
+
+    def test_a_request_without_a_body_is_refused_not_crashed_on(self, client):
+        r = client.post(
+            "/api/trajectory_coords", data="not json", content_type="text/plain"
+        )
+        assert (r.status_code, r.get_json()["error"]) == (
+            400,
+            "start and end must be [x, y] coordinate pairs.",
+        )
+
+
+class TestPathColours:
+    """The plot is coloured by a covariate: each path point that is a particle comes
+    back with that particle's colour, for the page's markers and ChimeraX's volumes."""
+
+    @staticmethod
+    def colours(client, **body) -> list | None:
+        return path_for(client, **body).get("traj_marker_colors")
+
+    def test_each_particle_of_a_path_has_one_colour_whatever_the_path(
+        self, client, dashboard_experiment
+    ):
+        by_znorm = np.argsort(dashboard_experiment.plot_df["znorm"].to_numpy())
+        lowest_middle_highest = [int(by_znorm[i]) for i in (0, len(by_znorm) // 2, -1)]
+        on = {**ANCHORS, "anchor_indices": lowest_middle_highest, "color": "znorm"}
+        anchors = self.colours(client, **on)
+        assert all(re.fullmatch("#[0-9a-f]{6}", c) for c in anchors)
+        assert len(set(anchors)) == 3
+        between = self.colours(client, **on, n_points=1)
+        snapped = path_for(client, **on, n_points=1, snap_to_nearest_particles=True)
+        alone = self.colours(
+            client, **{**on, "anchor_indices": snapped["traj_rows"][1::2]}
+        )
+        # Points between anchors are no particles; snapped ones are.
+        assert between == [anchors[0], None, anchors[1], None, anchors[2]]
+        assert snapped["traj_marker_colors"][0::2] == anchors
+        assert snapped["traj_marker_colors"][1::2] == alone
+
+    @pytest.mark.parametrize(
+        "colour_by",
+        [{}, {"color": "none"}, {"color": "not_a_column"}, {"color": ""}],
+        ids=["no colour asked", "none", "unknown column", "blank"],
+    )
+    def test_without_a_covariate_no_colours_are_sent(self, client, colour_by):
+        assert self.colours(client, **ANCHORS, **colour_by) is None
+        assert self.colours(client, **ANCHORS, n_points=1, **colour_by) is None
+
+    def test_palette_and_label_colours_are_the_ones_the_page_asked_for(self, client):
+        viridis = self.colours(client, **ANCHORS, color="znorm")
+        plasma = self.colours(client, **ANCHORS, color="znorm", palette="Plasma")
+        labels = self.colours(client, **ANCHORS, color="labels")
+        assert set(viridis).isdisjoint(plasma)
+        picked = {str(k): f"#0000{k:02x}" for k in range(1, 7)}
+        repainted = self.colours(
+            client, **ANCHORS, color="labels", discrete_label_colors=picked
+        )
+        assert set(repainted) <= set(picked.values()) and repainted != labels
+        assert [labels.index(c) for c in labels] == [
+            repainted.index(c) for c in repainted
+        ], "particles of one class share a colour, before and after"
+
+
+# ---------------------------------------------------------------------------
+# Server replies: the anchor visit order
+# ---------------------------------------------------------------------------
+
+
+def shortest_order(xy: np.ndarray, rows: list) -> list:
+    """Every order of ``rows`` tried: the shortest path through them on the plot, from
+    its end with the lower particle index."""
+    best = min(itertools.permutations(rows), key=lambda o: path_length(xy[list(o)]))
+    return list(best if best[0] < best[-1] else best[::-1])
+
+
+class TestAnchorVisitOrder:
+    """Original order, Inexact, or Exact shortest path. The page sends its anchors with
+    the order the user picked and draws what comes back; with every later request it
+    sends that list back as ``preserve``. The server orders once, and never a list it is
+    told to keep."""
+
+    @staticmethod
+    def ordered(client, anchors, order=None, **more) -> dict:
+        body = {**ANCHORS, "x": "PC1", "y": "PC2", "anchor_indices": anchors, **more}
+        if order is not None:
+            body["anchor_path_order"] = order
+        return path_for(client, **body)
+
+    @pytest.mark.parametrize(
+        "asked_as, applied",
+        [
+            (None, "preserve"),
+            ("preserve", "preserve"),
+            ("original", "preserve"),
+            ("selection", "preserve"),
+            ("", "preserve"),
+            ("no such order", "preserve"),
+            ("heuristic", "heuristic"),
+            ("inexact", "heuristic"),
+            ("exact", "exact"),
+            ("held-karp", "exact"),
+            (" Exact ", "exact"),
+        ],
+    )
+    def test_the_reply_names_the_order_it_applied(self, client, asked_as, applied):
+        """The page ticks the radio button of the order named in the reply."""
+        reply = self.ordered(client, SIX, asked_as)
+        assert reply["anchor_path_order"] == applied
+        assert (reply["anchor_indices"] == SIX) == (applied == "preserve")
+
+    @pytest.mark.parametrize("order", ["heuristic", "exact"])
+    def test_an_ordered_list_sent_back_to_keep_comes_back_as_sent(self, client, order):
+        """Both ways round: the reverse of a shortest path is as short, and a server
+        that ordered again could turn the path the user is looking at."""
+        ordered = self.ordered(client, SIX, order)["anchor_indices"]
+        assert sorted(ordered) == sorted(SIX) and ordered != SIX
+        for kept in (ordered, ordered[::-1]):
+            reply = self.ordered(client, kept, "preserve")
+            assert only(reply, "anchor_indices", "traj_rows", "anchor_path_order") == {
+                "anchor_indices": kept,
+                "traj_rows": kept,
+                "anchor_path_order": "preserve",
+            }
+
+    @pytest.mark.parametrize("anchors", [SIX[:3], SIX], ids=["three", "six"])
+    def test_exact_is_the_shortest_path_from_its_lower_numbered_end(
+        self, client, dashboard_experiment, anchors
+    ):
+        xy = plot_xy(dashboard_experiment, "PC1", "PC2")
+        ordered = self.ordered(client, anchors, "exact")["anchor_indices"]
+        assert ordered == shortest_order(xy, anchors)
+
+    @pytest.mark.parametrize("anchors", [SIX, ELEVEN], ids=["six", "eleven"])
+    def test_exact_does_not_depend_on_the_order_the_anchors_arrive_in(
+        self, client, dashboard_experiment, anchors
+    ):
+        """Six anchors are ordered by trying every order, eleven by another solver.
+        Asking again with the ordered list, as the page once did, must not turn it."""
+        xy = plot_xy(dashboard_experiment, "PC1", "PC2")
+        ordered = self.ordered(client, anchors, "exact")["anchor_indices"]
+        inexact = self.ordered(client, anchors, "heuristic")["anchor_indices"]
+        assert sorted(ordered) == sorted(anchors) and ordered[0] < ordered[-1]
+        assert path_length(xy[ordered]) <= path_length(xy[inexact]) + 1e-9
+        for arriving in (
+            ordered,
+            ordered[::-1],
+            sorted(anchors),
+            anchors[3:] + anchors[:3],
+        ):
+            assert self.ordered(client, arriving, "exact")["anchor_indices"] == ordered
+
+    @pytest.mark.parametrize(
+        "anchors", [SIX[:3], SIX, ELEVEN], ids=["three", "six", "eleven"]
+    )
+    def test_inexact_visits_every_anchor_once_without_crossing_its_own_path(
+        self, client, dashboard_experiment, anchors
+    ):
+        xy = plot_xy(dashboard_experiment, "PC1", "PC2")
+        ordered = self.ordered(client, anchors, "heuristic")["anchor_indices"]
+        assert sorted(ordered) == sorted(anchors)
+        assert crossings(xy[ordered]) == 0
+        assert path_length(xy[ordered]) <= path_length(xy[anchors])
+
+    @pytest.mark.parametrize("order", ["heuristic", "exact"])
+    def test_ordering_only_rearranges_the_anchors(
+        self, client, dashboard_experiment, order
+    ):
+        """Without added points the reply holds the same particles, once each, in the
+        new order: a longer path here gave the slider positions without volumes."""
+        reply = self.ordered(client, SIX, order, n_points=0)
+        ordered = reply["anchor_indices"]
+        assert only(reply, "traj_rows", "traj_particle_indices") == {
+            "traj_rows": ordered,
+            "traj_particle_indices": ordered,
+        }
+        np.testing.assert_allclose(reply["z_traj"], dashboard_experiment.z[ordered])
+
+    @pytest.mark.parametrize(
+        "snap", [False, True], ids=["even points", "snapped points"]
+    )
+    def test_added_points_follow_the_ordered_anchors(
+        self, client, dashboard_experiment, snap
+    ):
+        exp = dashboard_experiment
+        ordered = self.ordered(client, SIX, "exact")["anchor_indices"]
+        reply = self.ordered(
+            client, SIX, "exact", n_points=2, snap_to_nearest_particles=snap
+        )
+        assert reply["anchor_indices"] == ordered and len(reply["z_traj"]) == 16
+        np.testing.assert_allclose(reply["z_traj"][::3], exp.z[ordered])
+        if not snap:
+            np.testing.assert_allclose(reply["z_traj"], legs(exp.z[ordered], 2))
+
+    @pytest.mark.parametrize("order", ["preserve", "heuristic", "exact"])
+    def test_two_anchors_stay_as_typed(self, client, order):
+        assert self.ordered(client, [50, 10], order)["anchor_indices"] == [50, 10]
+
+    def test_more_anchors_than_the_exact_solvers_take_are_still_ordered(self, client):
+        """Above twenty anchors Exact falls back on the inexact tour; the path still
+        visits every anchor once and still starts at its lower-numbered end."""
+        anchors = list(range(0, 100, 4))[:22][::-1]
+        ordered = self.ordered(client, anchors, "exact")["anchor_indices"]
+        assert sorted(ordered) == sorted(anchors) and ordered[0] < ordered[-1]
+
+
+# ---------------------------------------------------------------------------
+# Server replies: where anchors come from
+# ---------------------------------------------------------------------------
+
+
+class TestAnchorsFromAFile:
+    """A user importing anchors from a text file on the server."""
+
+    @staticmethod
+    def imported(
+        client, tmp_path: Path, text: bytes, expect: int = 200, **more
+    ) -> dict:
+        path = tmp_path / more.pop("name", "anchors.txt")
+        path.write_bytes(text)
+        body = {"server_path": str(path), "mode": "direct", "x": "z0", "y": "z1"}
+        return ask(client, "trajectory_import_anchors", expect, **{**body, **more})
+
+    @pytest.mark.parametrize(
+        "text, anchors",
+        [
+            (b"0 5 10\n", [0, 5, 10]),
+            (b"0,5;10\t12", [0, 5, 10, 12]),
+            (b"\n  1  2\r\n3\n", [1, 2, 3]),
+            (b"7 7", [7, 7]),
+            (b"99 0", [99, 0]),
+        ],
+    )
+    def test_indices_may_be_separated_by_spaces_commas_semicolons_or_lines(
+        self, client, tmp_path, dashboard_experiment, text, anchors
+    ):
+        reply = self.imported(client, tmp_path, text)
+        assert only(reply, "ok", "mode", "n_points", "anchor_indices", "traj_rows") == {
+            "ok": True,
+            "mode": "direct",
+            "n_points": 0,
+            "anchor_indices": anchors,
+            "traj_rows": anchors,
+        }
+        np.testing.assert_allclose(reply["z_traj"], dashboard_experiment.z[anchors])
+
+    @pytest.mark.parametrize(
+        "text, message",
+        [
+            (b"42", "Need at least two anchor indices"),
+            (b"   \n  ", "Need at least two anchor indices"),
+            (b"0 5 foo", "Invalid anchor index token: 'foo'"),
+            (b"0 5 3.14", "Invalid anchor index token: '3.14'"),
+            (
+                b"\xff\xfe\xfd",
+                "Anchor file must be UTF-8 text with space-delimited indices.",
+            ),
+            (b"0 5 100", "Anchor index 100 out of range for z embeddings [0, 100)."),
+            (b"-1 0 1", "Anchor index -1 out of range for z embeddings [0, 100)."),
+        ],
+    )
+    def test_a_file_that_cannot_be_used_is_refused_with_the_reason(
+        self, client, tmp_path, text, message
+    ):
+        assert self.imported(client, tmp_path, text, 400)["error"] == message
+
+    def test_only_an_existing_txt_file_is_read(self, client, tmp_path):
+        other = self.imported(client, tmp_path, b"0 5", 400, name="anchors.csv")
+        missing = refused(
+            client, "trajectory_import_anchors", server_path=str(tmp_path / "no.txt")
+        )
+        folder = refused(client, "trajectory_import_anchors", server_path=str(tmp_path))
+        unnamed = refused(client, "trajectory_import_anchors", x="z0", y="z1")
+        assert [other["error"], missing, folder, unnamed] == [
+            "select a .txt file",
+            "file not found on server",
+            "select a .txt file",
+            "no file path provided",
         ]
 
-    def test_a_full_length_image_array_ignores_a_leftover_subset_map(self):
-        """Otherwise adjacent direct-trace ticks show the same ChimeraX frame."""
-        base = {
-            "ids": ["pc1:0", None, None, "pc1:9"],
-            "vols": [
-                {"volume_b64": "V0", "decoded": True},
-                {"index": 1, "decoded": True},
-                {"index": 2, "decoded": True},
-                {"volume_b64": "V9", "decoded": True},
-            ],
-            "imgs": ["img0", "img1", "img2", "img9"],
-            "xy": [[0, 0], [1, 0], [2, 0], [3, 0]],
-            "ops": [{"name": "setSubsetSlotIndices", "args": {"indices": [1, 2]}}],
+    @pytest.mark.parametrize(
+        "asked, n_points, path_points",
+        [
+            ({"n_points": 2}, 2, 7),
+            ({"n_points": 100}, 20, 43),
+            ({"mode": "graph", "n_points": 999}, 20, None),
+        ],
+        ids=["two points per leg", "at most twenty", "graph traversal"],
+    )
+    def test_the_imported_anchors_are_joined_as_the_page_asks(
+        self, client, tmp_path, asked, n_points, path_points
+    ):
+        reply = self.imported(client, tmp_path, b"0 5 10", **asked)
+        assert reply["n_points"] == n_points
+        if path_points is None:  # along the graph: particles all the way
+            rows = reply["traj_rows"]
+            assert (rows[0], rows[-1], 5 in rows) == (0, 10, True)
+        else:
+            assert len(reply["z_traj"]) == path_points
+            assert reply["traj_particle_indices"][:: n_points + 1] == [0, 5, 10]
+
+    def test_a_visit_order_is_applied_to_the_imported_anchors(
+        self, client, tmp_path, dashboard_experiment
+    ):
+        xy = plot_xy(dashboard_experiment, "PC1", "PC2")
+        text = " ".join(str(a) for a in SIX).encode()
+        reply = self.imported(
+            client, tmp_path, text, x="PC1", y="PC2", anchor_path_order="exact"
+        )
+        assert only(reply, "anchor_indices", "anchor_path_order") == {
+            "anchor_indices": shortest_order(xy, SIX),
+            "anchor_path_order": "exact",
         }
-        carried = self._run(base)
-        assert carried["payloadSlotIndices"] == [1, 2]
 
-        replayed = self._run(
-            {**base, "ops": base["ops"] + [{"name": "applyOwnPayloadAsRender"}]}
+
+class TestAnchorsFromKmeansCentres:
+    """A client asking for the path through the run's k-means centres. (No page script
+    asks this route any more; it answers all the same.)"""
+
+    @pytest.fixture
+    def centres(self, dashboard_workdir, dashboard_experiment) -> list:
+        exp = dashboard_experiment
+        folder = Path(f"analyze.{exp.epoch}", f"kmeans{exp.kmeans_folder_id}")
+        path = Path(dashboard_workdir, folder, "centers_ind.txt")
+        return [int(v) for v in np.loadtxt(path)]
+
+    def test_the_path_visits_the_centres_in_the_order_of_their_volumes(
+        self, client, centres
+    ):
+        reply = ask(client, "trajectory_kmeans_centers", **{**ANCHORS, "n_points": 2})
+        assert only(reply, "anchor_indices", "kmeans_volume_ids", "n_points") == {
+            "anchor_indices": centres,
+            "kmeans_volume_ids": [f"kmeans:{i}" for i in range(len(centres))],
+            "n_points": 2,
+        }
+        assert reply["traj_particle_indices"][::3] == centres
+
+    def test_each_centre_keeps_its_volume_when_the_centres_are_reordered(
+        self, client, centres, dashboard_experiment
+    ):
+        xy = plot_xy(dashboard_experiment, "PC1", "PC2")
+        reply = ask(
+            client,
+            "trajectory_kmeans_centers",
+            x="PC1",
+            y="PC2",
+            anchor_path_order="exact",
         )
-        assert replayed["images"] == ["img0", "img1", "img2", "img9"]
+        ordered = shortest_order(xy, centres)
+        assert only(reply, "anchor_indices", "kmeans_volume_ids") == {
+            "anchor_indices": ordered,
+            "kmeans_volume_ids": [f"kmeans:{centres.index(row)}" for row in ordered],
+        }
 
-        compact = self._run(
-            {
-                **base,
-                "ops": base["ops"]
-                + [
-                    {
-                        "name": "applyRenderResult",
-                        "args": {"slot_indices": [1, 2], "images": ["new1", "new2"]},
-                    }
-                ],
-            }
+    def test_a_run_without_kmeans_centres_says_how_to_get_them(self, serve_run):
+        message = refused(
+            serve_run(kmeans_folder_id=99), "trajectory_kmeans_centers", **ANCHORS
         )
-        assert compact["images"] == ["img0", "new1", "new2", "img9"]
-
-    def test_forgotten_ids_cannot_rematerialise_onto_a_later_path(self):
-        got = self._run(
-            {
-                "ids": ["pc1:0", None, None, "pc1:9"],
-                "vols": [
-                    {"volume_b64": "V0", "decoded": True},
-                    None,
-                    None,
-                    {"volume_b64": "V9", "decoded": True},
-                ],
-                "imgs": ["img0", None, None, "img9"],
-                "ops": [
-                    {"name": "forgetIdsExcept", "args": {"ids": ["pc1:0", "pc1:9"]}},
-                    {
-                        "name": "alignToIds",
-                        "args": {"ids": ["pc1:0", "pc1:1", "pc1:2", "pc1:9"]},
-                    },
-                ],
-            }
-        )
-        assert got["rendered"][0] and got["rendered"][3]
-        assert not got["decoded"][1] and not got["decoded"][2]
+        assert message.startswith("No k-means centers_ind.txt at ")
+        assert message.endswith("Run cryodrgn analyze with k-means first.")
 
 
-@pytest.mark.jsunit
-class TestDirectTraceUiIndexRemapping:
-    """``trajectory_direct_trace_ui.js`` index bookkeeping.
+class TestRandomWaypoints:
+    """A user pressing "add random indices": particles not yet on the path."""
 
-    Reversing a direct trace has to carry per-slot flags — which ticks are stale,
-    which are selected — across the permutation. Dropping or misplacing one leaves
-    the slider marking the wrong volume.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _load(self, dashboard_js):
-        self.js = dashboard_js.load("trajectory_direct_trace_ui.js")
+    @staticmethod
+    def drawn(client, **body) -> list:
+        reply = ask(client, "trajectory_random_indices", **body)
+        assert reply["anchor_indices"] == reply["indices"]
+        return reply["indices"]
 
     @pytest.mark.parametrize(
-        "n,expected",
-        [(0, []), (1, [0]), (2, [1, 0]), (5, [4, 3, 2, 1, 0])],
+        "asked, n",
+        [
+            ({}, 10),
+            ({"count": 3}, 3),
+            ({"count": 2.9}, 2),
+            ({"count": 0}, 0),
+            ({"count": -4}, 0),
+            ({"count": 1000}, 100),
+            ({"count": 5, "exclude_indices": list(range(98))}, 2),
+            ({"count": 5, "exclude_indices": [-5, 1000]}, 5),
+        ],
+        ids=[
+            "ten by default",
+            "as many as asked",
+            "a fraction is cut",
+            "none",
+            "fewer than none",
+            "all there are",
+            "all that are left",
+            "exclusions outside the run",
+        ],
     )
-    def test_reverse_permutation_maps_each_slot_to_its_mirror(self, n, expected):
-        got = self.js.evaluate(
-            "(n) => window.CryoDirectTraceUiState.reversePermutation(n)", n
-        )
-        assert got == expected
+    def test_distinct_particles_that_are_not_excluded(self, client, asked, n):
+        drawn = self.drawn(client, **asked)
+        allowed = set(range(100)) - set(asked.get("exclude_indices", []))
+        assert (len(drawn), len(set(drawn)), set(drawn) <= allowed) == (n, n, True)
 
-    def test_a_negative_length_yields_an_empty_permutation(self):
-        got = self.js.evaluate(
-            "() => window.CryoDirectTraceUiState.reversePermutation(-3)"
-        )
-        assert got == []
+    def test_a_large_run_is_sampled_too(self, serve_run, dashboard_experiment):
+        """Runs above a thousand particles are sampled by drawing and rejecting, without
+        a list of every particle."""
+        n, zdim = 250_000, dashboard_experiment.z.shape[1]
+        client = serve_run(z=np.zeros((n, zdim), dtype=np.float32))
+        drawn = self.drawn(client, count=10, exclude_indices=[0, 1, 2])
+        assert len(set(drawn)) == 10 and set(drawn) <= set(range(3, n))
 
-    def test_flags_move_with_the_permutation(self):
-        got = self.js.evaluate(
-            """() => {
-              var U = window.CryoDirectTraceUiState;
-              return U.remapIndexFlags({0: true, 3: true}, U.reversePermutation(4));
-            }"""
-        )
-        assert got == {"0": True, "3": True}, "ends mirror onto each other"
+    @pytest.mark.parametrize(
+        "asked, message",
+        [
+            ({"count": "ten"}, "count must be an integer."),
+            ({"count": None}, "count must be an integer."),
+            ({"exclude_indices": "0,1"}, "exclude_indices must be a list of integers."),
+            (
+                {"exclude_indices": [0, "a"]},
+                "exclude_indices must be a list of integers.",
+            ),
+            (
+                {"exclude_indices": list(range(100))},
+                "No unused particle indices available to sample",
+            ),
+        ],
+    )
+    def test_what_is_wrong_with_a_request_is_said(self, client, asked, message):
+        assert refused(client, "trajectory_random_indices", **asked) == message
 
-    def test_an_interior_flag_lands_on_its_mirrored_slot(self):
-        got = self.js.evaluate(
-            """() => {
-              var U = window.CryoDirectTraceUiState;
-              return U.remapIndexFlags({1: true}, U.reversePermutation(5));
-            }"""
-        )
-        assert got == {"3": True}
 
-    def test_false_and_out_of_range_flags_are_dropped(self):
-        got = self.js.evaluate(
-            """() => {
-              var U = window.CryoDirectTraceUiState;
-              return U.remapIndexFlags(
-                {0: false, 2: true, 9: true, "-1": true}, U.reversePermutation(4)
-              );
-            }"""
-        )
-        assert got == {"1": True}, "only the in-range truthy flag survives"
+class TestDefaultPathEnds:
+    """A user opening the direct tab: the two ends the page starts its line from."""
 
-    @pytest.mark.parametrize("perm", [[], [0]])
-    def test_a_permutation_too_short_to_reorder_clears_the_flags(self, perm):
-        """A one-slot path has no ordering, so stale flags should not be carried."""
-        got = self.js.evaluate(
-            "(p) => window.CryoDirectTraceUiState.remapIndexFlags({0: true}, p)", perm
+    @staticmethod
+    def ends(client, x: str, y: str) -> np.ndarray:
+        r = client.get(
+            "/api/default_trajectory_endpoints", query_string={"x": x, "y": y}
         )
-        assert got == {}
+        assert r.status_code == 200, r.get_data(as_text=True)
+        return np.array([r.get_json()["start"], r.get_json()["end"]])
 
-    def test_remapping_twice_returns_the_flags_to_where_they_started(self):
-        got = self.js.evaluate(
-            """() => {
-              var U = window.CryoDirectTraceUiState;
-              var perm = U.reversePermutation(6);
-              return U.remapIndexFlags(U.remapIndexFlags({2: true}, perm), perm);
-            }"""
+    @pytest.mark.parametrize(
+        "x, y", [("z0", "z1"), ("PC1", "PC2"), ("PC2", "PC1"), ("UMAP1", "UMAP2")]
+    )
+    def test_the_ends_span_the_point_cloud_along_its_long_axis(
+        self, client, dashboard_experiment, x, y
+    ):
+        xy = plot_xy(dashboard_experiment, x, y)
+        centre = xy.mean(axis=0)
+        variance, direction = np.linalg.eigh(np.cov((xy - centre).T))
+        along = (xy - centre) @ direction[:, np.argmax(variance)]
+        spanned = centre + np.outer(
+            [along.min(), along.max()], direction[:, np.argmax(variance)]
         )
-        assert got == {"2": True}
+        ends = self.ends(client, x, y)
+        np.testing.assert_allclose(
+            sorted(map(tuple, ends)), sorted(map(tuple, spanned))
+        )
+
+    def test_a_latent_space_collapsed_to_one_point_still_gets_two_ends(
+        self, serve_run, dashboard_experiment
+    ):
+        plot = dashboard_experiment.plot_df.assign(z0=1.0, z1=2.0)
+        ends = self.ends(serve_run(plot_df=plot), "z0", "z1")
+        assert ends.tolist() == [[1.0, 2.0], [1.000001, 2.0]]
+
+    def test_a_run_without_two_finite_points_is_refused(
+        self, serve_run, dashboard_experiment
+    ):
+        plot = dashboard_experiment.plot_df.copy()
+        plot.loc[1:, "z0"] = np.nan
+        r = serve_run(plot_df=plot).get("/api/default_trajectory_endpoints?x=z0&y=z1")
+        assert (r.status_code, r.get_json()["error"]) == (
+            400,
+            "not enough finite points for default trajectory",
+        )
 
 
 # ---------------------------------------------------------------------------
-# Trajectory multi-request workflows
+# Server replies: files written for the user
+# ---------------------------------------------------------------------------
+
+
+class TestSavedFiles:
+    """A user saving the latent path as text, or the rendered frames as a GIF movie."""
+
+    @pytest.mark.parametrize(
+        "named, written",
+        [
+            ("z-path.txt", "z-path.txt"),
+            ("z-path", "z-path.txt"),
+            ("new/dir/p.TXT", "new/dir/p.TXT"),
+        ],
+        ids=["as named", "with .txt added", "in a folder made for it"],
+    )
+    def test_the_latent_path_is_written_where_asked(
+        self, client, tmp_path, named, written
+    ):
+        reply = ask(
+            client,
+            "trajectory_save_zpath",
+            z_path_txt="1 2\n3 4\n",
+            out_path=str(tmp_path / named),
+        )
+        assert reply == {"ok": True, "path": str(tmp_path / written)}
+        assert (tmp_path / written).read_text() == "1 2\n3 4\n"
+
+    def test_without_a_folder_the_files_go_to_the_run_folder(self, serve_run, tmp_path):
+        """A name alone, or none at all (``z-path.txt``, ``trajectory.gif``)."""
+        run = serve_run(workdir=str(tmp_path))
+        frames = [png_b64_rgb(rgb=(10, 20, 30)), png_b64_rgb(rgb=(200, 180, 40))]
+        written = [
+            ask(run, "trajectory_save_zpath", z_path_txt="5 6\n")["path"],
+            ask(run, "trajectory_save_zpath", z_path_txt="5 6\n", out_path="p/q")[
+                "path"
+            ],
+            ask(run, "trajectory_save_gif", images=frames)["path"],
+            ask(run, "trajectory_save_gif", images=frames, out_path="movie")["path"],
+        ]
+        names = ["z-path.txt", "p/q.txt", "trajectory.gif", "movie.gif"]
+        assert written == [str(tmp_path / name) for name in names]
+        assert all(os.path.getsize(path) for path in written)
+
+    def test_a_latent_path_that_cannot_be_written_is_refused(self, client, tmp_path):
+        (tmp_path / "taken").write_text("a file, not a folder")
+        inside_a_file = str(tmp_path / "taken" / "z.txt")
+        assert [
+            refused(
+                client, "trajectory_save_zpath", z_path_txt=12345, out_path="z.txt"
+            ),
+            refused(client, "trajectory_save_zpath", out_path="z.txt"),
+            refused(client, "trajectory_save_zpath", z_path_txt="1\n", out_path=5),
+        ] == [
+            "z_path_txt must be a string",
+            "z_path_txt must be a string",
+            "out_path must be a string path",
+        ]
+        failed = ask(
+            client,
+            "trajectory_save_zpath",
+            500,
+            z_path_txt="1\n",
+            out_path=inside_a_file,
+        )
+        assert "taken" in failed["error"]
+
+    @pytest.mark.parametrize(
+        "frames, sent_as, speed, shown_for_ms",
+        [
+            (2, "images", {"fps": 5}, 200),
+            (3, "images", {}, 250),
+            (2, "frames", {"fps": 2}, 500),
+        ],
+        ids=["five per second", "four per second by default", "sent as frames"],
+    )
+    def test_the_frames_are_written_as_a_gif_at_the_speed_asked(
+        self, client, tmp_path, frames, sent_as, speed, shown_for_ms
+    ):
+        from PIL import Image
+
+        colours = [(10, 20, 30), (200, 180, 40), (0, 90, 250)][:frames]
+        body = {sent_as: [png_b64_rgb(rgb=c) for c in colours], **speed}
+        reply = ask(
+            client, "trajectory_save_gif", **body, out_path=str(tmp_path / "movie")
+        )
+        assert reply == {"ok": True, "path": str(tmp_path / "movie.gif")}
+        with Image.open(tmp_path / "movie.gif") as movie:
+            assert (movie.format, movie.n_frames, movie.info["duration"]) == (
+                "GIF",
+                frames,
+                shown_for_ms,
+            )
+
+    @pytest.mark.parametrize(
+        "asked, message",
+        [
+            ({"images": ["only-one"]}, "At least two frames are required."),
+            ({"images": "ab"}, "images must be a list of base64 PNG strings."),
+            ({}, "images must be a list of base64 PNG strings."),
+            ({"images": ["a", 5]}, "each frame must be a string."),
+            ({"images": ["a", "b"], "fps": "fast"}, "fps must be a number."),
+            ({"images": ["a", "b"], "fps": 0}, "fps must be between 0 and 60."),
+            ({"images": ["a", "b"], "fps": 61}, "fps must be between 0 and 60."),
+        ],
+    )
+    def test_frames_that_cannot_make_a_movie_are_refused(self, client, asked, message):
+        assert refused(client, "trajectory_save_gif", **asked) == message
+
+    def test_frames_that_are_no_images_and_a_name_that_is_no_text_are_refused(
+        self, client
+    ):
+        frames = [png_b64_rgb(rgb=(10, 20, 30)), png_b64_rgb(rgb=(200, 180, 40))]
+        assert refused(client, "trajectory_save_gif", images=["!!", "??"])
+        assert refused(client, "trajectory_save_gif", images=frames, out_path=7) == (
+            "out_path must be a string path"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Server replies: several requests in a row
 # ---------------------------------------------------------------------------
 
 
 class TestTrajectoryWorkflow:
-    """Endpoints → coords → saved z-path, then the cached-volume token handoff."""
+    """What the page does in a row, each request built from the reply before it."""
 
-    @staticmethod
-    def _coords_body(rows: list[int]) -> dict:
-        return {
-            "anchor_indices": rows,
-            "mode": "direct",
-            "x": "z0",
-            "y": "z1",
-            "n_points": 4,
-            "anchor_path_order": "preserve",
-        }
-
-    def test_default_endpoints_feed_a_coords_request(
-        self, flask_client_volumes_eligible, dashboard_experiment: DashboardExperiment
+    def test_the_default_ends_become_a_path_whose_latents_are_saved(
+        self, client, dashboard_experiment, tmp_path
     ):
-        r = flask_client_volumes_eligible.get(
-            "/api/default_trajectory_endpoints", query_string={"x": "z0", "y": "z1"}
+        """Opening the direct tab: the default ends, a line between them snapped to
+        particles, then "Save z-path". The file holds the latents of the path."""
+        exp = dashboard_experiment
+        xy = plot_xy(exp, "PC1", "PC2")
+        ends = client.get("/api/default_trajectory_endpoints?x=PC1&y=PC2").get_json()
+        path = path_for(
+            client,
+            mode="nearest",
+            x="PC1",
+            y="PC2",
+            start=ends["start"],
+            end=ends["end"],
+            n_points=6,
         )
-        assert r.status_code == 200, r.get_data(as_text=True)[:400]
-        endpoints = r.get_json()
-        assert endpoints.get("ok") is True
-        assert len(endpoints["start"]) == 2 and len(endpoints["end"]) == 2
-
-        rows = [0, min(5, len(dashboard_experiment.z) - 1)]
-        coords = flask_client_volumes_eligible.post(
-            "/api/trajectory_coords", json=self._coords_body(rows)
+        rows = path["traj_rows"]
+        assert (rows[0], rows[-1]) == (
+            nearest_particle(xy, ends["start"]),
+            nearest_particle(xy, ends["end"]),
         )
-        assert coords.status_code == 200, coords.get_data(as_text=True)[:400]
-        payload = coords.get_json()
-        assert len(payload["z_traj"]) == len(payload["traj_xy"])
+        saved = ask(
+            client,
+            "trajectory_save_zpath",
+            z_path_txt=path["z_path_txt"],
+            out_path=str(tmp_path / "z-path.txt"),
+        )
+        np.testing.assert_allclose(np.loadtxt(saved["path"]), exp.z[rows], rtol=1e-6)
 
-    def test_coords_z_path_round_trips_to_a_file_on_disk(
-        self, flask_client_volumes_eligible, dashboard_experiment, tmp_path
+
+class TestTrajectoryAnchorSaveImportRoundtrip:
+    """Anchors imported from a file, joined, and their latent path saved to a file."""
+
+    def test_the_saved_latents_are_those_of_the_imported_anchors(
+        self, client, dashboard_experiment, tmp_path
     ):
-        rows = [0, min(5, len(dashboard_experiment.z) - 1)]
-        coords = flask_client_volumes_eligible.post(
-            "/api/trajectory_coords", json=self._coords_body(rows)
+        exp = dashboard_experiment
+        anchors_file = tmp_path / "anchors.txt"
+        anchors_file.write_text("0 5 10\n")
+        imported = ask(
+            client,
+            "trajectory_import_anchors",
+            server_path=str(anchors_file),
+            mode="direct",
+            x="z0",
+            y="z1",
+            n_points=2,
         )
-        assert coords.status_code == 200, coords.get_data(as_text=True)[:400]
-        payload = coords.get_json()
-
-        out_path = str(tmp_path / "z-path.txt")
-        saved = flask_client_volumes_eligible.post(
-            "/api/trajectory_save_zpath",
-            json={"z_path_txt": payload["z_path_txt"], "out_path": out_path},
+        path = path_for(
+            client,
+            **{**ANCHORS, "anchor_indices": imported["anchor_indices"]},
+            n_points=2,
         )
-        assert saved.status_code == 200, saved.get_data(as_text=True)[:400]
-        assert os.path.isfile(out_path)
-
-        written = np.loadtxt(out_path, ndmin=2)
-        assert written.shape[0] == len(
-            payload["z_traj"]
-        ), "saved z-path has a different number of points than the trajectory"
+        assert only(path, "z_traj", "z_path_txt") == only(
+            imported, "z_traj", "z_path_txt"
+        )
+        saved = ask(
+            client,
+            "trajectory_save_zpath",
+            z_path_txt=path["z_path_txt"],
+            out_path=str(tmp_path / "z-path-roundtrip"),
+        )
         np.testing.assert_allclose(
-            written, np.asarray(payload["z_traj"], dtype=np.float64), rtol=1e-4
+            np.loadtxt(saved["path"]), legs(exp.z[[0, 5, 10]], 2), rtol=1e-6
         )
 
-    def test_volume_cache_token_from_a_render_is_redeemable_for_saving(
-        self,
-        flask_client_volumes_eligible,
-        dashboard_experiment: DashboardExperiment,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path,
-    ):
-        """The token is opaque to the client, so only a full sequence proves it works."""
-        z_traj = dashboard_experiment.z[:3]
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.routes_analysis.compute_trajectory_latent_path",
-            lambda exp, params: (z_traj, None, np.zeros((3, 2), dtype=np.float64)),
+
+# ---------------------------------------------------------------------------
+# Tables: shortest routes and visit orders
+# ---------------------------------------------------------------------------
+
+INF = float("inf")
+# Neighbour lists as the graph traversal keeps them: per node its neighbours and their
+# distances, padded with -1 and infinity.
+CHAIN = ([[1, -1], [0, 2], [1, 3], [2, -1]], [[1, INF], [1, 1], [1, 1], [1, INF]])
+ISLANDS = ([[1, -1], [0, -1], [3, -1], [2, -1]], [[1, INF]] * 4)
+SHORT_CUT = ([[1, 2], [0, 2], [0, 1]], [[2, 1], [2, 2], [1, 2]])
+DETOUR = ([[1, 2], [0, 2], [0, 1]], [[1, 5], [1, 1], [5, 1]])
+
+
+@pytest.mark.parametrize(
+    "graph, src, dst, route",
+    [
+        (CHAIN, 0, 3, [0, 1, 2, 3]),
+        (CHAIN, 3, 0, [3, 2, 1, 0]),
+        (CHAIN, 2, 2, [2]),
+        (ISLANDS, 0, 3, None),
+        (SHORT_CUT, 0, 2, [0, 2]),
+        (DETOUR, 0, 2, [0, 1, 2]),
+    ],
+    ids=[
+        "along a chain",
+        "and back",
+        "to itself",
+        "no route between islands",
+        "the direct edge when it is shorter",
+        "round the long edge when that is shorter",
+    ],
+)
+def test_shortest_route_over_a_neighbour_graph(graph, src, dst, route):
+    neighbours = np.array(graph[0], dtype=np.int64)
+    distances = np.array(graph[1], dtype=np.float64)
+    assert _dijkstra_path_from_neighbors(neighbours, distances, src, dst) == route
+
+
+def particles_at(xy) -> SimpleNamespace:
+    """A run of which only the plot positions matter, on axes ``x`` and ``y``."""
+    return SimpleNamespace(
+        plot_df=pd.DataFrame(np.asarray(xy, float), columns=["x", "y"])
+    )
+
+
+def particles_on_x_axis(x_by_row: dict) -> SimpleNamespace:
+    xy = np.zeros((60, 2))
+    for row, x in x_by_row.items():
+        xy[row, 0] = x
+    return particles_at(xy)
+
+
+class TestVisitOrderOfPoints:
+    """The two visit orders as computations on plot positions."""
+
+    @pytest.mark.parametrize("order", ["exact", "heuristic"])
+    def test_the_corners_of_a_square_are_visited_along_three_sides(self, order):
+        square = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+        visited = order_points_shortest_noncrossing_path(square, path_order=order)
+        assert sorted(visited) == [0, 1, 2, 3]
+        assert (crossings(square[visited]), path_length(square[visited])) == (0, 3.0)
+
+    @pytest.mark.parametrize("seed", [0, 1, 2])
+    def test_exact_finds_the_shortest_of_all_orders(self, seed):
+        xy = np.random.default_rng(seed).normal(size=(30, 2))
+        rows = [int(r) for r in np.random.default_rng(seed).permutation(30)[:7]]
+        ordered = order_anchor_indices_for_direct_path(
+            particles_at(xy), rows, "x", "y", path_order="exact"
         )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.routes_analysis.generate_trajectory_volume_pngs",
-            make_fake_trajectory_volume_pngs("workflow-token"),
+        assert ordered == shortest_order(xy, rows)
+
+
+class TestPathOrderTies:
+    """A path and its reverse are equally long, but their sums can round differently
+    (by platform and NumPy version). The rounding must not choose the direction."""
+
+    def test_exact_path_starts_at_the_lower_particle_index(self):
+        # From 10 to 50 this path adds up to 2.4300000000000006, back to 2.43.
+        exp = particles_on_x_axis(
+            {
+                10: 0.0,
+                20: 0.03,
+                30: 1.1300000000000001,
+                40: 2.2300000000000004,
+                50: 2.4300000000000006,
+            }
         )
-
-        rows = [0, min(5, len(dashboard_experiment.z) - 1)]
-        rendered = flask_client_volumes_eligible.post(
-            "/api/trajectory_volumes",
-            json={**self._coords_body(rows), "render_backend": "chimerax"},
+        ordered = order_anchor_indices_for_direct_path(
+            exp, [40, 50, 20, 30, 10], "x", "y", path_order="exact"
         )
-        assert rendered.status_code == 200, rendered.get_data(as_text=True)[:400]
-        token = rendered.get_json()["volume_cache_id"]
-        assert token == "workflow-token"
-
-        saved = flask_client_volumes_eligible.post(
-            "/api/trajectory_save_volumes",
-            json={"volume_cache_id": token, "out_dir": str(tmp_path / "vols")},
+        assert ordered == [10, 20, 30, 40, 50]
+        # The page may send an ordered list back with the same visit order.
+        again = order_anchor_indices_for_direct_path(
+            exp, ordered, "x", "y", path_order="exact"
         )
-        # The stub caches no ``.mrc`` files, so saving reports a clean 400 rather
-        # than a traceback; either way the token must be understood, not rejected
-        # as missing.
-        assert saved.status_code in (200, 400)
-        body = saved.get_json()
-        assert "Missing volume_cache_id" not in (body.get("error") or "")
+        assert again == ordered
 
-    def test_an_unknown_cache_token_fails_cleanly_rather_than_erroring(
-        self, flask_client_volumes_eligible, tmp_path
-    ):
-        r = flask_client_volumes_eligible.post(
-            "/api/trajectory_save_volumes",
-            json={"volume_cache_id": "expired-token", "out_dir": str(tmp_path)},
+    @pytest.mark.parametrize("n", [6, 11])  # permutation search; Held-Karp
+    def test_exact_path_is_the_same_for_any_input_order(self, n):
+        rng = np.random.default_rng(n)
+        exp = particles_at(rng.normal(size=(40, 2)))
+        anchors = [int(a) for a in rng.choice(40, size=n, replace=False)]
+        ordered = order_anchor_indices_for_direct_path(
+            exp, anchors, "x", "y", path_order="exact"
         )
-        assert r.status_code == 400, "an expired token must not surface as a 500"
-        assert r.get_json().get("error")
-
-
-class TestTrajectoryAxisConsistency:
-    """All three axis-taking endpoints must accept and refuse the same pairs.
-
-    The page builds its axis menu from ``trajectory_plot_axis_columns``. Endpoint
-    defaults, coords, and random waypoints each re-validate, so a pair that one
-    accepts and another rejects strands the user mid-workflow.
-    """
-
-    @staticmethod
-    def _allowed(experiment: DashboardExperiment) -> list[str]:
-        return list(trajectory_plot_axis_columns(experiment))
-
-    @staticmethod
-    def _requests(client, xcol: str, ycol: str):
-        """The two endpoints that validate axes. Random waypoints treat them as
-        optional hints, which is checked separately below."""
-        yield "default_endpoints", client.get(
-            "/api/default_trajectory_endpoints", query_string={"x": xcol, "y": ycol}
-        )
-        yield "coords", client.post(
-            "/api/trajectory_coords",
-            json={
-                "anchor_indices": [0, 1],
-                "mode": "direct",
-                "x": xcol,
-                "y": ycol,
-                "n_points": 3,
-                "anchor_path_order": "preserve",
-            },
-        )
-
-    def test_every_advertised_axis_pair_is_accepted_everywhere(
-        self, flask_client_volumes_eligible, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        axes = self._allowed(dashboard_experiment)
-        assert len(axes) >= 2, "trajectory creator advertised too few axes"
-
-        for axis in axes:
-            partner = next(other for other in axes if other != axis)
-            for name, r in self._requests(flask_client_volumes_eligible, axis, partner):
-                assert r.status_code == 200, (
-                    f"{name} rejects advertised axis pair ({axis!r}, {partner!r}): "
-                    f"{r.get_data(as_text=True)[:200]}"
-                )
-
-    def test_columns_left_out_of_the_menu_are_refused_everywhere(
-        self, flask_client_volumes_eligible, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        allowed = set(self._allowed(dashboard_experiment))
-        excluded = [
-            str(c)
-            for c in dashboard_experiment.plot_df.columns
-            if str(c) not in allowed
-        ]
-        if not excluded:
-            pytest.skip("every plot column is a valid trajectory axis here")
-
-        axes = self._allowed(dashboard_experiment)
-        for name, r in self._requests(
-            flask_client_volumes_eligible, excluded[0], axes[0]
-        ):
+        assert ordered[0] < ordered[-1]
+        for seed in range(3):
+            shuffled = [
+                int(a) for a in np.random.default_rng(seed).permutation(anchors)
+            ]
             assert (
-                r.status_code == 400
-            ), f"{name} accepted {excluded[0]!r}, which the axis menu does not offer"
+                order_anchor_indices_for_direct_path(
+                    exp, shuffled, "x", "y", path_order="exact"
+                )
+                == ordered
+            )
 
-    def test_an_unknown_column_is_refused_everywhere(
-        self, flask_client_volumes_eligible, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        axes = self._allowed(dashboard_experiment)
-        for name, r in self._requests(
-            flask_client_volumes_eligible, "not_a_column", axes[0]
-        ):
-            assert r.status_code == 400, f"{name} accepted a nonexistent column"
-
-    def test_random_waypoints_return_coordinates_only_for_real_axes(
-        self, flask_client_volumes_eligible, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """``x``/``y`` are optional hints here: valid ones add ``xy``, junk is ignored.
-
-        Silently returning coordinates read from the wrong column would place random
-        waypoints somewhere the user never clicked.
-        """
-        axes = self._allowed(dashboard_experiment)
-        good = flask_client_volumes_eligible.post(
-            "/api/trajectory_random_indices",
-            json={"count": 3, "x": axes[0], "y": axes[1]},
+    def test_inexact_path_keeps_the_first_start_on_a_tie(self):
+        # From 50 (typed first) this path adds up to 2.500000000000001; from 10 (typed
+        # last), the same path backwards, to 2.5000000000000004.
+        exp = particles_on_x_axis(
+            {10: 0.0, 20: 0.2, 30: 1.3, 40: 2.4000000000000004, 50: 2.5000000000000004}
         )
-        assert good.status_code == 200
-        payload = good.get_json()
-        assert payload["indices"]
-        assert len(payload.get("xy") or []) == len(payload["indices"])
-
-        unknown = flask_client_volumes_eligible.post(
-            "/api/trajectory_random_indices",
-            json={"count": 3, "x": "not_a_column", "y": axes[1]},
+        ordered = order_anchor_indices_for_direct_path(
+            exp, [50, 30, 20, 40, 10], "x", "y", path_order="heuristic"
         )
-        assert unknown.status_code == 200
-        assert not unknown.get_json().get(
-            "xy"
-        ), "coordinates were returned for a column that does not exist"
-
-
-class TestTrajectoryVolumeJobPolling:
-    """The browser polls these two endpoints throughout every volume generation.
-
-    Both were entirely untested. They deliberately answer 200 with ``ok: false`` for
-    an unknown token so that polling either side of a job's lifetime does not fill the
-    console with errors, which is a contract worth pinning down.
-    """
-
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "/api/trajectory_volumes_decode_progress",
-            "/api/trajectory_volumes_partial",
-        ],
-    )
-    def test_missing_job_id_is_a_client_error(
-        self, flask_client_volumes_eligible, path: str
-    ) -> None:
-        r = flask_client_volumes_eligible.get(path)
-        assert r.status_code == 400
-        assert "job_id" in (r.get_json().get("error") or "").lower()
-
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "/api/trajectory_volumes_decode_progress",
-            "/api/trajectory_volumes_partial",
-        ],
-    )
-    def test_unknown_job_answers_ok_false_rather_than_an_error_status(
-        self, flask_client_volumes_eligible, path: str
-    ) -> None:
-        r = flask_client_volumes_eligible.get(path, query_string={"job_id": "expired"})
-        assert r.status_code == 200, "polling must not surface as an HTTP error"
-        payload = r.get_json()
-        assert payload["ok"] is False
-        assert payload.get("error")
-
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "/api/trajectory_volumes_decode_progress",
-            "/api/trajectory_volumes_partial",
-        ],
-    )
-    def test_blank_job_id_is_treated_as_missing(
-        self, flask_client_volumes_eligible, path: str
-    ) -> None:
-        r = flask_client_volumes_eligible.get(path, query_string={"job_id": "   "})
-        assert r.status_code == 400
-
-    def test_a_registered_job_reports_progress_until_it_is_unregistered(
-        self, flask_client_volumes_eligible
-    ) -> None:
-        """Register a job the way a decode does, then poll it as the browser would."""
-        from cryodrgn.dashboard.particle_explorer import (
-            volume_job_progress_register,
-            volume_job_progress_set_done,
-            volume_job_progress_unregister,
-        )
-
-        token = "test-decode-job"
-        volume_job_progress_register(token, 4, 2, "decode")
-        try:
-            first = flask_client_volumes_eligible.get(
-                "/api/trajectory_volumes_decode_progress",
-                query_string={"job_id": token},
-            ).get_json()
-            assert first["ok"] is True
-            assert first.get("total") == 4
-
-            volume_job_progress_set_done(token, 3)
-            second = flask_client_volumes_eligible.get(
-                "/api/trajectory_volumes_decode_progress",
-                query_string={"job_id": token},
-            ).get_json()
-            assert second["ok"] is True
-            assert second.get("decode_done", second.get("done")) >= first.get(
-                "decode_done", first.get("done", 0)
-            ), "progress must not go backwards while a job runs"
-        finally:
-            volume_job_progress_unregister(token)
-
-        after = flask_client_volumes_eligible.get(
-            "/api/trajectory_volumes_decode_progress", query_string={"job_id": token}
-        ).get_json()
-        assert after["ok"] is False, "an unregistered job must stop reporting progress"
+        assert ordered == [50, 40, 30, 20, 10]

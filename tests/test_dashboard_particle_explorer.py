@@ -1,1205 +1,162 @@
-"""Particle explorer interface, image preload, and particle preview tests."""
+"""The particle explorer: picking particles on the scatter, colouring them, seeing them.
+
+Journeys drive ``/explorer`` in a browser through ``tests/dashboard_pages/explorer.py``
+and compare what the page shows with what the run's own files say. Server replies ask
+the explorer's routes for what the page asks them. Tables pin the order of tilt images
+and which particles get a thumbnail. See ``tests/DASHBOARD_TESTS.md``.
+
+The journeys use two runs made from the trained fixture: one "trained" on 100 of 200
+particles, so that the row of a particle in the plot is not its index in the dataset,
+and a tilt-series ab initio run with three tilt images per particle.
+"""
 
 from __future__ import annotations
 
 import base64
-import json
+import io
 import os
 import pickle
-import re
 import shutil
-import tempfile
-import time
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import yaml
+from matplotlib.path import Path as Outline
 
 from cryodrgn.dashboard import app as dash_app
-from cryodrgn.dashboard.context import (
-    PRELOAD_CACHE,
-    EXPERIMENT_STORE,
-    clear_experiment_caches,
-)
+from cryodrgn.dashboard.context import PRELOAD_CACHE
 from cryodrgn.dashboard.data import (
     TILT_ABINIT_NO_EXPORT_MSG,
     TILT_ABINIT_NO_IMAGES_MSG,
-    DashboardExperiment,
-    is_tilt_series_abinit,
     list_z_epochs,
     load_experiment,
-    particle_image_array,
 )
-from cryodrgn.dashboard.particle_explorer import (
-    _chimerax_render_cmds,
-    _coerce_z_decode_matrix,
-    _config_yaml_path,
-    _decode_z_values_to_vol_paths,
-    _is_drgnai_config,
-    _mpl_retrim_png,
-    _register_vol_mrc_cache,
-    _sorted_vol_mrc_paths,
-    _VOL_CACHE_LOCK,
-    _VOL_MRC_CACHE,
-    chimerax_view_matrix_camera_arg,
-    explorer_volumes_eligible,
-    format_chimerax_view_matrix_display,
-    generate_montage_volume_pngs,
-    generate_trajectory_volume_pngs,
-    montage_cell_label,
-    save_cached_volumes_to_dir,
-    torch_cuda_available,
-    volume_cell_gif_from_cache,
-)
-from tests.conftest import (
-    explorer_scatter_rows,
-    _monkeypatch_explorer_volumes_eligible,
-)
+from cryodrgn.dashboard.particle_explorer import montage_cell_label
 from cryodrgn.dashboard.preload import (
-    DEFAULT_PRELOAD_IMAGE_LIMIT,
-    _hybrid_random_knn_spaced_local_indices,
-    _preload_cache_time_estimate_bounds,
-    encode_particle_batch,
-    explorer_cache_size_power10_step,
+    MAX_PRELOAD_IMAGES_PER_HTTP_RESPONSE,
+    _grid_spaced_outlier_pick,
     explorer_initial_preload_image_limit,
-    format_preload_cache_time_hint,
-    load_plot_df_rows_from_plot_inds_file,
-    montage_bytes,
     particle_thumbnail_b64_from_row,
-    sample_plot_df_rows_for_preload,
 )
+from cryodrgn.dashboard.tilt_images import build_tilt_by_particle, lowest_dose_order
+from tests.conftest import (
+    dashboard_linked_run,
+    DATA_DIR,
+    _patch_explorer_volumes_eligible,
+    dashboard_live_server,
+    decode_plotly_figure,
+    skip_or_fail_without_webgl,
+)
+from tests.dashboard_browser_support import HeldReplies
+from tests.dashboard_pages.explorer import ExplorerPage
 
 pytestmark = pytest.mark.dashboard
 
-
-class TestChimeraxRenderCmds:
-    """Pure-function sanity checks for the extracted ChimeraX helper."""
-
-    def test_cycle_fit_emits_view_pad_before_save(self) -> None:
-        cmds = _chimerax_render_cmds(
-            "/tmp/x.mrc",
-            "/tmp/x.png",
-            100,
-            vol_name="vol000",
-            turn_y=None,
-            fit_volume_in_view=True,
-        )
-        pad_idx = next(i for i, c in enumerate(cmds) if c.startswith("view #1 pad"))
-        save_idx = next(i for i, c in enumerate(cmds) if c.startswith("save "))
-        assert pad_idx < save_idx
-
-    def test_static_view_has_no_turn(self) -> None:
-        cmds = _chimerax_render_cmds(
-            "/tmp/x.mrc", "/tmp/x.png", 100, vol_name="vol000", turn_y=None
-        )
-        assert not any(c.startswith("turn ") for c in cmds)
-        assert cmds[0].startswith("open ")
-        assert cmds[-1] == "exit"
-        assert any("save " in c for c in cmds)
-        assert any("view #1 orient" in c for c in cmds)
-        assert any("volume #1 sdLevel 2" in c for c in cmds)
-        assert "surface dust all size 10" in cmds
-        assert "lighting soft" in cmds
-
-    def test_volume_level_override(self) -> None:
-        cmds = _chimerax_render_cmds(
-            "/tmp/x.mrc",
-            "/tmp/x.png",
-            100,
-            vol_name="vol000",
-            turn_y=None,
-            volume_level=0.42,
-        )
-        assert any("volume #1 level 0.42" in c for c in cmds)
-        assert not any("sdLevel" in c for c in cmds)
-
-    def test_rotated_view_injects_turn(self) -> None:
-        cmds = _chimerax_render_cmds(
-            "/tmp/x.mrc", "/tmp/x.png", 100, vol_name="vol000", turn_y=45.0
-        )
-        assert any("turn y 45.0" in c for c in cmds)
-        assert any(c.strip() == "volume center #1" for c in cmds)
-
-    def test_chimerax_volume_color_spec_normalizes_hex(self) -> None:
-        from cryodrgn.dashboard.particle_explorer import chimerax_volume_color_spec
-
-        assert chimerax_volume_color_spec("#ff5500") == "#ff5500"
-        assert chimerax_volume_color_spec("ff5500") == "#ff5500"
-        assert chimerax_volume_color_spec("cornflowerblue") == "cornflowerblue"
-
-    def test_paths_with_spaces_are_quoted(self) -> None:
-        cmds = _chimerax_render_cmds(
-            "/with space/x.mrc",
-            "/out dir/y.png",
-            100,
-            vol_name="vol000",
-            turn_y=None,
-        )
-        # shlex.quote wraps paths with spaces in single quotes.
-        assert any("'/with space/x.mrc'" in c for c in cmds)
-        assert any("'/out dir/y.png'" in c for c in cmds)
-
-    def test_volume_color_override(self) -> None:
-        cmds = _chimerax_render_cmds(
-            "/tmp/x.mrc",
-            "/tmp/x.png",
-            100,
-            vol_name="vol000",
-            turn_y=None,
-            volume_color="#ff5500",
-        )
-        assert any("volume color #ff5500" in c for c in cmds)
-
-    def test_view_matrix_camera_arg_parses_display_text(self) -> None:
-        text = "camera 1,0,0,0, 0,1,0,0, 0,0,1,0"
-        arg = chimerax_view_matrix_camera_arg(text)
-        assert arg == "1,0,0,0,0,1,0,0,0,0,1,0"
-        assert format_chimerax_view_matrix_display(arg) == "camera " + arg
-
-    def test_view_matrix_camera_arg_rejects_short_input(self) -> None:
-        with pytest.raises(ValueError, match="12 numbers"):
-            chimerax_view_matrix_camera_arg("camera 1,2,3")
-
-    def test_view_matrix_camera_overrides_turns_in_cmds(self) -> None:
-        cmds = _chimerax_render_cmds(
-            "/tmp/x.mrc",
-            "/tmp/x.png",
-            100,
-            vol_name="vol000",
-            turn_y=None,
-            view_turns=[("x", 90.0)],
-            view_matrix_camera="1,0,0,0,0,1,0,0,0,0,1,0",
-        )
-        assert any("view matrix camera 1,0,0,0,0,1,0,0,0,0,1,0" in c for c in cmds)
-        assert not any(c.startswith("turn x") for c in cmds)
-        assert not any("view #1 orient" in c for c in cmds)
-
-    def test_vector_axis_turn_emits_single_turn_cmd(self) -> None:
-        cmds = _chimerax_render_cmds(
-            "/tmp/x.mrc",
-            "/tmp/x.png",
-            100,
-            vol_name="vol000",
-            turn_y=None,
-            view_turns=[("0.4,0.8,0.4472", 27.0)],
-        )
-        assert any("view #1 orient" in c for c in cmds)
-        turn_cmds = [c for c in cmds if c.startswith("turn ")]
-        assert len(turn_cmds) == 1, turn_cmds
-        # Axis is renormalised to a unit vector and kept as a comma-separated triple.
-        assert turn_cmds[0].startswith("turn ")
-        axis = turn_cmds[0].split()[1]
-        comps = [float(v) for v in axis.split(",")]
-        assert len(comps) == 3
-        assert abs(sum(c * c for c in comps) - 1.0) < 1e-4
-
-
-class TestPreloadTimeHints:
-    @pytest.mark.parametrize("cpus", [1, 64])
-    def test_bounds_are_ordered_and_positive(self, cpus: int) -> None:
-        lo, hi = _preload_cache_time_estimate_bounds(cpus)
-        assert 0 < lo <= hi
-        assert hi >= 18
-
-    def test_format_singular_core(self) -> None:
-        s = format_preload_cache_time_hint(1)
-        assert s.endswith("1 core")
-
-    def test_format_plural_cores_embeds_cpus(self) -> None:
-        s = format_preload_cache_time_hint(8)
-        assert s.endswith("8 cores")
-        assert s.startswith("~")
-
-
-class TestHybridRandomKnnSpacedPreload:
-    def test_count_is_bounded_and_unique(self) -> None:
-        rng = np.random.default_rng(123)
-        coords = rng.normal(size=(500, 2))
-        total_k = 200
-        picks = _hybrid_random_knn_spaced_local_indices(coords, rng, total_k)
-        assert len(picks) <= total_k
-        assert len(picks) == len(set(picks))
-        assert all(0 <= i < 500 for i in picks)
-
-    def test_empty_coords_returns_empty(self) -> None:
-        rng = np.random.default_rng(0)
-        assert (
-            _hybrid_random_knn_spaced_local_indices(np.zeros((0, 2)), rng, total_k=10)
-            == set()
-        )
-
-    def test_grid_spacing_takes_one_per_bin_first(
-        self,
-    ) -> None:
-        from cryodrgn.dashboard.preload import _grid_spaced_outlier_pick
-
-        coords = np.array(
-            [
-                [0.0, 0.0],
-                [1.0, 0.0],
-                [0.0, 1.0],
-                [1.0, 1.0],
-                [0.5, 0.5],
-            ],
-            dtype=np.float64,
-        )
-        order = np.array([4, 0, 1, 2, 3])
-        picks = _grid_spaced_outlier_pick(
-            coords, order, want=4, exclude=set(), n_bins=2
-        )
-        assert picks[0] == 4
-        assert len(picks) == 4
-        assert len(set(picks)) == 4
-
-
-class TestExplorerCacheSizePower10Step:
-    def test_largest_power_of_ten_at_most_five_percent(self) -> None:
-        assert explorer_cache_size_power10_step(0) == 1
-        assert explorer_cache_size_power10_step(100) == 1
-        assert explorer_cache_size_power10_step(1000) == 10
-        assert explorer_cache_size_power10_step(10_000) == 100
-        assert explorer_cache_size_power10_step(50_000) == 1000
-        assert explorer_cache_size_power10_step(100_000) == 1000
-
-
-class TestExplorerInitialPreloadLimit:
-    def test_zero_points(self) -> None:
-        assert explorer_initial_preload_image_limit(0) == 1
-
-    def test_default_matches_step_capped_by_plotted_count(self) -> None:
-        assert explorer_initial_preload_image_limit(100) == 1
-        assert explorer_initial_preload_image_limit(1000) == 10
-        assert explorer_initial_preload_image_limit(49_999) == 1000
-        assert explorer_initial_preload_image_limit(50_000) == 1000
-        assert explorer_initial_preload_image_limit(50_001) == 1000
-        assert explorer_initial_preload_image_limit(100_000) == 1000
-
-    def test_small_plotted_count(self) -> None:
-        assert explorer_initial_preload_image_limit(5) == 1
-
-
-class TestSamplePlotDfRowsForPreload:
-    def test_default_limit_is_1000(self) -> None:
-        assert DEFAULT_PRELOAD_IMAGE_LIMIT == 1000
-
-    def test_restrict_rows_returns_subset(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        restrict = [0, 1, 2, 3, 4]
-        rows, ds = sample_plot_df_rows_for_preload(
-            dashboard_experiment, "UMAP1", "UMAP2", restrict_to_rows=restrict
-        )
-        assert set(rows).issubset(set(restrict))
-        assert len(rows) == len(ds)
-
-    def test_empty_restrict_returns_empty(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        rows, ds = sample_plot_df_rows_for_preload(
-            dashboard_experiment, "UMAP1", "UMAP2", restrict_to_rows=[]
-        )
-        assert rows == [] and ds == []
-
-    def test_max_images_limits_sample_size(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        rows, ds = sample_plot_df_rows_for_preload(
-            dashboard_experiment, "UMAP1", "UMAP2", max_images=2
-        )
-        assert len(rows) <= 2
-        assert len(ds) == len(rows)
-
-    def test_exclude_rows_are_not_resampled(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        rows, _ = sample_plot_df_rows_for_preload(
-            dashboard_experiment,
-            "UMAP1",
-            "UMAP2",
-            restrict_to_rows=[0, 1, 2, 3, 4],
-            exclude_rows=[0, 1, 2],
-        )
-        assert rows
-        assert set(rows).isdisjoint({0, 1, 2})
-
-
-class TestMontageBytes:
-    def test_empty_returns_hint_png(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        png = montage_bytes(dashboard_experiment, [])
-        assert png[:8] == b"\x89PNG\r\n\x1a\n"
-
-    def test_rows_returns_png(self, dashboard_experiment: DashboardExperiment) -> None:
-        png = montage_bytes(dashboard_experiment, [0, 1, 2, 3])
-        assert png[:8] == b"\x89PNG\r\n\x1a\n"
-        assert len(png) > 1000  # not a trivial image
-
-    def test_too_many_rows_are_capped(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        n = dashboard_experiment.z.shape[0]
-        png_capped = montage_bytes(dashboard_experiment, list(range(min(n, 50))))
-        assert png_capped[:8] == b"\x89PNG\r\n\x1a\n"
-
-
-class TestParticleThumbnailB64FromRow:
-    def test_returns_base64_jpeg(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        b64 = particle_thumbnail_b64_from_row(dashboard_experiment, 0, max_side=48)
-        assert isinstance(b64, str) and len(b64) > 0
-        raw = base64.standard_b64decode(b64)
-        # JPEG magic (SOI marker).
-        assert raw[:3] == b"\xff\xd8\xff"
-
-
-class TestEncodeParticleBatch:
-    def test_matches_request_count(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        e = dashboard_experiment
-        global_idx = [int(e.all_indices[i]) for i in (0, 1, 2)]
-        jpegs = encode_particle_batch(e.particles_path, e.datadir, global_idx, 48)
-        assert len(jpegs) == 3
-        for b64 in jpegs:
-            raw = base64.standard_b64decode(b64)
-            assert raw[:3] == b"\xff\xd8\xff"
-
-
-class TestLoadPlotDfRowsFromPlotIndsFile:
-    def test_empty_path_returns_empty(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        assert load_plot_df_rows_from_plot_inds_file(dashboard_experiment, "") == []
-        assert load_plot_df_rows_from_plot_inds_file(dashboard_experiment, None) == []
-
-    def test_missing_file_returns_empty(
-        self, dashboard_experiment: DashboardExperiment, tmp_path
-    ) -> None:
-        assert (
-            load_plot_df_rows_from_plot_inds_file(
-                dashboard_experiment, str(tmp_path / "no_such.pkl")
-            )
-            == []
-        )
-
-    def test_roundtrip_via_pickle(
-        self, dashboard_experiment: DashboardExperiment, tmp_path
-    ) -> None:
-        e = dashboard_experiment
-        wanted_ds = np.asarray(e.all_indices[[2, 4, 6]], dtype=int)
-        pkl = tmp_path / "plot_inds.pkl"
-        with open(pkl, "wb") as fh:
-            pickle.dump(wanted_ds, fh)
-        rows = load_plot_df_rows_from_plot_inds_file(e, str(pkl))
-        assert sorted(rows) == [2, 4, 6]
-
-
-class TestIsDrgnaiConfig:
-    def test_recognises_drgnai(self) -> None:
-        assert _is_drgnai_config({"data_norm_mean": 0.0, "data_norm_std": 1.0})
-
-    def test_classic_config_is_false(self) -> None:
-        assert not _is_drgnai_config({"cmd": ["cryodrgn", "train_vae"]})
-
-
-class TestConfigYamlPath:
-    def test_returns_yaml_when_present(self, dashboard_workdir: str) -> None:
-        assert _config_yaml_path(dashboard_workdir).endswith("config.yaml")
-
-    def test_falls_back_to_pkl(self, tmp_path) -> None:
-        (tmp_path / "config.pkl").write_bytes(b"\x00")
-        assert _config_yaml_path(str(tmp_path)).endswith("config.pkl")
-
-    def test_missing_raises(self, tmp_path) -> None:
-        with pytest.raises(FileNotFoundError):
-            _config_yaml_path(str(tmp_path))
-
-
-class TestSortedVolMrcPaths:
-    def test_sorts_by_index_and_caps_count(self, tmp_path) -> None:
-        for i in [10, 2, 5, 7]:
-            (tmp_path / f"vol_{i:03d}.mrc").write_bytes(b"\x00")
-        out = _sorted_vol_mrc_paths(str(tmp_path), 3)
-        assert [os.path.basename(p) for p in out] == [
-            "vol_002.mrc",
-            "vol_005.mrc",
-            "vol_007.mrc",
-        ]
-
-    def test_insufficient_volumes_raises(self, tmp_path) -> None:
-        (tmp_path / "vol_001.mrc").write_bytes(b"\x00")
-        with pytest.raises(RuntimeError, match="Expected 5 volumes"):
-            _sorted_vol_mrc_paths(str(tmp_path), 5)
-
-
-class TestExplorerVolumesEligible:
-    def test_false_without_weights(
-        self, dashboard_experiment: DashboardExperiment, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.torch_cuda_available", lambda: True
-        )
-        weight_path = os.path.join(
-            dashboard_experiment.workdir, f"weights.{dashboard_experiment.epoch}.pkl"
-        )
-        orig_isfile = os.path.isfile
-
-        def fake_isfile(path: str) -> bool:
-            if os.path.abspath(path) == os.path.abspath(weight_path):
-                return False
-            return orig_isfile(path)
-
-        monkeypatch.setattr("os.path.isfile", fake_isfile)
-        assert not explorer_volumes_eligible(dashboard_experiment)
-
-    def test_true_with_weights_and_cuda(
-        self,
-        dashboard_experiment: DashboardExperiment,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path,
-    ) -> None:
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.torch_cuda_available", lambda: True
-        )
-        weight = os.path.join(
-            dashboard_experiment.workdir, f"weights.{dashboard_experiment.epoch}.pkl"
-        )
-        created = False
-        if not os.path.exists(weight):
-            with open(weight, "wb") as fh:
-                fh.write(b"stub")
-            created = True
-        try:
-            assert explorer_volumes_eligible(dashboard_experiment)
-        finally:
-            if created:
-                os.remove(weight)
-
-    def test_false_without_cuda(
-        self, dashboard_experiment: DashboardExperiment, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.torch_cuda_available", lambda: False
-        )
-        assert not explorer_volumes_eligible(dashboard_experiment)
-
-
-class TestMontageCellLabel:
-    def test_matches_particle_explorer_linear_scheme(self) -> None:
-        assert montage_cell_label(0) == "A"
-        assert montage_cell_label(22) == "Z"
-        assert montage_cell_label(23) == "AA"
-        assert montage_cell_label(24) == "AB"
-
-    def test_rejects_negative_index(self) -> None:
-        with pytest.raises(ValueError, match="non-negative"):
-            montage_cell_label(-1)
-
-
-class TestTorchCudaAvailable:
-    def test_import_error_returns_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import builtins
-
-        real_import = builtins.__import__
-
-        def _fake_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "torch":
-                raise ImportError("no torch")
-            return real_import(name, globals, locals, fromlist, level)
-
-        monkeypatch.setattr(builtins, "__import__", _fake_import)
-        assert torch_cuda_available() is False
-
-
-class TestExplorerVolumesEligibleExtra:
-    def test_false_when_tilt_enc_mode(
-        self, dashboard_experiment: DashboardExperiment, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from dataclasses import replace
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.torch_cuda_available", lambda: True
-        )
-        exp = replace(dashboard_experiment, enc_mode="tilt")
-        assert not explorer_volumes_eligible(exp)
-
-
-@pytest.fixture(autouse=True)
-def _clear_particle_explorer_vol_cache() -> None:
-    from cryodrgn.dashboard.particle_explorer import _vol_cache_evict_unlocked
-
-    with _VOL_CACHE_LOCK:
-        for tok in list(_VOL_MRC_CACHE):
-            _vol_cache_evict_unlocked(tok)
-    yield
-    with _VOL_CACHE_LOCK:
-        for tok in list(_VOL_MRC_CACHE):
-            _vol_cache_evict_unlocked(tok)
-
-
-class TestVolumeCaches:
-    """Direct coverage for ``cryodrgn.dashboard.volume_caches`` (no Flask)."""
-
-    def test_mrc_cache_ttl_evicts_and_removes_dir(self, tmp_path: Path) -> None:
-        from cryodrgn.dashboard.volume_caches import VolumeMrcCache
-
-        cache = VolumeMrcCache(max_entries=8, ttl_s=0.01)
-        mrc_dir = tmp_path / "vols"
-        mrc_dir.mkdir()
-        vol = mrc_dir / "vol_001.mrc"
-        vol.write_bytes(b"\x00")
-        token = cache.register(str(mrc_dir), [str(vol)], (0,))
-        assert cache.get_meta(token) is not None
-        import time
-
-        time.sleep(0.02)
-        assert cache.get_meta(token) is None
-        assert not mrc_dir.exists()
-
-    def test_mrc_cache_max_entries_evicts_oldest_dir(self, tmp_path: Path) -> None:
-        from cryodrgn.dashboard.volume_caches import VolumeMrcCache
-
-        cache = VolumeMrcCache(max_entries=2, ttl_s=3600.0)
-        tokens: list[str] = []
-        dirs: list[Path] = []
-        for i in range(3):
-            d = tmp_path / f"mrc_{i}"
-            d.mkdir()
-            p = d / "vol_001.mrc"
-            p.write_bytes(b"\x00")
-            dirs.append(d)
-            tokens.append(cache.register(str(d), [str(p)], (i,)))
-        assert len(cache.entries) == 2
-        assert tokens[0] not in cache.entries
-        assert not dirs[0].exists()
-        assert dirs[1].exists() and dirs[2].exists()
-
-    def test_mrc_cache_evict_unlocked_removes_dir(self, tmp_path: Path) -> None:
-        from cryodrgn.dashboard.volume_caches import VolumeMrcCache
-
-        cache = VolumeMrcCache()
-        mrc_dir = tmp_path / "gone"
-        mrc_dir.mkdir()
-        vol = mrc_dir / "vol_001.mrc"
-        vol.write_bytes(b"\x00")
-        token = cache.register(str(mrc_dir), [str(vol)], (0,))
-        with cache.lock:
-            cache.evict_unlocked(token)
-        assert token not in cache.entries
-        assert not mrc_dir.exists()
-
-    def test_job_store_progress_snapshot_and_ttl(self) -> None:
-        from cryodrgn.dashboard.volume_caches import VolumeJobStore
-
-        store = VolumeJobStore(progress_ttl_s=0.01, partial_ttl_s=0.01)
-        store.progress_register("tok", total=10, workers=2, phase="decode")
-        store.progress_set_done("tok", 4)
-        snap = store.progress_snapshot("tok")
-        assert snap is not None
-        assert snap["done"] == 4
-        assert snap["total"] == 10
-        assert snap["n_gpus"] == 2
-        import time
-
-        time.sleep(0.02)
-        assert store.progress_snapshot("tok") is None
-
-    def test_volume_generation_token_reuse_via_register(
-        self,
-        dashboard_experiment: DashboardExperiment,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Two montage generations register distinct tokens; epoch switch clears experiments."""
-
-        def _fake_decode(
-            exp: DashboardExperiment, z_values: np.ndarray, mrc_dir: str
-        ) -> list[str]:
-            os.makedirs(mrc_dir, exist_ok=True)
-            paths: list[str] = []
-            for i in range(len(z_values)):
-                p = os.path.join(mrc_dir, f"vol_{i + 1:03d}.mrc")
-                Path(p).write_bytes(b"\x00")
-                paths.append(p)
-            return paths
-
-        def _fake_pngs(tasks, chimerax_cpus=1):
-            from PIL import Image
-
-            paths = []
-            for _idx, _mrc, png, _dpi in tasks:
-                Image.new("RGB", (4, 4), color=(9, 8, 7)).save(png)
-                paths.append(png)
-            return paths
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer._decode_z_values_to_vol_paths",
-            _fake_decode,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.render_static_pngs_parallel",
-            _fake_pngs,
-        )
-        _pngs1, tok1 = generate_montage_volume_pngs(
-            dashboard_experiment, [0], chimerax_cpus=1
-        )
-        _pngs2, tok2 = generate_montage_volume_pngs(
-            dashboard_experiment, [1], chimerax_cpus=1
-        )
-        assert tok1 != tok2
-        assert tok1 in _VOL_MRC_CACHE and tok2 in _VOL_MRC_CACHE
-
-        EXPERIMENT_STORE.clear_all()
-        EXPERIMENT_STORE.get_experiment(
-            dashboard_experiment.workdir, dashboard_experiment.epoch, -1
-        )
-        assert EXPERIMENT_STORE.experiments
-        clear_experiment_caches()
-        assert not EXPERIMENT_STORE.experiments
-        # Volume MRC tokens are process-local and intentionally survive epoch cache clears.
-        assert tok1 in _VOL_MRC_CACHE
-
-
-class TestParticleExplorerVolumeCache:
-    def test_generate_montage_and_gif_from_cache(
-        self,
-        dashboard_experiment: DashboardExperiment,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        def _fake_decode(
-            exp: DashboardExperiment, z_values: np.ndarray, mrc_dir: str
-        ) -> list[str]:
-            os.makedirs(mrc_dir, exist_ok=True)
-            paths: list[str] = []
-            for i in range(len(z_values)):
-                p = os.path.join(mrc_dir, f"vol_{i + 1:03d}.mrc")
-                Path(p).write_bytes(b"\x00")
-                paths.append(p)
-            return paths
-
-        def _fake_pngs(tasks, chimerax_cpus=1):
-            from PIL import Image
-
-            paths = []
-            for _idx, _mrc, png, _dpi in tasks:
-                Image.new("RGB", (6, 6), color=(1, 2, 3)).save(png)
-                paths.append(png)
-            return paths
-
-        def _fake_gif(mrc_path: str, out_gif: str, **kwargs) -> None:
-            Path(out_gif).write_bytes(b"GIF89a")
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer._decode_z_values_to_vol_paths",
-            _fake_decode,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.render_static_pngs_parallel",
-            _fake_pngs,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.render_rotating_gif",
-            _fake_gif,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.cx.render_rotating_gif",
-            _fake_gif,
-        )
-        pngs, token = generate_montage_volume_pngs(
-            dashboard_experiment, [0, 1], chimerax_cpus=2
-        )
-        assert len(pngs) == 2
-        assert pngs[0][:8] == b"\x89PNG\r\n\x1a\n"
-        gif = volume_cell_gif_from_cache(
-            token, 0, rows_expected=(0, 1), gif_frames=6, chimerax_cpus=2
-        )
-        assert gif.startswith(b"GIF89a")
-
-    def test_save_cached_volumes_to_dir(
-        self,
-        dashboard_experiment: DashboardExperiment,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        mrc_dir = tmp_path / "mrcs"
-        mrc_dir.mkdir()
-        vols = [mrc_dir / "vol_001.mrc", mrc_dir / "vol_002.mrc"]
-        for p in vols:
-            p.write_bytes(b"\x00")
-        token = _register_vol_mrc_cache(str(mrc_dir), [str(p) for p in vols], (0, 1))
-        out = tmp_path / "saved"
-        saved = save_cached_volumes_to_dir(token, str(out), filename_prefix="cell")
-        assert len(saved) == 2
-        assert all(os.path.isfile(p) for p in saved)
-        assert saved[0].endswith("cell_001.mrc")
-
-    def test_volume_cache_validation_errors(self, tmp_path: Path) -> None:
-        mrc_dir = tmp_path / "one"
-        mrc_dir.mkdir()
-        vol = mrc_dir / "vol_001.mrc"
-        vol.write_bytes(b"\x00")
-        token = _register_vol_mrc_cache(str(mrc_dir), [str(vol)], (0,))
-        with pytest.raises(ValueError, match="Unknown or expired"):
-            volume_cell_gif_from_cache("bad-token", 0, rows_expected=(0,))
-        with pytest.raises(ValueError, match="do not match"):
-            volume_cell_gif_from_cache(token, 0, rows_expected=(1,))
-        with pytest.raises(ValueError, match="out of range"):
-            volume_cell_gif_from_cache(token, 3, rows_expected=(0,))
-        with pytest.raises(ValueError, match="Choose an output folder"):
-            save_cached_volumes_to_dir(token, "")
-
-    def test_cache_expiry_evicts_entry(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        mrc_dir = tmp_path / "mrcs"
-        mrc_dir.mkdir()
-        vol = mrc_dir / "vol_001.mrc"
-        vol.write_bytes(b"\x00")
-        token = _register_vol_mrc_cache(str(mrc_dir), [str(vol)], (0,))
-        with _VOL_CACHE_LOCK:
-            _VOL_MRC_CACHE[token]["t0"] = 0.0
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.time.monotonic",
-            lambda: 8000.0,
-        )
-        with pytest.raises(ValueError, match="expired"):
-            volume_cell_gif_from_cache(token, 0, rows_expected=(0,))
-
-    def test_cache_prunes_when_max_entries_exceeded(self, tmp_path: Path) -> None:
-        from cryodrgn.dashboard.particle_explorer import _VOL_CACHE_MAX_ENTRIES
-
-        tokens: list[str] = []
-        for i in range(_VOL_CACHE_MAX_ENTRIES + 1):
-            d = tmp_path / f"mrc_{i}"
-            d.mkdir()
-            p = d / "vol_001.mrc"
-            p.write_bytes(b"\x00")
-            tokens.append(_register_vol_mrc_cache(str(d), [str(p)], (i,)))
-        assert len(_VOL_MRC_CACHE) <= _VOL_CACHE_MAX_ENTRIES
-        assert tokens[0] not in _VOL_MRC_CACHE
-
-
-class TestParticleExplorerVolumeGeneration:
-    def test_generate_trajectory_volume_pngs_mocked(
-        self,
-        dashboard_experiment: DashboardExperiment,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        zdim = dashboard_experiment.z.shape[1]
-        z_traj = dashboard_experiment.z[:3]
-
-        def _fake_decode(
-            exp: DashboardExperiment,
-            z_values: np.ndarray,
-            mrc_dir: str,
-            *,
-            progress_token: str | None = None,
-        ) -> list[str]:
-            os.makedirs(mrc_dir, exist_ok=True)
-            paths: list[str] = []
-            for i in range(len(z_values)):
-                p = os.path.join(mrc_dir, f"vol_{i + 1:03d}.mrc")
-                Path(p).write_bytes(b"\x00")
-                paths.append(p)
-            return paths
-
-        def _fake_cycle(views, chimerax_cpus=1):
-            from PIL import Image
-
-            paths = []
-            for view in views:
-                Image.new("RGB", (4, 4)).save(view.out_png)
-                paths.append(view.out_png)
-            return (
-                paths,
-                "camera matrix" if views and views[0].report_view_matrix else None,
-            )
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer._decode_z_values_to_vol_paths",
-            _fake_decode,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.render_landscape_cycle_static_views",
-            _fake_cycle,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.chimerax_animation.resolve_chimerax_volume_level",
-            lambda _path, level=None: 0.5 if level is None else float(level),
-        )
-        pngs, token = generate_trajectory_volume_pngs(
-            dashboard_experiment, z_traj, chimerax_cpus=2, pipeline=False
-        )
-        assert len(pngs) == 3
-        assert token
-        seen_colors: list[str | None] = []
-
-        def _fake_cycle_colors(views, chimerax_cpus=1):
-            from PIL import Image
-
-            paths = []
-            for view in views:
-                seen_colors.append(view.volume_color)
-                Image.new("RGB", (4, 4)).save(view.out_png)
-                paths.append(view.out_png)
-            return (
-                paths,
-                "camera matrix" if views and views[0].report_view_matrix else None,
-            )
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.render_landscape_cycle_static_views",
-            _fake_cycle_colors,
-        )
-        pngs_colored, _tok = generate_trajectory_volume_pngs(
-            dashboard_experiment,
-            z_traj,
-            chimerax_cpus=2,
-            volume_colors=["#ff0000", None, "#00ff00"],
-            pipeline=False,
-        )
-        assert len(pngs_colored) == 3
-        assert seen_colors == ["#ff0000", None, "#00ff00"]
-        pngs2, _vm = generate_trajectory_volume_pngs(
-            dashboard_experiment,
-            z_traj,
-            chimerax_cpus=4,
-            view_turns=[("y", 15.0)],
-            pipeline=False,
-        )
-        assert len(pngs2) == 3
-        with pytest.raises(ValueError, match="must be"):
-            generate_trajectory_volume_pngs(
-                dashboard_experiment, np.zeros((2, zdim + 1))
-            )
-
-    def test_pipelined_decode_and_chimerax_pngs_completes(
-        self,
-        dashboard_experiment: DashboardExperiment,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from cryodrgn.dashboard.particle_explorer import (
-            _pipelined_decode_and_chimerax_pngs,
-            volume_job_partial_register,
-            volume_job_partial_snapshot,
-            volume_job_progress_register_pipeline,
-            volume_job_progress_snapshot,
-        )
-
-        z_traj = dashboard_experiment.z[:4]
-        n = len(z_traj)
-        token = "test-pipeline-token"
-
-        def _fake_parallel(
-            exp: DashboardExperiment,
-            z_values: np.ndarray,
-            mrc_dir: str,
-            n_gpus: int,
-        ) -> None:
-            os.makedirs(mrc_dir, exist_ok=True)
-            for i in range(len(z_values)):
-                p = os.path.join(mrc_dir, f"vol_{i + 1:03d}.mrc")
-                Path(p).write_bytes(b"\x00" * 1024)
-
-        def _fake_render(mrc_path: str, out_png: str, **kwargs: object) -> str | None:
-            from PIL import Image
-
-            Image.new("RGB", (4, 4)).save(out_png)
-            if kwargs.get("report_view_matrix"):
-                return "camera 1,0,0,0,0,1,0,0,0,0,1,0"
-            return None
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer._decode_z_values_parallel_impl",
-            _fake_parallel,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.cuda_gpu_count_for_decode",
-            lambda: 2,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.render_static_png",
-            _fake_render,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.chimerax_animation.resolve_chimerax_volume_level",
-            lambda _path, level=None: 0.5,
-        )
-
-        mrc_dir = tempfile.mkdtemp()
-        png_dir = tempfile.mkdtemp()
-        volume_job_progress_register_pipeline(token, n, n_gpus=2, n_cpus=4)
-        volume_job_partial_register(token, n)
-
-        pngs, vm, vol_files = _pipelined_decode_and_chimerax_pngs(
-            dashboard_experiment,
-            z_traj,
-            mrc_dir,
-            png_dir,
-            chimerax_cpus=4,
-            progress_token=token,
-        )
-        assert len(pngs) == n
-        assert len(vol_files) == n
-        snap = volume_job_progress_snapshot(token)
-        assert snap is not None
-        assert snap["decode_done"] == n
-        assert snap["render_done"] == n
-        partial = volume_job_partial_snapshot(token)
-        assert partial is not None
-        assert partial["complete"] is True
-        assert len(partial["images"]) == n
-
-    def test_rerender_chimerax_pngs_from_volume_cache(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from cryodrgn.dashboard.particle_explorer import (
-            _register_vol_mrc_cache,
-            rerender_chimerax_pngs_from_volume_cache,
-        )
-
-        calls: list[int] = []
-        mrc_a = tmp_path / "a.mrc"
-        mrc_b = tmp_path / "b.mrc"
-        mrc_a.write_bytes(b"\x00")
-        mrc_b.write_bytes(b"\x00")
-
-        def _fake_cycle(views, chimerax_cpus=1):
-            calls.append(int(chimerax_cpus))
-            from PIL import Image
-
-            paths = []
-            for view in views:
-                Image.new("RGB", (4, 4)).save(view.out_png)
-                paths.append(view.out_png)
-            return paths, None
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.render_landscape_cycle_static_views",
-            _fake_cycle,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.chimerax_animation.resolve_chimerax_volume_level",
-            lambda _path, level=None: 0.5 if level is None else float(level),
-        )
-        token = _register_vol_mrc_cache(str(tmp_path), [str(mrc_a), str(mrc_b)], ())
-        blobs, _ = rerender_chimerax_pngs_from_volume_cache(
-            token, chimerax_cpus=6, view_turns=[("x", 30.0)]
-        )
-        assert len(blobs) == 2
-        assert calls == [6]
-
-    def test_generate_montage_rejects_invalid_rows(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        with pytest.raises(ValueError, match="Invalid plot row"):
-            generate_montage_volume_pngs(dashboard_experiment, [-1])
-        with pytest.raises(ValueError, match="Invalid plot row"):
-            generate_montage_volume_pngs(dashboard_experiment, [])
-
-    def test_decode_z_values_to_vol_paths_classic_branch(
-        self,
-        dashboard_experiment: DashboardExperiment,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        z = dashboard_experiment.z[:2]
-        mrc_dir = tmp_path / "decode"
-        called: list[str] = []
-
-        def _fake_worker(
-            exp: DashboardExperiment,
-            z_values: np.ndarray,
-            out_dir: str,
-            *,
-            device: int = 0,
-            vol_start_index: int = 1,
-        ) -> None:
-            called.append(out_dir)
-            os.makedirs(out_dir, exist_ok=True)
-            for i in range(len(z_values)):
-                Path(out_dir, f"vol_{vol_start_index + i:03d}.mrc").write_bytes(b"\x00")
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer.cuda_gpu_count_for_decode",
-            lambda: 1,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer._decode_z_values_worker",
-            _fake_worker,
-        )
-        paths = _decode_z_values_to_vol_paths(dashboard_experiment, z, str(mrc_dir))
-        assert called == [str(mrc_dir)]
-        assert len(paths) == 2
-
-    def test_coerce_z_decode_matrix_single_row(self) -> None:
-        z = np.arange(4, dtype=np.float64)
-        out = _coerce_z_decode_matrix(z, 4)
-        assert out.shape == (1, 4)
-
-    def test_coerce_z_decode_matrix_two_rows(self) -> None:
-        z = np.arange(8, dtype=np.float64).reshape(2, 4)
-        out = _coerce_z_decode_matrix(z, 4)
-        np.testing.assert_array_equal(out, z)
-
-    def test_decode_classic_writes_unique_zfile(
-        self,
-        dashboard_experiment: DashboardExperiment,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        z = dashboard_experiment.z[:1]
-        zfiles: list[str] = []
-
-        def _fake_gen_volumes(weights, cfg, zfile, outdir, **kwargs):
-            zfiles.append(zfile)
-            os.makedirs(outdir, exist_ok=True)
-            Path(outdir, "vol_001.mrc").write_bytes(b"\x00")
-
-        monkeypatch.setattr(
-            "cryodrgn.analysis.gen_volumes",
-            _fake_gen_volumes,
-        )
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer._is_drgnai_config",
-            lambda _cfg: False,
-        )
-        from cryodrgn.dashboard.particle_explorer import _decode_z_values_classic
-
-        _decode_z_values_classic(
-            dashboard_experiment, z, str(tmp_path), vol_start_index=3
-        )
-        assert len(zfiles) == 1
-        assert zfiles[0].endswith("z_values_0003.txt")
-
-    def test_sorted_vol_mrc_paths_skips_subdirs(self, tmp_path: Path) -> None:
-        (tmp_path / "vol_001.mrc").write_bytes(b"\x00")
-        (tmp_path / "vol_002.mrc").write_bytes(b"\x00")
-        (tmp_path / "subdir").mkdir()
-        out = _sorted_vol_mrc_paths(str(tmp_path), 2)
-        assert len(out) == 2
-
-    def test_generate_montage_cleanup_on_decode_failure(
-        self,
-        dashboard_experiment: DashboardExperiment,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        def _boom(*_a, **_k):
-            raise RuntimeError("decode failed")
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.particle_explorer._decode_z_values_to_vol_paths",
-            _boom,
-        )
-        with pytest.raises(RuntimeError, match="decode failed"):
-            generate_montage_volume_pngs(dashboard_experiment, [0])
-
-
-class TestMplRetrimPng:
-    def test_rewrites_png_in_place(self, tmp_path) -> None:
-        fig, ax = plt.subplots(figsize=(3, 3))
-        ax.plot([0, 1], [0, 1])
-        p = tmp_path / "x.png"
-        fig.savefig(p)
-        plt.close(fig)
-        before = p.read_bytes()
-        assert before[:8] == b"\x89PNG\r\n\x1a\n"
-        _mpl_retrim_png(str(p), dpi=80)
-        after = p.read_bytes()
-        assert after[:8] == b"\x89PNG\r\n\x1a\n"
-        assert after != before
-
-    def test_fills_figure_edge_to_edge(self, tmp_path) -> None:
-        """Retrim must not reintroduce subplot margins that shift framing."""
-        from PIL import Image
-
-        p = tmp_path / "vol.png"
-        # Near-full-frame content on a white canvas (ChimeraX-like).
-        arr = np.ones((100, 100, 3), dtype=np.uint8) * 255
-        arr[5:95, 5:95] = (40, 80, 200)
-        Image.fromarray(arr).save(p)
-        _mpl_retrim_png(str(p), dpi=80)
-        out = np.asarray(Image.open(p).convert("RGB"))
-        h, w = out.shape[:2]
-        # Content pixels (not near-white).
-        ys, xs = np.where(out.mean(axis=2) < 250)
-        assert ys.size > 0
-        # Edge-to-edge axes: content should reach near the border, not sit in a
-        # large matplotlib subplot letterbox (~10% gutter on each side).
-        assert ys.min() <= int(0.08 * h)
-        assert ys.max() >= int(0.92 * h)
-        assert xs.min() <= int(0.08 * w)
-        assert xs.max() >= int(0.92 * w)
-        assert out[0, 0].mean() > 250  # outer rim remains white
-
-
-class TestSaveSelectionRoundTrip:
-    def test_pkl_roundtrip(self, flask_client, tmp_path) -> None:
-        r = flask_client.post(
-            "/api/save_selection",
-            json={
-                "rows": [0, 1, 2, 3],
-                "basename": "pytest_sel",
-                "sel_dir": str(tmp_path),
-            },
-        )
-        assert r.status_code == 200, r.get_json()
-        js = r.get_json()
-        assert js["ok"] is True
-        assert os.path.isfile(js["path"])
-        with open(js["path"], "rb") as fh:
-            saved = pickle.load(fh)
-        assert saved.size == 4
-
-    def test_save_selection_custom_path_roundtrip(
-        self, flask_client, dashboard_experiment: DashboardExperiment, tmp_path
-    ) -> None:
-        """``sel_dir`` + custom basename writes both main and inverse pickles."""
-        dest = tmp_path / "custom_out"
-        dest.mkdir()
-        rows = [0, 2, 4]
-        r = flask_client.post(
-            "/api/save_selection",
-            json={
-                "rows": rows,
-                "basename": "region_a",
-                "sel_dir": str(dest),
-                "save_inverse": True,
-            },
-        )
-        assert r.status_code == 200, r.get_json()
-        js = r.get_json()
-        main_path = dest / "region_a.pkl"
-        inv_path = dest / "region_a_inverse.pkl"
-        assert js["path"] == str(main_path)
-        assert js["inverse_path"] == str(inv_path)
-        assert main_path.is_file()
-        assert inv_path.is_file()
-        expected = np.asarray(dashboard_experiment.all_indices[rows], dtype=int)
-        all_ds = np.asarray(dashboard_experiment.all_indices, dtype=int)
-        with open(main_path, "rb") as fh:
-            selected = pickle.load(fh)
-        with open(inv_path, "rb") as fh:
-            inverse = pickle.load(fh)
-        assert np.array_equal(selected, expected)
-        assert np.array_equal(inverse, np.setdiff1d(all_ds, expected))
-
-
+# The particle stack of the fixture run: 100 images of 64 pixels.
+HAND_STACK = os.path.abspath(os.path.join(DATA_DIR, "hand.mrcs"))
+N_PARTICLES = 100
 TILTS_PER_PARTICLE = 3
 
+# Parts of the plot, as fractions of its axis ranges: two boxes that share no particle,
+# and a lasso (its corners) that overlaps the first.
+LEFT = dict(x0=0.05, x1=0.35, y0=0.05, y1=0.95)
+RIGHT = dict(x0=0.65, x1=0.95, y0=0.05, y1=0.95)
+ACROSS_LEFT = [[0.20, 0.05], [0.50, 0.20], [0.50, 0.80], [0.20, 0.95]]
 
-def _copy_run_without_weights(src: str, dst: Path) -> str:
-    """Copy the fixture run for tests that never decode volumes.
 
-    The model weights make up 450 MB of the 475 MB fixture.
+# ---------------------------------------------------------------------------
+# The runs the journeys open, and what their rows are
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Run:
+    """A run folder made from the trained fixture, and what each of its rows is."""
+
+    workdir: str
+    #: Per plot row, the particle's index in the dataset (what an index file must hold).
+    dataset_index: np.ndarray
+    #: Per plot row, the image of ``hand.mrcs`` the particle has; for a tilt series one
+    #: per tilt, lowest dose first.
+    image: np.ndarray
+
+
+def _copy_of_run(src: str, dst: Path) -> str:
+    """Copy the fixture run for tests that look at its particles only.
+
+    Left out: the model weights and volumes (470 of its 475 MB), and its figures.
     """
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("weights*.pkl"))
+    skipped = shutil.ignore_patterns("weights*.pkl", "*.mrc", "*.png", "*.ipynb")
+    shutil.copytree(src, dst, ignore=skipped)
     return str(dst)
+
+
+@contextmanager
+def _config_of(workdir: str):
+    """The run's ``config.yaml``, written back when the block ends."""
+    path = os.path.join(workdir, "config.yaml")
+    with open(path) as fh:
+        cfg = yaml.safe_load(fh)
+    yield cfg
+    with open(path, "w") as fh:
+        yaml.safe_dump(cfg, fh)
+
+
+def _pickled(path) -> np.ndarray:
+    with open(path, "rb") as fh:
+        return np.asarray(pickle.load(fh))
+
+
+def _pickle_to(path, obj) -> str:
+    with open(path, "wb") as fh:
+        pickle.dump(obj, fh)
+    return str(path)
+
+
+def _write_star(path, rows: list[dict]) -> str:
+    """A particle star file; ``rows`` map column names (without ``_rln``) to values."""
+    columns = list(rows[0])
+    lines = ["data_particles", "", "loop_"]
+    lines += [f"_rln{name} #{i + 1}" for i, name in enumerate(columns)]
+    lines += [" ".join(str(row[name]) for name in columns) for row in rows]
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path)
+
+
+def _run_on_a_subset(fixture_run: str, folder: Path) -> Run:
+    """The fixture run as if trained on 100 of 200 particles (``--ind``).
+
+    Its star file lists 200 particles, each with an image of ``hand.mrcs``; the run kept
+    the 100 listed in its index file. Row ``i`` of the plot is then particle
+    ``dataset_index[i]``, with the pose, CTF and image of that star row.
+    """
+    workdir = _copy_of_run(fixture_run, folder / "cryo_out")
+    os.mkdir(os.path.join(workdir, "picked"))
+    Path(workdir, "notes.txt").write_text("a file the save dialog lists\n")
+    kept = np.sort(np.random.default_rng(7).choice(200, N_PARTICLES, replace=False))
+    image_of = (np.arange(200) * 37 + 11) % N_PARTICLES
+    with _config_of(workdir) as cfg:
+        ds = cfg["dataset_args"]
+        ctf = _pickled(ds["ctf"])
+        with open(ds["poses"], "rb") as fh:
+            rot, trans = pickle.load(fh)
+        all_ctf = np.repeat(ctf[:1], 200, axis=0)
+        all_rot = np.repeat(np.eye(3, dtype=rot.dtype)[None], 200, axis=0)
+        all_trans = np.zeros((200, 2), dtype=trans.dtype)
+        all_ctf[kept], all_rot[kept], all_trans[kept] = ctf, rot, trans
+        ds["ctf"] = _pickle_to(folder / "ctf.pkl", all_ctf)
+        ds["poses"] = _pickle_to(folder / "poses.pkl", (all_rot, all_trans))
+        ds["ind"] = _pickle_to(folder / "ind.pkl", kept)
+        ds["particles"] = _write_star(
+            folder / "particles.star",
+            [{"ImageName": f"{k + 1}@{HAND_STACK}"} for k in image_of],
+        )
+    return Run(workdir, kept, image_of[kept])
 
 
 def _rewrite_as_tilt_abinit_run(workdir: str, *, ind: np.ndarray | None = None) -> None:
@@ -1210,101 +167,1655 @@ def _rewrite_as_tilt_abinit_run(workdir: str, *, ind: np.ndarray | None = None) 
     ``z.N.pkl`` keeps one row per particle, while the CTF table, ``pose.N.pkl``
     and an ``ind`` filter have one row per tilt image.
     """
-    cfg_path = os.path.join(workdir, "config.yaml")
-    with open(cfg_path) as fh:
-        cfg = yaml.safe_load(fh)
-    ds_args = cfg["dataset_args"]
+    with _config_of(workdir) as cfg:
+        ds_args = cfg["dataset_args"]
 
-    def _per_tilt(arr: np.ndarray) -> np.ndarray:
-        return np.repeat(np.asarray(arr), TILTS_PER_PARTICLE, axis=0)
+        def _per_tilt(arr: np.ndarray) -> np.ndarray:
+            return np.repeat(np.asarray(arr), TILTS_PER_PARTICLE, axis=0)
 
-    with open(ds_args.pop("poses"), "rb") as fh:
-        rot, trans = pickle.load(fh)
-    epoch = max(list_z_epochs(workdir))
-    with open(os.path.join(workdir, f"pose.{epoch}.pkl"), "wb") as fh:
-        pickle.dump((_per_tilt(rot), _per_tilt(trans)), fh)
-    with open(ds_args["ctf"], "rb") as fh:
-        ctf = pickle.load(fh)
-    ds_args["ctf"] = os.path.join(workdir, "ctf_per_tilt.pkl")
-    with open(ds_args["ctf"], "wb") as fh:
-        pickle.dump(_per_tilt(ctf), fh)
-    if ind is not None:
-        ds_args["ind"] = os.path.join(workdir, "ind_tilt_images.pkl")
-        with open(ds_args["ind"], "wb") as fh:
-            pickle.dump(np.asarray(ind), fh)
-    cfg["model_args"].pop("encode_mode", None)
-    cfg["training"] = {"subtomogram_averaging": True}
-    with open(cfg_path, "w") as fh:
-        yaml.safe_dump(cfg, fh)
+        with open(ds_args.pop("poses"), "rb") as fh:
+            rot, trans = pickle.load(fh)
+        epoch = max(list_z_epochs(workdir))
+        _pickle_to(
+            os.path.join(workdir, f"pose.{epoch}.pkl"),
+            (_per_tilt(rot), _per_tilt(trans)),
+        )
+        ds_args["ctf"] = _pickle_to(
+            os.path.join(workdir, "ctf_per_tilt.pkl"),
+            _per_tilt(_pickled(ds_args["ctf"])),
+        )
+        if ind is not None:
+            ds_args["ind"] = _pickle_to(
+                os.path.join(workdir, "ind_tilt_images.pkl"), np.asarray(ind)
+            )
+        cfg["model_args"].pop("encode_mode", None)
+        cfg["training"] = {"subtomogram_averaging": True}
+
+
+def _tilt_series_run(fixture_run: str, folder: Path) -> Run:
+    """A tilt-series ab initio run of 100 particles with three tilt images each.
+
+    The star file gives each tilt an image of ``hand.mrcs`` and a dose. The lowest dose
+    is never on the first star row of a particle: it is on the second row of the even
+    particles and on the third of the odd ones.
+    """
+    workdir = _copy_of_run(fixture_run, folder / "cryo_out")
+    _rewrite_as_tilt_abinit_run(workdir)
+    star_rows, by_dose = [], []
+    for p in range(N_PARTICLES):
+        doses = (3.0, 0.0, 6.0) if p % 2 == 0 else (6.0, 3.0, 0.0)
+        images = [(p + 37 * (t + 1)) % N_PARTICLES for t in range(TILTS_PER_PARTICLE)]
+        for image, dose in zip(images, doses):
+            star_rows.append(
+                {
+                    "GroupName": f"p{p}",
+                    "ImageName": f"{image + 1}@{HAND_STACK}",
+                    "AccumulatedDose": dose,
+                }
+            )
+        by_dose.append([images[t] for t in np.argsort(doses)])
+    with _config_of(workdir) as cfg:
+        cfg["dataset_args"]["particles"] = _write_star(folder / "tilts.star", star_rows)
+        cfg["dataset_args"]["ind"] = None
+        cfg["dataset_args"]["tilt_ind"] = None
+    return Run(workdir, np.arange(N_PARTICLES), np.asarray(by_dose))
+
+
+def _tilt_abinit_run_with_star(
+    dashboard_workdir: str, tmp_path
+) -> tuple[str, np.ndarray]:
+    """A tilt-series ab initio run over a star file of 110 particles, 100 of them kept.
+
+    Written the way current abinit does: particles in ``ind``, and a ``tilt_ind``
+    key (here unused). Returns the run folder and the kept particle numbers.
+    """
+    workdir = _copy_of_run(dashboard_workdir, tmp_path / "cryo_out")
+    _rewrite_as_tilt_abinit_run(workdir)
+    kept = np.array([p for p in range(110) if p % 11 != 5])
+    with _config_of(workdir) as cfg:
+        cfg["dataset_args"]["particles"] = _write_star(
+            tmp_path / "tilts.star",
+            [
+                {
+                    "GroupName": f"p{p}",
+                    "ImageName": f"{p * TILTS_PER_PARTICLE + t + 1}@stack.mrcs",
+                }
+                for p in range(110)
+                for t in range(TILTS_PER_PARTICLE)
+            ],
+        )
+        cfg["dataset_args"]["ind"] = _pickle_to(
+            os.path.join(workdir, "ind_particles.pkl"), kept
+        )
+        cfg["dataset_args"]["tilt_ind"] = None
+    return workdir, kept
+
+
+@lru_cache(maxsize=None)
+def _hand_images() -> np.ndarray:
+    """The images of ``hand.mrcs`` as the thumbnails show them, each with unit norm."""
+    from cryodrgn.mrcfile import parse_mrc
+
+    stack = np.asarray(parse_mrc(HAND_STACK)[0], dtype=np.float32)
+    low = np.percentile(stack, 2, axis=(1, 2), keepdims=True)
+    high = np.percentile(stack, 98, axis=(1, 2), keepdims=True)
+    shown = np.clip((stack - low) / (high - low + 1e-9), 0, 1)
+    shown -= shown.mean(axis=(1, 2), keepdims=True)
+    return shown / np.linalg.norm(shown, axis=(1, 2), keepdims=True)
+
+
+def _hand_image_in(thumbnail: str) -> int:
+    """Which image of ``hand.mrcs`` a thumbnail (base64 JPEG or data URL) shows."""
+    from PIL import Image
+
+    jpeg = base64.b64decode(thumbnail.split(",", 1)[-1])
+    image = Image.open(io.BytesIO(jpeg)).convert("L").resize((64, 64))
+    pixels = np.asarray(image, dtype=np.float32)
+    pixels -= pixels.mean()
+    return int(np.argmax((_hand_images() * pixels).sum(axis=(1, 2))))
+
+
+def _rows_inside(table: dict, region: dict, x="UMAP1", y="UMAP2") -> list[int]:
+    """The rows whose point lies inside a region, going by the run's own files.
+
+    ``region`` is what the driver returns for a selection: ``corners`` in plot units.
+    """
+    points = np.column_stack([table[x], table[y]])
+    return np.flatnonzero(Outline(region["corners"]).contains_points(points)).tolist()
+
+
+def _scatter(client, **query) -> dict:
+    """The figure ``/api/scatter`` gives the explorer, its arrays decoded."""
+    query = {"x": "UMAP1", "y": "UMAP2", "explorer_scatter": "1", **query}
+    reply = client.get("/api/scatter", query_string=query)
+    assert reply.status_code == 200, reply.get_data(as_text=True)[:400]
+    return decode_plotly_figure(reply.get_json())
+
+
+@contextmanager
+def _refused(page, url: str):
+    """While the block runs, requests of ``page`` to ``url`` get an error for answer."""
+    page.route(
+        url,
+        lambda route: route.fulfill(
+            status=500,
+            content_type="application/json",
+            body='{"error": "simulated failure"}',
+        ),
+    )
+    try:
+        yield
+    finally:
+        page.unroute(url)
+
+
+@contextmanager
+def _dashboard(workdir: str, **options):
+    """A dashboard on ``workdir``, started with ``options`` (``--plot-inds``, say)."""
+    from werkzeug.serving import make_server
+
+    server = make_server(
+        "127.0.0.1", 0, dash_app.create_app(workdir=workdir, **options), threaded=True
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        thread.join(timeout=10)
+
+
+@pytest.fixture(autouse=True)
+def _no_thumbnails_from_another_test() -> None:
+    """A dashboard that has just started holds no thumbnails.
+
+    The dashboards of this file all run in the test process and share its thumbnail
+    store, which is keyed by epoch and axes but not by run.
+    """
+    PRELOAD_CACHE.clear()
+
+
+@pytest.fixture(scope="module")
+def table(dashboard_workdir: str) -> dict:
+    """Columns of the fixture run's analysis table, read from the run's own files."""
+    epoch = max(list_z_epochs(dashboard_workdir))
+    analysis = Path(dashboard_workdir, f"analyze.{epoch}")
+    z = _pickled(Path(dashboard_workdir, f"z.{epoch}.pkl"))
+    umap = _pickled(analysis / "umap.pkl")
+    columns = {
+        "UMAP1": umap[:, 0],
+        "UMAP2": umap[:, 1],
+        "znorm": np.sqrt((z.astype(np.float64) ** 2).sum(axis=1)),
+        "labels": _pickled(next(analysis.glob("kmeans*")) / "labels.pkl"),
+    }
+    columns.update({f"z{i}": z[:, i] for i in range(z.shape[1])})
+    return columns
+
+
+@pytest.fixture(scope="module")
+def plot_inds_file(tmp_path_factory) -> Path:
+    """Where the dashboards of the journeys were told to look for ``--plot-inds``.
+
+    Nothing is there unless a test puts it there.
+    """
+    return tmp_path_factory.mktemp("plot_inds") / "plot_inds.pkl"
+
+
+@pytest.fixture(scope="module")
+def subset_run(dashboard_workdir: str, tmp_path_factory) -> Run:
+    return _run_on_a_subset(dashboard_workdir, tmp_path_factory.mktemp("subset_run"))
+
+
+@pytest.fixture(scope="module")
+def subset_url(subset_run: Run, plot_inds_file: Path):
+    with _dashboard(subset_run.workdir, filter_plot_inds=str(plot_inds_file)) as url:
+        yield url
+
+
+@pytest.fixture
+def subset_client(subset_run: Run):
+    with dash_app.create_app(workdir=subset_run.workdir).test_client() as client:
+        yield client
+
+
+@pytest.fixture(scope="module")
+def tilt_run(dashboard_workdir: str, tmp_path_factory) -> Run:
+    return _tilt_series_run(dashboard_workdir, tmp_path_factory.mktemp("tilt_run"))
+
+
+@pytest.fixture(scope="module")
+def tilt_url(tilt_run: Run, plot_inds_file: Path):
+    with _dashboard(tilt_run.workdir, filter_plot_inds=str(plot_inds_file)) as url:
+        yield url
+
+
+@pytest.fixture
+def tilt_client(tilt_run: Run):
+    with dash_app.create_app(workdir=tilt_run.workdir).test_client() as client:
+        yield client
 
 
 @pytest.fixture(scope="module")
 def tilt_abinit_workdir(dashboard_workdir: str, tmp_path_factory) -> str:
-    workdir = _copy_run_without_weights(
+    """A tilt-series ab initio run without a star file, and so without a tilt map."""
+    workdir = _copy_of_run(
         dashboard_workdir, tmp_path_factory.mktemp("tilt_abinit") / "cryo_out"
     )
     _rewrite_as_tilt_abinit_run(workdir)
     return workdir
 
 
-class TestTiltSeriesAbinitGuard:
-    """Tilt-series ab initio runs: plotted rows are particles, images are per tilt.
+@pytest.fixture
+def unmapped_tilt_client(tilt_abinit_workdir: str):
+    with dash_app.create_app(workdir=tilt_abinit_workdir).test_client() as client:
+        yield client
 
-    Row ``i`` of such a run is particle ``i``, but image ``i`` of its stack and
-    entry ``i`` of its ``--ind`` filter are tilt images of other particles. The
-    dashboard has no particle-to-tilt map yet, so it must refuse to show
-    thumbnails or write index files rather than use the wrong rows.
+
+@pytest.fixture
+def open_explorer(playwright_page):
+    """Open the explorer of a dashboard: ``open_explorer(url)``.
+
+    In the one browser tab of the module: a tab that has loaded the page before opens it
+    again in a tenth of the time a new tab takes.
+    """
+    opened = []
+
+    def _open(url: str) -> ExplorerPage:
+        opened.append(ExplorerPage(playwright_page, url))
+        return opened[-1].open()
+
+    yield _open
+    for explorer in opened:
+        explorer.close()
+
+
+@pytest.fixture
+def explorer(open_explorer, subset_url: str) -> ExplorerPage:
+    """The explorer of the run trained on a subset, as it opens."""
+    return open_explorer(subset_url)
+
+
+def _check(seen: dict, **expected) -> None:
+    """Compare the named fields of what a page shows, as one dict."""
+    assert {name: seen[name] for name in expected} == expected
+
+
+def _particles_shown(explorer: ExplorerPage) -> dict:
+    """Which image of ``hand.mrcs`` each grid cell shows: ``{row: image}``."""
+    return {row: _hand_image_in(src) for row, src in explorer.grid_images().items()}
+
+
+def _folder_entries(folder: str) -> list:
+    """What the save dialog lists of a folder: folders and ``.txt`` files, by name."""
+    return sorted(
+        entry.name
+        for entry in os.scandir(folder)
+        if entry.is_dir() or entry.name.lower().endswith(".txt")
+    )
+
+
+def _selected(n: int, how: str = "region", **other) -> dict:
+    """What the page says of a selection of ``n`` of the hundred particles."""
+    return {
+        "count": n,
+        "of": N_PARTICLES,
+        "share": f"{n}.0%",
+        "footnote": "",
+        "made_with": how if n else None,
+        "can_clear": n > 0,
+        "can_save": n > 0,
+        "chips": [],
+        "save_note": "",
+        "tooltip": "",
+        **other,
+    }
+
+
+def _cache(images: int, to_add: int = 0, **other) -> dict:
+    """What the cache panel says when it holds ``images`` of the hundred particles, and
+    ``to_add`` of the selected ones are not among them."""
+    left = N_PARTICLES - images
+    if images:
+        size, note = "New size", f"{images} images cached."
+        build, load = f"Expand cache by {left} random images", "Load remaining"
+    else:
+        size, note = "Cache size", ""
+        build, load = "Build new cache with 100 images", "Load all"
+    return {
+        "size": 100,
+        "size_label": size,
+        "limit": N_PARTICLES,
+        "images": images,
+        "note": note,
+        "build": {"label": build, "enabled": left > 0},
+        "load_all": {"label": f"{load} {left} images", "enabled": 0 < images < 100},
+        "add_selection": {
+            "label": f"Add {to_add} selection images to cache",
+            "enabled": to_add > 0,
+        },
+        "can_clear": images > 0,
+        "loading": False,
+        **other,
+    }
+
+
+NOTHING_MARKED = dict(marked=0, regions=[], region_outlines=0, pending_outlines=0)
+NO_GRID = dict(open=False, hint="Build image cache to populate grid", inverted=False)
+
+
+# ---------------------------------------------------------------------------
+# Journeys
+# ---------------------------------------------------------------------------
+
+
+class TestExplorerOpens:
+    """Someone opens the explorer of a run."""
+
+    def test_every_particle_is_plotted_and_nothing_is_selected_or_cached(
+        self, explorer, subset_client, table
+    ):
+        state = explorer.state()
+        points = explorer.points()
+        served = [int(c[1]) for c in _scatter(subset_client)["data"][0]["customdata"]]
+        assert sorted(points) == sorted(served) == list(range(N_PARTICLES))
+        for row, place in points.items():
+            assert place == pytest.approx((table["UMAP1"][row], table["UMAP2"][row]))
+        _check(state, x="UMAP1", y="UMAP2", colour="none", dialog=None)
+        _check(state["plot"], x="UMAP1", y="UMAP2", colour="none", points=N_PARTICLES)
+        _check(state["plot"], drawing=False, note="", letters=[], **NOTHING_MARKED)
+        assert state["selection"] == _selected(0)
+        _check(state["legend"], open=False, kind=None, categories=[])
+        # The first cache offered is what the server's rule gives for 100 points.
+        first = explorer_initial_preload_image_limit(N_PARTICLES)
+        build = {"label": f"Build new cache with {first} images", "enabled": True}
+        assert state["cache"] == _cache(0, size=first, build=build)
+        _check(state["grid"], can_resample=False, choose_tilt=None, **NO_GRID)
+        assert [
+            (c["letter"], c["row"], c["image"]) for c in state["grid"]["cells"]
+        ] == [(letter, None, False) for letter in "ABCDEFGHJ"]
+        assert state["notices"] == {"images": "", "saving": ""}
+
+    def test_every_column_the_menus_offer_can_be_plotted_and_has_a_legend(
+        self, explorer, subset_client
+    ):
+        """The menus are filled by the page's route, the plot and the legend by others:
+        an entry that only one of them knows gives a menu that produces errors."""
+        state = explorer.state()
+        axes, colours = state["axes"], state["colours"]
+        assert len(axes) >= 2 and colours
+
+        def scatter(**query) -> int:
+            query["explorer_scatter"] = "1"
+            return subset_client.get("/api/scatter", query_string=query).status_code
+
+        other = {axis: next(a for a in axes if a != axis) for axis in axes}
+        assert [a for a in axes if scatter(x=a, y=other[a], color="none") != 200] == []
+        coloured = {c: scatter(x=axes[0], y=axes[1], color=c) for c in colours}
+        assert [c for c in colours if coloured[c] != 200] == []
+        for column in colours:
+            legend = subset_client.post(
+                "/api/covariate_legend_context", json={"column": column}
+            ).get_json()
+            if legend["mode"] == "discrete":
+                assert legend["categories"], column
+                continue
+            assert legend["mode"] == "continuous" and legend["values"], column
+            threshold = subset_client.post(
+                "/api/covariate_threshold_rows",
+                json={"column": column, "level": float(np.median(legend["values"]))},
+            )
+            assert threshold.status_code == 200, column
+
+    @pytest.mark.parametrize("can_decode", [True, False])
+    def test_the_volumes_panel_is_offered_only_to_a_run_that_can_decode(
+        self, open_explorer, subset_url, can_decode
+    ):
+        with _patch_explorer_volumes_eligible(can_decode):
+            assert open_explorer(subset_url).state()["volumes_panel"] is can_decode
+
+    @pytest.mark.parametrize(
+        "run, selected",
+        [("subset", [2, 4, 6]), ("tilt", [])],
+        ids=["rows of the listed particles", "tilt series: not used"],
+    )
+    def test_a_dashboard_started_with_plot_inds_opens_with_those_particles_selected(
+        self, request, open_explorer, plot_inds_file, caplog, run, selected
+    ):
+        """``--plot-inds`` lists dataset indices; the page selects their plot rows. The
+        file of a tilt-series ab initio run may list tilt images, so it is not used."""
+        listed = request.getfixturevalue(f"{run}_run").dataset_index[[2, 4, 6]]
+        _pickle_to(plot_inds_file, listed)
+        try:
+            with caplog.at_level("WARNING"):
+                explorer = open_explorer(request.getfixturevalue(f"{run}_url"))
+        finally:
+            plot_inds_file.unlink()
+        assert explorer.selected_rows() == selected
+        _check(
+            explorer.state()["selection"], count=len(selected), can_save=bool(selected)
+        )
+        assert ("Ignoring --plot-inds" in caplog.text) == (not selected)
+
+
+class TestExplorerSelection:
+    """A user picks particles on the plot and writes them out as an index file."""
+
+    def test_a_region_outlives_a_colour_change_and_is_saved_as_dataset_indices(
+        self, explorer, subset_run, table
+    ):
+        picked = explorer.select_region(**LEFT)
+        rows = _rows_inside(table, picked)
+        state = explorer.state()
+        assert sorted(picked["rows"]) == explorer.selected_rows() == rows
+        assert state["selection"] == _selected(len(rows))
+        _check(state["plot"], marked=len(rows), region_outlines=1, pending_outlines=0)
+        # The region is drawn under the points: grid letters stay readable on it.
+        assert [region["under_points"] for region in state["plot"]["regions"]] == [True]
+        to_add = {
+            "label": f"Add {len(rows)} selection images to cache",
+            "enabled": True,
+        }
+        assert state["cache"]["add_selection"] == to_add
+
+        explorer.choose_colour("labels")
+        coloured = explorer.state()
+        assert explorer.selected_rows() == rows
+        assert coloured["selection"] == state["selection"]
+        _check(coloured["plot"], colour="labels", regions=state["plot"]["regions"])
+        # A category is switched on in the legend when the selection holds all of it.
+        whole = {
+            str(label + 1): set(np.flatnonzero(table["labels"] == label)) <= set(rows)
+            for label in np.unique(table["labels"])
+        }
+        assert {c["key"]: c["on"] for c in coloured["legend"]["categories"]} == whole
+
+        explorer.also_save_inverse()
+        explorer.open_save_dialog()
+        assert explorer.state()["dialog"] == {
+            "kind": "save",
+            "title": "Save selection",
+            "folder": subset_run.workdir,
+            "entries": _folder_entries(subset_run.workdir),
+            "listed": True,
+            "name": "indices.pkl",
+            "note": None,
+        }
+        explorer.open_folder("picked")
+        folder = os.path.join(subset_run.workdir, "picked")
+        _check(explorer.state()["dialog"], folder=folder, entries=[])
+        note = explorer.save_here("left_side")
+        chosen = subset_run.dataset_index[rows]
+        others = np.setdiff1d(subset_run.dataset_index, chosen)
+        assert note == (
+            f"Saved {len(rows)} indices to {folder}/left_side.pkl;"
+            f" inverse to {folder}/left_side_inverse.pkl."
+        )
+        assert explorer.state()["dialog"] is None
+        assert _pickled(f"{folder}/left_side.pkl").tolist() == chosen.tolist()
+        assert _pickled(f"{folder}/left_side_inverse.pkl").tolist() == others.tolist()
+
+        # The one-click button writes the same into the run's folder.
+        note = explorer.save_as_indices_pkl()
+        assert note == (
+            f"Saved {len(rows)} indices to {subset_run.workdir}/indices.pkl;"
+            f" inverse to {subset_run.workdir}/indices_inverse.pkl."
+        )
+        assert _pickled(f"{subset_run.workdir}/indices.pkl").tolist() == chosen.tolist()
+
+        explorer.clear_selection()
+        cleared = explorer.state()
+        assert cleared["selection"] == _selected(0, save_note=note)
+        _check(cleared["plot"], **NOTHING_MARKED)
+        assert not any(c["on"] for c in cleared["legend"]["categories"])
+
+    def test_the_save_dialog_walks_folders_and_can_be_left_without_saving(
+        self, explorer, subset_run, table
+    ):
+        rows = _rows_inside(table, explorer.select_region(**RIGHT))
+        before = sorted(os.listdir(subset_run.workdir))
+        explorer.open_save_dialog()
+        explorer.go_up()
+        above = os.path.dirname(subset_run.workdir)
+        _check(explorer.state()["dialog"], folder=above, entries=_folder_entries(above))
+        explorer.open_folder(os.path.basename(subset_run.workdir))
+        assert explorer.state()["dialog"]["folder"] == subset_run.workdir
+        explorer.close_dialog(with_escape=True)
+        assert sorted(os.listdir(subset_run.workdir)) == before
+
+        explorer.open_save_dialog()
+        refusal = "Filename cannot contain path separators."
+        assert explorer.save_here("../elsewhere") == refusal
+        explorer.pick_file("notes.txt")  # a listed file gives its name
+        note = explorer.save_here("right side.pkl", with_enter=True)
+        saved = os.path.join(subset_run.workdir, "right side.pkl")
+        assert note == f"Saved {len(rows)} indices to {saved}."
+        assert _pickled(saved).tolist() == subset_run.dataset_index[rows].tolist()
+        written = set(os.listdir(subset_run.workdir)) - set(before)
+        assert written == {"right side.pkl"}
+
+    def test_regions_add_up_and_each_keeps_its_own_count_colour_and_file(
+        self, explorer, subset_run, table
+    ):
+        def chips(*particles: int) -> list:
+            return [{"region": i, "particles": n} for i, n in enumerate(particles)]
+
+        left = _rows_inside(table, explorer.select_region(**LEFT))
+        assert explorer.state()["selection"] == _selected(len(left))  # no counters yet
+
+        right = _rows_inside(table, explorer.select_region(**RIGHT))
+        assert not set(left) & set(right)
+        assert explorer.selected_rows() == sorted(left + right)
+        assert explorer.state()["selection"] == _selected(
+            len(left) + len(right), chips=chips(len(left), len(right))
+        )
+
+        across = _rows_inside(table, explorer.lasso_region(ACROSS_LEFT))
+        three = explorer.state()
+        union = sorted(set(left) | set(right) | set(across))
+        assert set(left) & set(across), "the lasso was meant to overlap the first box"
+        assert explorer.selected_rows() == union
+        # A particle under two regions is counted in both, and once in the selection.
+        assert three["selection"] == _selected(
+            len(union), chips=chips(len(left), len(right), len(across))
+        )
+        assert len({region["colour"] for region in three["plot"]["regions"]}) == 3
+        _check(three["plot"], region_outlines=3, pending_outlines=0)
+        assert [explorer.chip_controls(region) for region in range(3)] == [
+            [
+                "Choose colour…",
+                "Keep only this lasso/box region",
+                "Save this region's indices as…",
+                "Remove this region from the selection",
+            ]
+        ] * 3
+
+        # Plotly reports a deselect while a selection is edited: the regions stay.
+        explorer.click_off_the_points()
+        assert explorer.state() == three
+
+        # A region's counter can be dragged off the points it hides; the others stay.
+        places = explorer.chip_places()
+        dropped_at = explorer.drag_chip(1, -60, 40)
+        moved = explorer.chip_places()
+        assert moved[1] == pytest.approx(dropped_at, abs=2) and moved[1] != places[1]
+        assert (moved[0], moved[2]) == (places[0], places[2])
+
+        explorer.also_save_inverse()  # a single region is saved without its inverse
+        explorer.open_region_save_dialog(1)
+        _check(
+            explorer.state()["dialog"],
+            title="Save region selection",
+            name="indices_region_2.pkl",
+            folder=subset_run.workdir,
+        )
+        explorer.open_folder("picked")
+        saved = os.path.join(subset_run.workdir, "picked", "indices_region_2.pkl")
+        assert explorer.save_here() == f"Saved {len(right)} indices to {saved}."
+        assert _pickled(saved).tolist() == subset_run.dataset_index[right].tolist()
+        assert not os.path.exists(saved.replace(".pkl", "_inverse.pkl"))
+
+    def test_a_region_can_be_removed_kept_alone_or_all_cleared(self, explorer, table):
+        left = _rows_inside(table, explorer.select_region(**LEFT))
+        explorer.select_region(**RIGHT)
+        across = _rows_inside(table, explorer.lasso_region(ACROSS_LEFT))
+
+        explorer.remove_region(1)
+        both = sorted(set(left) | set(across))
+        assert explorer.selected_rows() == both
+        counters = [
+            {"region": 0, "particles": len(left)},
+            {"region": 1, "particles": len(across)},
+        ]
+        assert explorer.state()["selection"] == _selected(len(both), chips=counters)
+
+        explorer.keep_only_region(1)
+        alone = explorer.state()
+        assert explorer.selected_rows() == across
+        assert alone["selection"] == _selected(len(across))
+        assert len(alone["plot"]["regions"]) == alone["plot"]["region_outlines"] == 1
+
+        explorer.clear_selection()
+        cleared = explorer.state()
+        assert cleared["selection"] == _selected(0)
+        _check(cleared["plot"], **NOTHING_MARKED)
+
+    def test_a_box_dragged_with_the_mouse_selects_the_particles_under_it(
+        self, explorer, table
+    ):
+        """The other journeys hand Plotly's selection event to the page, because the
+        tests' software renderer loses WebGL after a redraw. Here the mouse does it."""
+        if not explorer.state()["plot"]["webgl"]:
+            skip_or_fail_without_webgl("the browser gave the scatter no WebGL scene")
+        tooltip = explorer.drag_region(**LEFT)
+        state = explorer.state()
+        rows = explorer.selected_rows()
+        x_range, y_range = state["plot"]["x_range"], state["plot"]["y_range"]
+
+        def box(grow: float) -> dict:
+            """The dragged box in plot units, ``grow`` pixels larger on every side."""
+            x0, x1 = (x_range[0] + (x_range[1] - x_range[0]) * f for f in (0.05, 0.35))
+            y0, y1 = (y_range[0] + (y_range[1] - y_range[0]) * f for f in (0.05, 0.95))
+            dx, dy = (grow * (r[1] - r[0]) / 500 for r in (x_range, y_range))
+            x0, x1, y0, y1 = x0 - dx, x1 + dx, y0 - dy, y1 + dy
+            return {"corners": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]}
+
+        inner, outer = (set(_rows_inside(table, box(grow))) for grow in (-1, +1))
+        assert rows and inner <= set(rows) <= outer
+        assert state["selection"] == _selected(len(rows))
+        assert tooltip.startswith("Box filter: ")
+        assert tooltip.endswith("(val_x = UMAP1, val_y = UMAP2)")
+
+        explorer.drag_region(**RIGHT)
+        both = explorer.selected_rows()
+        assert set(rows) < set(both)
+        counters = [
+            {"region": 0, "particles": len(rows)},
+            {"region": 1, "particles": len(both) - len(rows)},
+        ]
+        assert explorer.state()["selection"] == _selected(len(both), chips=counters)
+
+
+class TestExplorerColours:
+    """A user colours the particles by a covariate and selects with its legend."""
+
+    def test_a_continuous_colour_selects_by_threshold_and_by_range(
+        self, explorer, table
+    ):
+        explorer.choose_colour("znorm")
+        state = explorer.state()
+        _check(state["plot"], colour="znorm", colour_kind="continuous")
+        _check(state["legend"], open=True, kind="histogram", heading="Range selection")
+        assert state["legend"]["box"] == {
+            "label": "Use as maximum (≤)",
+            "ticked": False,
+        }
+        znorm = table["znorm"]
+
+        def asked() -> dict:
+            return explorer.replies("/api/covariate_threshold_rows")[-1]["asked"]
+
+        def seen() -> tuple:
+            """The legend's note up to its numbers, and the particles selected."""
+            state = explorer.state()
+            note = state["legend"]["threshold"]
+            count, how = state["selection"]["count"], state["selection"]["made_with"]
+            return (
+                note.rstrip("0123456789. <=znorm"),
+                count,
+                how,
+                explorer.selected_rows(),
+            )
+
+        def expected(note: str, passing: np.ndarray) -> tuple:
+            rows = np.flatnonzero(passing).tolist()
+            return note, len(rows), "threshold" if rows else None, rows
+
+        explorer.click_histogram(0.5)
+        level = asked()["level"]
+        low, high = state["legend"]["values"]
+        assert level == pytest.approx((low + high) / 2, rel=0.01)
+        assert asked() == {"column": "znorm", "level": level, "use_max": False}
+        above = expected("Threshold: ≥", znorm >= level)
+        assert seen() == above
+
+        # Another palette redraws the points; the threshold and its particles stay.
+        explorer.choose_palette("Magma")
+        assert seen() == above
+        assert explorer.state()["legend"]["palette"] == "Magma"
+
+        explorer.tick_histogram_box()
+        assert asked() == {"column": "znorm", "level": level, "use_max": True}
+        assert seen() == expected("Threshold: ≤", znorm <= level)
+
+        explorer.drag_histogram(0.3, 0.7)
+        low, high = asked()["range_min"], asked()["range_max"]
+        assert asked() == {
+            "column": "znorm",
+            "range_min": low,
+            "range_max": high,
+            "invert_range": False,
+        }
+        assert seen() == expected("Range:", (znorm >= low) & (znorm <= high))
+        box = {"label": "Invert range selection", "ticked": False}
+        assert explorer.state()["legend"]["box"] == box
+
+        explorer.tick_histogram_box()
+        assert asked()["invert_range"] is True
+        assert seen() == expected("Outside", (znorm < low) | (znorm > high))
+
+        explorer.clear_selection()
+        assert seen() == ("", 0, None, [])
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="A redraw that keeps the selection (another palette) un-ticks the box"
+        " under the histogram: the legend then reads 'Threshold: ≥ x' and shades the"
+        " values above x, while the particles selected are still those below (the"
+        " legend is hidden for the redraw, which resets the box, before its state is"
+        " mirrored back from the page).",
+    )
+    def test_another_palette_keeps_a_maximum_a_maximum(self, explorer, table):
+        explorer.choose_colour("znorm")
+        explorer.click_histogram(0.5)
+        explorer.tick_histogram_box()
+        level = explorer.replies("/api/covariate_threshold_rows")[-1]["asked"]["level"]
+        below = np.flatnonzero(table["znorm"] <= level).tolist()
+        assert explorer.selected_rows() == below
+        explorer.choose_palette("Magma")
+        legend = explorer.state()["legend"]
+        assert explorer.selected_rows() == below
+        assert legend["box"]["ticked"] and legend["threshold"].startswith(
+            "Threshold: ≤"
+        )
+
+    def test_a_refused_threshold_request_still_selects_by_the_plotted_values(
+        self, explorer, table, browser_problems
+    ):
+        """The page asks the server which rows pass (the scatter may show only a sample
+        of them); when that fails it falls back on the values it plots."""
+        browser_problems.allow(r"HTTP 500 POST /api/covariate_threshold_rows")
+        route = "/api/covariate_threshold_rows"
+        znorm = table["znorm"]
+        explorer.choose_colour("znorm")
+        with _refused(explorer.page, f"**{route}"):
+            explorer.click_histogram(0.4)
+            level = explorer.replies(route)[-1]["asked"]["level"]
+            assert explorer.selected_rows() == np.flatnonzero(znorm >= level).tolist()
+            explorer.drag_histogram(0.3, 0.7)
+            asked = explorer.replies(route)[-1]["asked"]
+            inside = (znorm >= asked["range_min"]) & (znorm <= asked["range_max"])
+            assert explorer.selected_rows() == np.flatnonzero(inside).tolist()
+        assert [reply["status"] for reply in explorer.replies(route)] == [500, 500]
+
+    def test_a_discrete_colour_selects_by_category(self, explorer, table):
+        explorer.choose_colour("labels")
+        state = explorer.state()
+        # The page numbers the k-means clusters from 1.
+        members = {
+            str(label + 1): np.flatnonzero(table["labels"] == label).tolist()
+            for label in np.unique(table["labels"])
+        }
+        keys = sorted(members)
+        _check(state["plot"], colour="labels", colour_kind="discrete")
+        _check(state["legend"], kind="categories", invert=None)
+        assert state["legend"]["categories"] == [
+            dict(key=key, label=f"kmeans={key}", particles=len(members[key]), on=False)
+            for key in keys
+        ]
+        assert set(state["plot"]["category_colours"]) == set(keys)
+
+        def seen() -> tuple:
+            state = explorer.state()
+            on = [c["key"] for c in state["legend"]["categories"] if c["on"]]
+            return on, explorer.selected_rows(), state["selection"]["made_with"]
+
+        def expected(*on: str) -> tuple:
+            rows = sorted(row for key in on for row in members[key])
+            return list(on), rows, "categories" if rows else None
+
+        explorer.toggle_category(keys[1])
+        assert seen() == expected(keys[1])
+        assert explorer.state()["legend"]["invert"] == "Invert selection ⇄"
+        explorer.toggle_category(keys[3])
+        assert seen() == expected(keys[1], keys[3])
+        explorer.invert_categories()
+        assert seen() == expected(keys[0], keys[2], keys[4])
+        explorer.keep_only_category(keys[0])
+        assert seen() == expected(keys[0])
+
+        # A colour of the user's own for one category: its points take it.
+        colours = explorer.state()["plot"]["category_colours"]
+        explorer.recolour_category(keys[0], "#123456")
+        recoloured = {**colours, keys[0]: "#123456"}
+        assert explorer.state()["plot"]["category_colours"] == recoloured
+        assert seen() == expected(keys[0])
+
+        explorer.toggle_category(keys[0])
+        assert seen() == expected()
+        assert explorer.state()["selection"] == _selected(0)
+
+        # A selection made with the legend of one colour goes when another is chosen.
+        explorer.toggle_category(keys[2])
+        explorer.choose_colour("znorm")
+        assert explorer.state()["selection"] == _selected(0)
+        assert explorer.selected_rows() == []
+
+    def test_an_extra_covariate_is_loaded_from_a_pkl_through_the_file_browser(
+        self, open_explorer, dashboard_workdir, tmp_path, browser_problems
+    ):
+        """On a run of its own: a loaded covariate becomes a column on the server."""
+        workdir = _copy_of_run(dashboard_workdir, tmp_path / "cryo_out")
+        analysis = Path(workdir, f"analyze.{max(list_z_epochs(workdir))}")
+        grades = np.array(["good", "bad", "fair"], dtype=object)
+        _pickle_to(analysis / "grade.pkl", grades[np.arange(N_PARTICLES) % 3])
+        _pickle_to(analysis / "too_short.pkl", np.arange(7.0))
+        os.mkdir(Path(workdir, "more"))
+        doses = np.linspace(1.0, 2.0, N_PARTICLES)
+        _pickle_to(Path(workdir, "more", "dose.pkl"), doses)
+        browser_problems.allow(r"HTTP 400 POST /api/load_covariate_pkl")
+
+        with dashboard_live_server(workdir) as url:
+            explorer = open_explorer(url)
+            explorer.choose_colour("znorm")
+            explorer.open_covariate_dialog()
+            state = explorer.state()
+            assert state["colour"] == "znorm"  # the menu went back to the colour shown
+            _check(
+                state["dialog"],
+                kind="covariate",
+                title="Load covariate from .pkl",
+                folder=str(analysis),
+                note="",
+            )
+            listed = set(state["dialog"]["entries"])
+            assert {"grade.pkl", "too_short.pkl", "umap.pkl"} <= listed
+
+            refusal = (
+                "Covariate length 7 does not match particle count 100"
+                " (plot_df row count)."
+            )
+            assert explorer.pick_file("too_short.pkl") == refusal
+            state = explorer.state()
+            assert (state["plot"]["note"], state["colour"]) == (refusal, "znorm")
+
+            explorer.go_up()
+            explorer.open_folder("more")
+            assert explorer.state()["dialog"]["entries"] == ["dose.pkl"]
+            assert explorer.pick_file("dose.pkl") == ""
+            state = explorer.state()
+            _check(state["plot"], colour="dose", colour_kind="continuous")
+            assert state["colour"] == "dose" and "dose" in state["colours"]
+            assert state["legend"]["values"] == pytest.approx([1.0, 2.0], abs=0.1)
+
+            explorer.open_covariate_dialog()
+            assert explorer.pick_file("grade.pkl") == ""
+            state = explorer.state()
+            _check(state["plot"], colour="grade", colour_kind="discrete")
+            counted = {c["key"]: c["particles"] for c in state["legend"]["categories"]}
+            assert counted == {"bad": 33, "fair": 33, "good": 34}
+
+            explorer.open_covariate_dialog()
+            explorer.close_dialog()
+            assert explorer.state()["colour"] == "grade"
+            # A page opened afterwards offers the loaded columns too.
+            assert {"dose", "grade"} <= set(open_explorer(url).state()["colours"])
+
+
+class TestExplorerKeepsTheLastChoice:
+    """Two requests overlap: the page must end where the second action put it."""
+
+    @pytest.mark.parametrize("first_reply", ["arrives", "fails"])
+    def test_a_second_colour_choice_wins_over_a_late_first_reply(
+        self, explorer, browser_problems, first_reply
+    ):
+        """Colour by k-means labels, then by ``znorm`` before the first figure is there.
+        The first request has been replaced: neither its figure nor its failure may
+        reach the page."""
+        if first_reply == "fails":
+            browser_problems.allow(r"HTTP 500 GET /api/scatter", r"simulated failure")
+        with HeldReplies(
+            explorer.page, "**/api/scatter?*", lambda r: "color=labels" in r.url
+        ) as held:
+            explorer.choose("sc", "labels")
+            held.wait_for(1)
+            explorer.choose_colour("znorm")
+            explorer.wait_still()
+            settled = explorer.state()
+            if first_reply == "arrives":
+                held.release()
+            else:
+                held.fail(0)
+            explorer.settle()
+            explorer.wait_still()
+        assert explorer.state() == settled
+        _check(settled["plot"], colour="znorm", colour_kind="continuous", note="")
+        assert settled["plot"]["drawing"] is False
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="The reply to a replaced threshold request is applied when it arrives:"
+        " the selection then holds the particles of the first threshold while the"
+        " legend shows the second (applyExplorerContinuousFilter in"
+        " particle_explorer_page.js does not check that its request is the latest).",
+    )
+    def test_a_second_threshold_wins_over_a_late_first_reply(self, explorer, table):
+        explorer.choose_colour("znorm")
+        route = "**/api/covariate_threshold_rows"
+        with HeldReplies(explorer.page, route) as held:
+            explorer.press_histogram(0.2)
+            held.wait_for(1)
+            explorer.press_histogram(0.6)
+            held.wait_for(2)
+            with explorer.page.expect_response(route):
+                held.release(1)
+            explorer.wait_idle()
+            with explorer.page.expect_response(route):
+                held.release(0)
+            explorer.wait_idle()
+            explorer.wait_still()
+            level = held.requests[1].post_data_json["level"]
+        assert explorer.state()["legend"]["threshold"].startswith("Threshold: ≥ ")
+        passing = np.flatnonzero(table["znorm"] >= level).tolist()
+        assert explorer.selected_rows() == passing
+
+
+class TestExplorerImageCache:
+    """A user loads particle images and looks at them in the grid."""
+
+    def test_the_cache_grows_as_asked_and_the_grid_shows_its_particles(
+        self, explorer, subset_run, table
+    ):
+        # The arrow keys step the size by its power of ten, up to the plotted particles.
+        up = [explorer.press_in_cache_size("ArrowUp") for _ in range(11)]
+        assert up == [2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 30]
+        build = explorer.state()["cache"]["build"]["label"]
+        assert build == "Build new cache with 30 images"
+        assert [explorer.press_in_cache_size("ArrowDown") for _ in range(3)] == [
+            20,
+            10,
+            1,
+        ]
+
+        explorer.build_cache(12)
+        built = explorer.replies("/api/preload_images")[-1]
+        assert built["asked"] == {
+            "x": "UMAP1",
+            "y": "UMAP2",
+            "cache_size": 12,
+            "restrict_to_scatter_plot": True,
+            "scatter_max_points": 200_000,
+        }
+        cached = set(built["reply"]["rows"])
+        state = explorer.state()
+        assert len(cached) == 12
+        assert state["cache"] == _cache(12)
+        cells = state["grid"]["cells"]
+        shown = [cell["row"] for cell in cells]
+        assert state["grid"]["open"] and all(cell["image"] for cell in cells)
+        assert state["grid"]["choose_tilt"] is None  # no tilts to choose in this run
+        assert len(set(shown)) == 9 and set(shown) <= cached
+        # Each image is that of its particle, and each letter sits on its point.
+        assert _particles_shown(explorer) == {r: subset_run.image[r] for r in shown}
+        assert state["plot"]["letters"] == list("ABCDEFGHJ")
+        for (letter, x, y), cell in zip(explorer.letter_places(), cells):
+            row = cell["row"]
+            assert letter == cell["letter"]
+            assert (x, y) == pytest.approx((table["UMAP1"][row], table["UMAP2"][row]))
+
+        explorer.build_cache(30)
+        grown = explorer.replies("/api/preload_images")[-1]
+        _check(grown["asked"], cache_size=30, response_mode="delta")
+        added = set(grown["reply"]["rows"])
+        assert len(added) == 18 and not added & cached
+        cached |= added
+        assert explorer.state()["cache"] == _cache(30)
+
+        # A larger grid keeps the particles it showed and is lettered by the same rule
+        # as the server's volume grids.
+        before = {cell["row"] for cell in explorer.state()["grid"]["cells"]}
+        explorer.set_grid_size(5)
+        grid = explorer.state()["grid"]
+        shown = {cell["row"] for cell in grid["cells"]}
+        letters = [cell["letter"] for cell in grid["cells"]]
+        assert letters == [montage_cell_label(i) for i in range(25)]
+        assert before <= shown <= cached and len(shown) == 25
+        assert grid["resample_label"] == "Randomly reselect 25 grid images"
+        explorer.resample_grid()
+        assert {cell["row"] for cell in explorer.state()["grid"]["cells"]} <= cached
+
+        # With a selection the grid shows its cached particles first, the rest faded.
+        selected = set(_rows_inside(table, explorer.select_region(**LEFT)))
+        missing = selected - cached
+        state = explorer.state()
+        note = f"{len(selected & cached)} of 30 cached images in selection."
+        assert state["cache"] == _cache(30, len(missing), note=note)
+        cells = state["grid"]["cells"]
+        in_selection = sum(cell["row"] in selected for cell in cells)
+        assert in_selection == min(25, len(selected & cached))
+        assert all(cell["faded"] == (cell["row"] not in selected) for cell in cells)
+
+        explorer.add_selection_images()
+        fetched = explorer.replies("/api/preload_images")[-1]
+        assert set(fetched["asked"]["selected_rows"]) == missing
+        assert set(fetched["reply"]["rows"]) == missing
+        cached |= missing
+        state = explorer.state()
+        assert state["cache"] == _cache(len(cached))
+        shown = [cell["row"] for cell in state["grid"]["cells"]]
+        assert set(shown) <= selected or len(selected) < 25
+        assert _particles_shown(explorer) == {r: subset_run.image[r] for r in shown}
+
+        explorer.load_all_images()
+        assert explorer.state()["cache"] == _cache(100)
+
+        explorer.clear_cache()
+        state = explorer.state()
+        assert state["cache"] == _cache(0, len(selected))
+        _check(state["grid"], can_resample=False, **NO_GRID)
+        assert state["plot"]["letters"] == []
+        assert not any(cell["image"] for cell in state["grid"]["cells"])
+        assert PRELOAD_CACHE == {}  # the server dropped its thumbnails too
+
+    def test_colour_and_axis_changes_keep_the_cache_and_reset_only_what_they_must(
+        self, explorer, table
+    ):
+        explorer.build_cache(30)
+        cached = set(explorer.replies("/api/preload_images")[-1]["reply"]["rows"])
+        explorer.invert_contrast()
+        selected = _rows_inside(table, explorer.select_region(**LEFT))
+        shown = sorted(cell["row"] for cell in explorer.state()["grid"]["cells"])
+
+        def kept() -> dict:
+            state = explorer.state()
+            return dict(
+                images=state["cache"]["images"],
+                inverted=state["grid"]["inverted"],
+                grid=state["grid"]["open"],
+                selected=explorer.selected_rows(),
+                regions=len(state["plot"]["regions"]),
+            )
+
+        all_of_it = dict(
+            images=30, inverted=True, grid=True, selected=selected, regions=1
+        )
+        assert kept() == all_of_it
+
+        # Another colour: same particles in the grid, now captioned and ordered by it.
+        explorer.choose_colour("labels")
+        cells = explorer.state()["grid"]["cells"]
+        assert kept() == all_of_it
+        assert sorted(cell["row"] for cell in cells) == shown
+        clusters = [int(table["labels"][cell["row"]]) + 1 for cell in cells]
+        captions = [cell["caption"] for cell in cells]
+        assert captions == [f"k-means cluster = {cluster}" for cluster in clusters]
+        assert clusters == sorted(clusters)
+
+        explorer.choose_colour("znorm")
+        cells = explorer.state()["grid"]["cells"]
+        assert kept() == all_of_it
+        assert sorted(cell["row"] for cell in cells) == shown
+        values = [table["znorm"][cell["row"]] for cell in cells]
+        assert [cell["caption"] for cell in cells] == [f"znorm={v:.2f}" for v in values]
+        assert values == sorted(values)
+
+        # Another axis: the selection goes (its region was drawn on the old axes), the
+        # cache and the grid stay, and the letters sit on the points of the new plot.
+        explorer.choose_y("z0")
+        state = explorer.state()
+        without_selection = {**all_of_it, "selected": [], "regions": 0}
+        assert kept() == without_selection
+        assert state["selection"] == _selected(0)
+        assert state["cache"] == _cache(30)
+        cells = state["grid"]["cells"]
+        assert all(cell["image"] for cell in cells)
+        assert {cell["row"] for cell in cells} <= cached
+        for (letter, x, y), cell in zip(explorer.letter_places(), cells):
+            row = cell["row"]
+            assert (x, y) == pytest.approx((table["UMAP1"][row], table["z0"][row]))
+
+        # No colour, then nothing: the page stays as it is.
+        explorer.choose_colour("none")
+        explorer.wait_still()
+        state = explorer.state()
+        assert [cell["caption"] for cell in state["grid"]["cells"]] == [""] * 9
+        assert kept() == without_selection
+        explorer.settle()
+        explorer.wait_still()
+        assert explorer.state() == state
+
+    def test_a_click_on_a_point_moves_the_grid_to_it_and_a_double_click_fetches_it(
+        self, explorer, subset_run, table
+    ):
+        explorer.build_cache(30)
+        cached = sorted(explorer.replies("/api/preload_images")[-1]["reply"]["rows"])
+        place = np.column_stack([table["UMAP1"], table["UMAP2"]])
+
+        shown = {cell["row"] for cell in explorer.state()["grid"]["cells"]}
+        clicked = next(row for row in cached if row not in shown)
+        explorer.click_point(clicked)
+        distance = np.linalg.norm(place[cached] - place[clicked], axis=1)
+        nearest = {cached[i] for i in np.argsort(distance)[:9]}
+        cells = explorer.state()["grid"]["cells"]
+        assert {cell["row"] for cell in cells} == nearest
+
+        other = next(row for row in range(N_PARTICLES) if row not in cached)
+        explorer.double_click_point(other)
+        state = explorer.state()
+        rows = [cell["row"] for cell in state["grid"]["cells"]]
+        assert rows == [other, *(cell["row"] for cell in cells[1:])]
+        assert state["cache"]["images"] == 31
+        assert _particles_shown(explorer)[other] == subset_run.image[other]
+        fetched = explorer.replies("/api/preload_images")[-1]["asked"]
+        assert fetched["selected_rows"] == [other]
+
+    def test_a_failed_build_says_why_and_the_button_works_again(
+        self, explorer, browser_problems
+    ):
+        browser_problems.allow(
+            r"HTTP 500 POST /api/preload_images",
+            r"console error: (preload|chunked preload|build cache) failed",
+        )
+        with HeldReplies(explorer.page, "**/api/preload_images") as held:
+            explorer.press_build(12)
+            held.wait_for(1)
+            assert explorer.state()["cache"]["loading"] is True
+            held.fail(0)
+            explorer.wait_state("!s.cache.loading && s.cache.note !== ''")
+        build = {"label": "Build new cache with 12 images", "enabled": True}
+        failed = _cache(0, size=12, note="simulated failure", build=build)
+        assert explorer.state()["cache"] == failed
+        explorer.build_cache(12)
+        assert explorer.state()["cache"] == _cache(12)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="The grid letters are a second trace of the scatter and take part in"
+        " Plotly's autorange: a letter on an outermost point widens the axes, so the"
+        " plotted range depends on which particles the grid happens to show (they are"
+        " drawn at random), and the points shift when the grid changes.",
+    )
+    def test_the_plot_keeps_its_axis_ranges_when_grid_letters_are_put_on_it(
+        self, explorer
+    ):
+        opened = explorer.state()["plot"]
+        explorer.build_cache(16)
+        explorer.set_grid_size(4)  # every cached particle is shown, whatever the draw
+        explorer.wait_still()
+        lettered = explorer.state()["plot"]
+        assert len(lettered["letters"]) == 16
+        _check(lettered, x_range=opened["x_range"], y_range=opened["y_range"])
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="The server keeps its thumbnails per pair of axes, the page keeps one"
+        " cache: after an axis change the server starts a new list for the new axes and"
+        " sends as many images as the whole size asked for, on top of those the page"
+        " has (12 cached, 20 asked for: 29).",
+    )
+    def test_after_an_axis_change_the_cache_grows_to_the_size_asked_for(self, explorer):
+        explorer.build_cache(12)
+        explorer.choose_y("z0")
+        explorer.build_cache(20)
+        assert explorer.state()["cache"]["images"] == 20
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="The server remembers the thumbnails it made for a page that has been"
+        " reloaded since. To the new page it sends only what exceeds that list, so a"
+        " cache of 12 cannot be expanded to 20 when the server already holds 30: the"
+        " page stays at 12 and notes that it could not add more.",
+    )
+    def test_after_a_reload_the_cache_can_still_be_expanded(self, explorer):
+        explorer.build_cache(30)
+        explorer.open()
+        explorer.build_cache(12)
+        explorer.press_build(20)
+        explorer.wait_idle()
+        explorer.settle()
+        assert explorer.state()["cache"]["images"] == 20
+
+
+class TestExplorerRedraws:
+    """A control change should draw the scatter once.
+
+    Every Plotly call that touches a trace or the selection redraws all the points.
+    After drawing a new figure the page used to add the grid-letter trace, re-apply the
+    selection and re-draw the region outlines as six more such calls (and a dozen more
+    on an axis change, on a plot it was about to replace).
     """
 
-    @pytest.fixture
-    def tilt_client(self, tilt_abinit_workdir: str):
-        app = dash_app.create_app(workdir=tilt_abinit_workdir)
-        with app.test_client() as client:
-            yield client
+    def test_opening_and_each_change_of_colour_or_axis_draw_the_scatter_once(
+        self, browser_page, subset_url
+    ):
+        # In a tab of its own: the count stays with the tab.
+        explorer = ExplorerPage(browser_page, subset_url)
+        explorer.count_draws()
+        explorer.open()
+        assert explorer.draws() == ["newPlot"]
 
-    def test_detected_from_the_training_section_of_the_config(self) -> None:
-        assert is_tilt_series_abinit({"training": {"subtomogram_averaging": True}})
-        assert not is_tilt_series_abinit({"training": {"subtomogram_averaging": False}})
-        assert not is_tilt_series_abinit({"training": {}})
-        assert not is_tilt_series_abinit({"training": None})
-        assert not is_tilt_series_abinit({"model_args": {"encode_mode": "tilt"}})
+        explorer.choose_colour("labels")
+        assert explorer.draws() == ["react"]
 
-    def test_rows_are_particles(self, tilt_abinit_workdir: str) -> None:
-        exp = load_experiment(tilt_abinit_workdir)
-        n_particles = exp.z.shape[0]
-        assert exp.tilt_abinit is True
-        assert len(exp.plot_df) == n_particles
-        np.testing.assert_array_equal(exp.all_indices, np.arange(n_particles))
-        # Per-tilt poses and CTF values cannot be attached to per-particle rows.
-        for col in ("theta", "tx", "df1"):
-            assert col not in exp.plot_df.columns, col
-        assert exp.particle_images_unavailable == TILT_ABINIT_NO_IMAGES_MSG
-        assert exp.selection_export_unavailable == TILT_ABINIT_NO_EXPORT_MSG
+        # A legend switch marks its particles; with no lasso or box on the plot there is
+        # no selection geometry to clear.
+        key = explorer.state()["legend"]["categories"][0]["key"]
+        explorer.toggle_category(key)
+        draws = explorer.draws(quiet_ms=400)
+        assert explorer.state()["plot"]["marked"] > 0
+        assert set(draws) == {"restyle"} and len(draws) <= 2
 
-    def test_filter_over_tilt_images_does_not_renumber_the_particles(
-        self, dashboard_workdir: str, tmp_path
-    ) -> None:
-        workdir = _copy_run_without_weights(dashboard_workdir, tmp_path / "cryo_out")
-        n_tilt_images = 100 * TILTS_PER_PARTICLE
-        _rewrite_as_tilt_abinit_run(workdir, ind=np.arange(0, n_tilt_images, 2))
-        exp = load_experiment(workdir)
-        np.testing.assert_array_equal(exp.all_indices, np.arange(exp.z.shape[0]))
+        # The selection and its region come with the one draw of a colour change.
+        explorer.select_region(**LEFT)
+        marked = explorer.state()["plot"]["marked"]
+        explorer.draws(quiet_ms=400)
+        explorer.choose_colour("znorm")
+        assert explorer.draws() == ["react"]
+        _check(explorer.state()["plot"], marked=marked, region_outlines=1)
 
-    def test_saving_a_selection_is_refused_and_nothing_is_written(
-        self, tilt_client, tmp_path
-    ) -> None:
-        r = tilt_client.post(
-            "/api/save_selection",
-            json={
-                "rows": [0, 1, 2],
-                "basename": "picked",
-                "sel_dir": str(tmp_path),
-                "save_inverse": True,
-            },
+        # An axis change takes the region outline off the plot: Plotly keeps the drawn
+        # outline of a shape that a new figure merely no longer has, so it is deleted,
+        # which redraws no points.
+        explorer.choose_x("z0")
+        draws = explorer.draws()
+        _check(explorer.state()["plot"], **NOTHING_MARKED)
+        assert draws.count("react") == 1 and set(draws) <= {"react", "relayout"}
+        assert draws.count("relayout") <= 2
+
+
+class TestTiltSeriesExplorer:
+    """The explorer of a tilt-series run: a row per particle, several images of each."""
+
+    def test_the_grid_shows_the_lowest_dose_tilt_and_steps_through_the_others(
+        self, open_explorer, tilt_url, tilt_run, tilt_client, browser_problems
+    ):
+        explorer = open_explorer(tilt_url)
+        state = explorer.state()
+        assert state["plot"]["points"] == N_PARTICLES
+        assert state["notices"] == {"images": "", "saving": TILT_ABINIT_NO_EXPORT_MSG}
+        # Poses and CTF values are per tilt image: they cannot be axes of particles.
+        assert not {"theta", "tx", "df1"} & set(state["axes"])
+
+        explorer.build_cache(9)
+        grid = explorer.state()["grid"]
+        cells = grid["cells"]
+        rows = [cell["row"] for cell in cells]
+        lowest = {row: tilt_run.image[row][0] for row in rows}
+        assert _particles_shown(explorer) == lowest
+        assert grid["choose_tilt"] is False  # the switch is offered, and off
+        assert [cell["tilt"] for cell in cells] == [None] * 9
+        for row, src in explorer.grid_images().items():
+            first = tilt_client.get(f"/api/particle_tilt_image?row={row}&tilt=0")
+            assert src == "data:image/jpeg;base64," + first.get_json()["image"]
+
+        explorer.choose_tilt()
+        cells = explorer.state()["grid"]["cells"]
+        steps = [(cell["tilt"], cell["earlier"], cell["later"]) for cell in cells]
+        assert steps == [("Lowest dose", False, True)] * 9
+
+        def first_cell() -> tuple:
+            cell = explorer.state()["grid"]["cells"][0]
+            image = _particles_shown(explorer)[rows[0]]
+            return cell["tilt"], cell["earlier"], cell["later"], image
+
+        by_dose = tilt_run.image[rows[0]].tolist()
+        seen = []
+        for step in (+1, +1, -1, -1):
+            explorer.step_tilt(0, step)
+            seen.append(first_cell())
+        assert seen == [
+            ("Tilt 2 of 3", True, True, by_dose[1]),
+            ("Tilt 3 of 3", True, False, by_dose[2]),  # no later tilt to step to
+            ("Tilt 2 of 3", True, True, by_dose[1]),
+            ("Lowest dose", False, True, by_dose[0]),  # none earlier
+        ]
+        assert _particles_shown(explorer) == lowest  # the other cells did not move
+
+        # Without the switch every cell is back on its lowest dose.
+        explorer.step_tilt(0, +1)
+        explorer.choose_tilt(False)
+        cells = explorer.state()["grid"]["cells"]
+        assert [cell["tilt"] for cell in cells] == [None] * 9
+        assert _particles_shown(explorer) == lowest
+
+        # Index files of such a run could list tilt images: saving is refused.
+        browser_problems.allow(r"HTTP 400 POST /api/save_selection")
+        explorer.select_region(**LEFT)
+        assert explorer.save_as_indices_pkl() == TILT_ABINIT_NO_EXPORT_MSG
+        assert not os.path.exists(os.path.join(tilt_run.workdir, "indices.pkl"))
+
+    def test_two_quick_steps_end_on_the_second_tilt_when_the_first_image_comes_last(
+        self, open_explorer, tilt_url, tilt_run
+    ):
+        explorer = open_explorer(tilt_url)
+        explorer.build_cache(9)
+        explorer.choose_tilt()
+        row = explorer.state()["grid"]["cells"][0]["row"]
+        with HeldReplies(
+            explorer.page, "**/api/particle_tilt_image?*", lambda r: "tilt=1" in r.url
+        ) as held:
+            explorer.press_tilt_arrow(0, +1)
+            held.wait_for(1)
+            with explorer.page.expect_response(lambda r: "tilt=2" in r.url):
+                explorer.press_tilt_arrow(0, +1)
+            held.release()
+            explorer.settle()
+        _check(explorer.state()["grid"]["cells"][0], tilt="Tilt 3 of 3", later=False)
+        assert _particles_shown(explorer)[row] == tilt_run.image[row][2]
+
+    def test_a_run_without_a_tilt_map_says_what_is_off_and_plots_its_particles(
+        self, open_explorer, tilt_abinit_workdir, browser_problems
+    ):
+        """Row ``i`` of such a run is particle ``i``, but image ``i`` of its stack is a
+        tilt image of some other particle: no image is better than a wrong one."""
+        browser_problems.allow(
+            r"HTTP 400 POST /api/preload_images",
+            r"console error: (preload|chunked preload|build cache) failed",
         )
-        assert r.status_code == 400
-        assert r.get_json()["error"] == TILT_ABINIT_NO_EXPORT_MSG
-        assert list(tmp_path.iterdir()) == []
+        notices = {
+            "images": TILT_ABINIT_NO_IMAGES_MSG,
+            "saving": TILT_ABINIT_NO_EXPORT_MSG,
+        }
+        with dashboard_live_server(tilt_abinit_workdir) as url:
+            explorer = open_explorer(url)
+            assert sorted(explorer.points()) == list(range(N_PARTICLES))
+            assert explorer.state()["notices"] == notices
+            explorer.press_build(9)
+            explorer.wait_state("!s.cache.loading && s.cache.note !== ''")
+            state = explorer.state()
+            _check(state["cache"], images=0, note=TILT_ABINIT_NO_IMAGES_MSG)
+            _check(state["grid"], open=False, choose_tilt=None)
+
+
+# ---------------------------------------------------------------------------
+# Server replies
+# ---------------------------------------------------------------------------
+
+
+class TestSaveSelectionReplies:
+    """``/api/save_selection``, asked for what the page cannot be made to ask."""
+
+    def test_rows_are_saved_once_each_as_dataset_indices_under_the_default_name(
+        self, subset_client, subset_run, tmp_path
+    ):
+        reply = subset_client.post(
+            "/api/save_selection",
+            json={"rows": [4, 2, 2, 0], "sel_dir": str(tmp_path), "basename": " "},
+        )
+        assert reply.get_json() == {
+            "ok": True,
+            "path": str(tmp_path / "indices.pkl"),
+            "n_selected": 3,
+        }
+        saved = _pickled(tmp_path / "indices.pkl")
+        assert saved.tolist() == subset_run.dataset_index[[0, 2, 4]].tolist()
+        assert os.listdir(tmp_path) == ["indices.pkl"]  # no inverse unless asked for
+
+    @pytest.mark.parametrize(
+        "client, body, error",
+        [
+            ("subset_client", {}, "No particles selected."),
+            ("subset_client", {"rows": []}, "No particles selected."),
+            ("subset_client", {"rows": ["first"]}, "Invalid row list."),
+            (
+                "subset_client",
+                {"rows": [0, N_PARTICLES + 5]},
+                "Row index out of range.",
+            ),
+            ("subset_client", {"rows": [-1, 0]}, "Row index out of range."),
+            (
+                "subset_client",
+                {"rows": [0], "sel_dir": "{folder}/nowhere"},
+                "Directory does not exist: {folder}/nowhere",
+            ),
+            ("tilt_client", {"rows": [0, 1, 2]}, TILT_ABINIT_NO_EXPORT_MSG),
+        ],
+    )
+    def test_a_selection_that_cannot_be_saved_is_refused_and_nothing_is_written(
+        self, request, tmp_path, client, body, error
+    ):
+        body = {
+            "basename": "refused",
+            "sel_dir": "{folder}",
+            "save_inverse": True,
+            **body,
+        }
+        body["sel_dir"] = body["sel_dir"].format(folder=tmp_path)
+        reply = request.getfixturevalue(client).post("/api/save_selection", json=body)
+        assert (reply.status_code, reply.get_json()["error"]) == (
+            400,
+            error.format(folder=tmp_path),
+        )
+        assert os.listdir(tmp_path) == []
+
+
+class TestColourThresholdReplies:
+    """``/api/covariate_threshold_rows``: the rows a histogram selection stands for."""
+
+    @pytest.mark.parametrize(
+        "body, passing",
+        [
+            ({"level": 2.5}, lambda v: v >= 2.5),
+            ({"level": 2.5, "use_max": True}, lambda v: v <= 2.5),
+            ({"level": 1e30}, lambda v: v >= 1e30),
+            ({"range_min": 2.0, "range_max": 3.0}, lambda v: (v >= 2.0) & (v <= 3.0)),
+            ({"range_min": 3.0, "range_max": 2.0}, lambda v: (v >= 2.0) & (v <= 3.0)),
+            (
+                {"range_min": 2.0, "range_max": 3.0, "invert_range": True},
+                lambda v: (v < 2.0) | (v > 3.0),
+            ),
+            (
+                {"range_min": -1e30, "range_max": 1e30, "invert_range": True},
+                lambda v: v != v,
+            ),
+        ],
+    )
+    def test_the_rows_that_pass_are_those_of_the_table(
+        self, subset_client, table, body, passing
+    ):
+        reply = subset_client.post(
+            "/api/covariate_threshold_rows", json={"column": "znorm", **body}
+        )
+        rows = np.flatnonzero(passing(table["znorm"])).tolist()
+        assert reply.get_json() == {"rows": rows, "n": len(rows)}
+
+    @pytest.mark.parametrize(
+        "body, error",
+        [
+            ({"column": "not_a_column", "level": 0.0}, "Invalid column."),
+            ({"level": 0.0}, "Invalid column."),
+            ({"column": "index", "level": 0.0}, "Cannot threshold index column."),
+            ({"column": "znorm", "level": "high"}, "Invalid threshold level."),
+            ({"column": "znorm"}, "Invalid threshold level."),
+            (
+                {"column": "znorm", "range_min": "low", "range_max": 1.0},
+                "Invalid range bounds.",
+            ),
+        ],
+    )
+    def test_a_threshold_that_makes_no_sense_is_refused(
+        self, subset_client, body, error
+    ):
+        reply = subset_client.post("/api/covariate_threshold_rows", json=body)
+        assert (reply.status_code, reply.get_json()) == (
+            400,
+            {"error": error, "rows": []},
+        )
+
+
+@pytest.fixture
+def star_file_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every star file parsed while the test runs, in order."""
+    import cryodrgn.dataset
+    import cryodrgn.starfile
+
+    reads: list[str] = []
+    parse_star = cryodrgn.starfile.parse_star
+
+    def counting_parse_star(path, *args, **kwargs):
+        reads.append(str(path))
+        return parse_star(path, *args, **kwargs)
+
+    monkeypatch.setattr(cryodrgn.starfile, "parse_star", counting_parse_star)
+    monkeypatch.setattr(cryodrgn.dataset, "parse_star", counting_parse_star)
+    return reads
+
+
+class TestTiltSeriesStarFileIsReadLate:
+    """Parsing a large star file takes long: loading a tilt-series run must not do it.
+
+    The tilt map (which images are a particle's) is read once, when something first
+    needs a particle image.
+    """
+
+    def test_the_star_file_is_read_by_the_first_image_request_not_by_loading(
+        self, dashboard_workdir: str, tmp_path, star_file_reads: list[str]
+    ) -> None:
+        workdir, _kept = _tilt_abinit_run_with_star(dashboard_workdir, tmp_path)
+        exp = load_experiment(workdir)
+        assert exp.can_preview_particles
+        assert star_file_reads == []
+
+        assert exp.particle_images_unavailable is None
+        n_reads = len(star_file_reads)
+        assert n_reads > 0
+        assert exp.tilt_count_for_row(0) == TILTS_PER_PARTICLE
+        assert exp.image_stack_index(1, 2) == 1 * TILTS_PER_PARTICLE + 2
+        assert len(star_file_reads) == n_reads
+
+    def test_requests_arriving_together_read_the_star_file_once(
+        self, dashboard_workdir: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from cryodrgn.dashboard import tilt_images
+
+        workdir, _kept = _tilt_abinit_run_with_star(dashboard_workdir, tmp_path)
+        exp = load_experiment(workdir)
+        build = tilt_images.build_tilt_by_particle
+        builds: list[int] = []
+        asking = [threading.Event() for _ in range(4)]
+        go_on = threading.Event()
+
+        def held_build(*args, **kwargs):
+            # The first read does not finish before every request has asked for the map.
+            builds.append(1)
+            go_on.wait(timeout=30)
+            return build(*args, **kwargs)
+
+        monkeypatch.setattr(tilt_images, "build_tilt_by_particle", held_build)
+        maps: list[object] = []
+
+        def ask(mine: threading.Event) -> None:
+            mine.set()
+            maps.append(exp.tilt_by_particle)
+
+        threads = [threading.Thread(target=ask, args=(event,)) for event in asking]
+        for th in threads:
+            th.start()
+        assert all(event.wait(timeout=30) for event in asking)
+        go_on.set()
+        for th in threads:
+            th.join()
+        assert len(builds) == 1
+        assert len(maps) == 4 and all(m is maps[0] and m is not None for m in maps)
+
+    def test_only_a_page_that_shows_images_reads_the_star_file(
+        self, dashboard_workdir: str, tmp_path, star_file_reads: list[str]
+    ) -> None:
+        workdir, _kept = _tilt_abinit_run_with_star(dashboard_workdir, tmp_path)
+        app = dash_app.create_app(workdir=workdir)
+        with app.test_client() as client:
+            for path in ("/", "/pairplot", "/latent-3d", "/trajectory"):
+                assert client.get(path).status_code == 200, path
+            assert star_file_reads == []
+            assert client.get("/explorer").status_code == 200
+        assert star_file_reads
+
+
+class TestTiltSeriesReplies:
+    """What the routes say of tilt-series ab initio runs: rows are particles, images are
+    per tilt, and the run's index files may list either."""
+
+    @pytest.mark.parametrize(
+        "ask, answer",
+        [
+            ("row=5&tilt=0", (0, 0)),
+            ("row=5&tilt=1", (1, 1)),
+            ("row=5&tilt=2", (2, 2)),
+            ("row=5&tilt=99", (2, 2)),  # past the last tilt: the last
+            ("row=5&tilt=-3", (0, 0)),  # before the first: the first
+            ("row=6", (0, 0)),
+            ("row=100", "row is outside the particle table."),
+            ("row=-1", "row is outside the particle table."),
+            ("row=five", "row and tilt must be integers."),
+            ("tilt=1", "row and tilt must be integers."),
+        ],
+    )
+    def test_a_tilt_image_is_named_by_row_and_dose_rank(
+        self, tilt_client, tilt_run, ask, answer
+    ):
+        reply = tilt_client.get(f"/api/particle_tilt_image?{ask}")
+        if isinstance(answer, str):
+            assert (reply.status_code, reply.get_json()) == (400, {"error": answer})
+            return
+        told = reply.get_json()
+        row = int(ask.split("&")[0].split("=")[1])
+        assert (told["tilt"], told["n_tilts"]) == (answer[0], TILTS_PER_PARTICLE)
+        assert _hand_image_in(told["image"]) == tilt_run.image[row][answer[1]]
+
+    def test_a_run_that_is_no_tilt_series_has_no_tilt_images(self, subset_client):
+        reply = subset_client.get("/api/particle_tilt_image?row=0&tilt=0")
+        assert (reply.status_code, reply.get_json()) == (
+            400,
+            {"error": "This run has no tilt images to choose."},
+        )
+
+    @pytest.mark.parametrize(
+        "kept_by, tilts_of_row",
+        [
+            # (how the config says what the run read) -> star rows of plot rows 0, 5, 99
+            ("particles in ind", {0: [0, 1, 2], 5: [18, 19, 20], 99: [327, 328, 329]}),
+            ("tilt images in tilt_ind", {0: [1, 2], 5: [16, 17], 99: [298, 299]}),
+            (
+                "tilt images in ind, as older runs",
+                {0: [1, 2], 5: [16, 17], 99: [298, 299]},
+            ),
+            ("fewer particles than the run has rows", None),
+        ],
+    )
+    def test_the_tilt_images_of_a_row_are_those_the_run_kept(
+        self, dashboard_workdir, tmp_path, kept_by, tilts_of_row
+    ):
+        """Star row ``j`` shows image ``j % 100`` of ``hand.mrcs``. A config that does
+        not fit its star file gets no tilt map, never the images of other particles."""
+        workdir = _copy_of_run(dashboard_workdir, tmp_path / "cryo_out")
+        in_star = 110 if kept_by.startswith("particles") else N_PARTICLES
+        star_rows = range(in_star * TILTS_PER_PARTICLE)
+        after_the_first = [j for j in star_rows if j % TILTS_PER_PARTICLE]
+        _rewrite_as_tilt_abinit_run(
+            workdir, ind=after_the_first if "older" in kept_by else None
+        )
+        with _config_of(workdir) as cfg:
+            ds = cfg["dataset_args"]
+            ds["particles"] = _write_star(
+                tmp_path / "tilts.star",
+                [
+                    {
+                        "GroupName": f"p{j // TILTS_PER_PARTICLE}",
+                        "ImageName": f"{j % N_PARTICLES + 1}@{HAND_STACK}",
+                    }
+                    for j in star_rows
+                ],
+            )
+            if kept_by.startswith("particles"):
+                kept = [p for p in range(in_star) if p % 11 != 5]
+                ds.update(ind=_pickle_to(tmp_path / "kept.pkl", np.array(kept)))
+                ds["tilt_ind"] = None
+            elif kept_by.startswith("fewer"):
+                ds.update(ind=_pickle_to(tmp_path / "kept.pkl", np.arange(90)))
+                ds["tilt_ind"] = None
+            elif "tilt_ind" in kept_by:
+                ds["ind"] = None
+                ds["tilt_ind"] = _pickle_to(
+                    tmp_path / "tilts.pkl", np.array(after_the_first)
+                )
+        with dash_app.create_app(workdir=workdir).test_client() as client:
+            rows = [int(c[1]) for c in _scatter(client)["data"][0]["customdata"]]
+            assert rows == list(range(N_PARTICLES))  # the rows are the particles
+            if tilts_of_row is None:
+                reply = client.get("/api/particle_tilt_image?row=0&tilt=0")
+                assert reply.status_code == 400
+                reply = client.post("/api/preload_images", json={"cache_size": 2})
+                assert reply.get_json() == {"error": TILT_ABINIT_NO_IMAGES_MSG}
+                return
+            for row, star in tilts_of_row.items():
+                shown = []
+                for tilt in range(len(star)):
+                    told = client.get(
+                        f"/api/particle_tilt_image?row={row}&tilt={tilt}"
+                    ).get_json()
+                    assert told["n_tilts"] == len(star)
+                    shown.append(_hand_image_in(told["image"]))
+                assert shown == [j % N_PARTICLES for j in star], row
 
     @pytest.mark.parametrize(
         "url",
@@ -1313,1399 +1824,455 @@ class TestTiltSeriesAbinitGuard:
             "/api/preview_montage?rows=0,1",
         ],
     )
-    def test_thumbnails_are_refused_with_the_reason(self, tilt_client, url) -> None:
-        r = tilt_client.get(url)
-        assert r.status_code == 400
-        assert r.get_json()["error"] == TILT_ABINIT_NO_IMAGES_MSG
-
-    def test_image_helpers_do_not_read_another_particles_image(
-        self, tilt_abinit_workdir: str
-    ) -> None:
-        exp = load_experiment(tilt_abinit_workdir)
-        assert particle_thumbnail_b64_from_row(exp, 0) is None
-        with pytest.raises(RuntimeError, match="tilt-series ab initio"):
-            particle_image_array(exp, 0)
-
-    def test_plot_inds_file_is_ignored_with_a_warning(
-        self, tilt_abinit_workdir: str, tmp_path, caplog
-    ) -> None:
-        exp = load_experiment(tilt_abinit_workdir)
-        pkl = tmp_path / "plot_inds.pkl"
-        with open(pkl, "wb") as fh:
-            pickle.dump(np.array([2, 4, 6]), fh)
-        with caplog.at_level("WARNING"):
-            assert load_plot_df_rows_from_plot_inds_file(exp, str(pkl)) == []
-        assert "Ignoring --plot-inds" in caplog.text
-
-    def test_explorer_page_says_what_is_turned_off(self, tilt_client) -> None:
-        html = tilt_client.get("/explorer").get_data(as_text=True)
-        assert 'id="particle-images-notice"' in html
-        assert 'id="selection-export-notice"' in html
-        assert TILT_ABINIT_NO_IMAGES_MSG in html
-        assert TILT_ABINIT_NO_EXPORT_MSG in html
+    def test_without_a_tilt_map_thumbnails_are_refused_with_the_reason(
+        self, unmapped_tilt_client, url
+    ):
+        reply = unmapped_tilt_client.get(url)
+        assert (reply.status_code, reply.get_json()) == (
+            400,
+            {"error": TILT_ABINIT_NO_IMAGES_MSG},
+        )
 
     @pytest.mark.parametrize(
         "path", ["/", "/explorer", "/pairplot", "/latent-3d", "/trajectory"]
     )
-    def test_latent_space_views_stay_available(self, tilt_client, path: str) -> None:
-        assert tilt_client.get(path).status_code == 200, path
-
-    def test_scatter_plots_every_particle(self, tilt_client) -> None:
-        assert explorer_scatter_rows(tilt_client) == list(range(100))
-
-    def test_single_particle_runs_are_unaffected(
-        self, dashboard_experiment: DashboardExperiment, flask_client
+    def test_without_a_tilt_map_the_latent_space_views_stay_available(
+        self, unmapped_tilt_client, path: str
     ) -> None:
-        assert dashboard_experiment.tilt_abinit is False
-        assert dashboard_experiment.particle_images_unavailable is None
-        assert dashboard_experiment.selection_export_unavailable is None
-        html = flask_client.get("/explorer").get_data(as_text=True)
-        assert 'id="particle-images-notice"' not in html
-        assert 'id="selection-export-notice"' not in html
+        assert unmapped_tilt_client.get(path).status_code == 200, path
+
+    def test_a_tilt_series_run_without_a_tilt_map_is_refused_a_decode(
+        self, dashboard_workdir: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With a GPU and the weights in place. A tilt-series run is taken to have its
+        map until a page has read it, so the explorer is opened first, as by a user."""
+        from cryodrgn.dashboard import route_helpers
+
+        run = dashboard_linked_run(
+            dashboard_workdir, tmp_path / "run", without=("config.yaml",)
+        )
+        with open(os.path.join(dashboard_workdir, "config.yaml")) as fh:
+            config = yaml.safe_load(fh)
+        config["model_args"]["encode_mode"] = "tilt"  # its particles are no star file
+        Path(run, "config.yaml").write_text(yaml.safe_dump(config))
+        monkeypatch.setattr(
+            "cryodrgn.dashboard.particle_explorer.torch_cuda_available", lambda: True
+        )
+        with dash_app.create_app(workdir=run).test_client() as client:
+            assert client.get("/explorer").status_code == 200
+            reply = client.post(
+                "/api/explorer_volume_media", json={"rows": [3], "mode": "static"}
+            )
+        assert (reply.status_code, reply.get_json()) == (
+            400,
+            {"error": route_helpers._EXPLORER_VOLUMES_INELIGIBLE_MSG},
+        )
+
+    def test_the_helpers_behind_the_trajectory_thumbnails_show_no_other_particle(
+        self, tilt_abinit_workdir: str, subset_run
+    ) -> None:
+        """Called directly: only the trajectory creator's volume route uses them, behind
+        a GPU. The thumbnail of a particle larger than asked for is shrunk."""
+        from PIL import Image
+
+        from cryodrgn.dashboard.data import particle_image_array
+
+        unmapped = load_experiment(tilt_abinit_workdir)
+        assert particle_thumbnail_b64_from_row(unmapped, 0) is None
+        with pytest.raises(RuntimeError, match="tilt-series ab initio"):
+            particle_image_array(unmapped, 0)
+
+        small = particle_thumbnail_b64_from_row(
+            load_experiment(subset_run.workdir), 3, max_side=48
+        )
+        assert Image.open(io.BytesIO(base64.b64decode(small))).size == (48, 48)
 
 
 class TestPoseFileWithoutTranslations:
     """``abinit --no-trans`` saves the rotations alone, not a (rot, trans) pair."""
 
-    def test_rotations_only_pose_file_loads(
+    def test_a_run_with_rotations_only_plots_its_angles_and_offers_no_shifts(
         self, dashboard_workdir: str, tmp_path
     ) -> None:
-        workdir = _copy_run_without_weights(dashboard_workdir, tmp_path / "cryo_out")
-        cfg_path = os.path.join(workdir, "config.yaml")
-        with open(cfg_path) as fh:
-            cfg = yaml.safe_load(fh)
-        with open(cfg["dataset_args"].pop("poses"), "rb") as fh:
-            rot, _trans = pickle.load(fh)
+        workdir = _copy_of_run(dashboard_workdir, tmp_path / "cryo_out")
+        with _config_of(workdir) as cfg:
+            with open(cfg["dataset_args"].pop("poses"), "rb") as fh:
+                rot, _trans = pickle.load(fh)
         epoch = max(list_z_epochs(workdir))
-        with open(os.path.join(workdir, f"pose.{epoch}.pkl"), "wb") as fh:
-            pickle.dump(np.asarray(rot), fh)
-        with open(cfg_path, "w") as fh:
-            yaml.safe_dump(cfg, fh)
+        _pickle_to(os.path.join(workdir, f"pose.{epoch}.pkl"), np.asarray(rot))
 
-        exp = load_experiment(workdir)
-        assert len(exp.plot_df) == exp.z.shape[0]
-        for col in ("theta", "phi", "psi"):
-            assert col in exp.plot_df.columns, col
-        for col in ("tx", "ty"):
-            assert col not in exp.plot_df.columns, col
+        with dash_app.create_app(workdir=workdir).test_client() as client:
+            angles = _scatter(client, x="theta", y="psi")["data"][0]
+            assert len(angles["x"]) == N_PARTICLES
+            shifts = client.get("/api/scatter", query_string={"x": "tx", "y": "ty"})
+            assert (shifts.status_code, shifts.get_json()) == (
+                400,
+                {"error": "bad axis column"},
+            )
 
 
-class TestApiCovariateThresholdRows:
-    def test_threshold_api_returns_rows(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={"column": "UMAP1", "level": 1e30, "use_max": False},
+def _thumbnails(client, **body) -> dict:
+    reply = client.post(
+        "/api/preload_images", json={"x": "UMAP1", "y": "UMAP2", **body}
+    )
+    assert reply.status_code == 200, reply.get_data(as_text=True)[:400]
+    return reply.get_json()
+
+
+class TestThumbnailReplies:
+    """``/api/preload_images``: the thumbnails behind the explorer's image cache."""
+
+    def test_each_thumbnail_is_the_image_of_its_row(self, subset_client, subset_run):
+        reply = _thumbnails(subset_client, cache_size=20)
+        rows = reply["rows"]
+        assert len(set(rows)) == len(reply["images"]) == reply["total_cached"] == 20
+        assert [_hand_image_in(image) for image in reply["images"]] == (
+            subset_run.image[rows].tolist()
         )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert isinstance(js["rows"], list)
-        assert js["n"] == len(js["rows"])
 
-    def test_use_max_selects_points_below_level(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={"column": "UMAP1", "level": 1e30, "use_max": True},
+    def test_a_particle_larger_than_a_thumbnail_is_shrunk_to_96_pixels(
+        self, dashboard_workdir, tmp_path
+    ):
+        from PIL import Image
+
+        from cryodrgn.mrcfile import parse_mrc, write_mrc
+
+        four = np.asarray(parse_mrc(HAND_STACK)[0][:4], dtype=np.float32)
+        stack = str(tmp_path / "particles_128px.mrcs")
+        write_mrc(
+            stack, np.kron(four, np.ones((1, 2, 2), dtype=np.float32)), is_vol=False
         )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert js["n"] == 100
-
-    def test_invalid_column_rejected(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={"column": "not_a_column", "level": 0.0, "use_max": False},
-        )
-        assert r.status_code == 400
-
-    def test_index_column_rejected(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={"column": "index", "level": 0.0, "use_max": False},
-        )
-        assert r.status_code == 400
-
-    def test_invalid_level_rejected(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={"column": "UMAP1", "level": "nope", "use_max": False},
-        )
-        assert r.status_code == 400
-
-    def test_range_selects_inside_interval(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={
-                "column": "UMAP1",
-                "range_min": -1e30,
-                "range_max": 1e30,
-                "invert_range": False,
-            },
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert js["n"] == len(js["rows"])
-        assert js["n"] == 100
-
-    def test_range_invert_outside_full_interval_is_empty(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={
-                "column": "UMAP1",
-                "range_min": -1e30,
-                "range_max": 1e30,
-                "invert_range": True,
-            },
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert js["n"] == 0
-
-    def test_range_invalid_bounds_rejected(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={
-                "column": "UMAP1",
-                "range_min": "x",
-                "range_max": 1.0,
-                "invert_range": False,
-            },
-        )
-        assert r.status_code == 400
-
-
-class TestApiExplorerVolumeMedia:
-    def test_ineligible_returns_400(self, flask_client, monkeypatch) -> None:
-        _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=False)
-        r = flask_client.post(
-            "/api/explorer_volume_media",
-            json={"rows": [0], "mode": "static"},
-        )
-        assert r.status_code == 400
-
-    def test_empty_rows_returns_400(self, flask_client, monkeypatch) -> None:
-        _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=True)
-        r = flask_client.post(
-            "/api/explorer_volume_media",
-            json={"rows": [], "mode": "static"},
-        )
-        assert r.status_code == 400
-
-    def test_bad_mode_returns_400(self, flask_client, monkeypatch) -> None:
-        _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=True)
-        r = flask_client.post(
-            "/api/explorer_volume_media",
-            json={"rows": [0, 1], "mode": "movie"},
-        )
-        assert r.status_code == 400
-        assert "mode" in (r.get_json() or {}).get("error", "").lower()
-
-
-class TestApiPreloadImages:
-    def test_get_small_selection(self, flask_client) -> None:
-        r = flask_client.get(
-            "/api/preload_images?x=UMAP1&y=UMAP2&selected_rows=0,1,2,3"
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert len(js["rows"]) == len(js["images"])
-
-    def test_post_body(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "selected_rows": [0, 1, 2, 3]},
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert len(js["rows"]) == len(js["images"])
-
-    def test_post_requested_cache_size(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 2},
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert len(js["rows"]) <= 2
-        assert len(js["rows"]) == len(js["images"])
-
-    def test_larger_cache_size_appends_to_existing_cache(self, flask_client) -> None:
-        PRELOAD_CACHE.clear()
-        r1 = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 2},
-        )
-        assert r1.status_code == 200
-        first_rows = r1.get_json()["rows"]
-        assert len(first_rows) <= 2
-        assert len(PRELOAD_CACHE) == 1
-
-        r2 = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 4},
-        )
-        assert r2.status_code == 200
-        second_rows = r2.get_json()["rows"]
-        assert second_rows[: len(first_rows)] == first_rows
-        key = next(iter(PRELOAD_CACHE))
-        assert PRELOAD_CACHE[key][0] == second_rows
-
-    def test_initial_rows_separate_cache_from_full_pool(self, flask_client) -> None:
-        PRELOAD_CACHE.clear()
-        r1 = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 2,
-                "initial_rows": [0, 1],
-            },
-        )
-        assert r1.status_code == 200
-        first_rows = r1.get_json()["rows"]
-        assert set(first_rows).issubset({0, 1})
-
-        r2 = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 4},
-        )
-        assert r2.status_code == 200
-        assert len(PRELOAD_CACHE) == 2
-
-    def test_initial_rows_extends_same_restriction_cache(self, flask_client) -> None:
-        PRELOAD_CACHE.clear()
-        r1 = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 2,
-                "initial_rows": [0, 1],
-            },
-        )
-        assert r1.status_code == 200
-        first_rows = r1.get_json()["rows"]
-        assert len(PRELOAD_CACHE) == 1
-
-        r2 = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 4,
-                "initial_rows": [0, 1],
-            },
-        )
-        assert r2.status_code == 200
-        second_rows = r2.get_json()["rows"]
-        assert second_rows[: len(first_rows)] == first_rows
-        assert len(PRELOAD_CACHE) == 1
-
-    def test_bad_selected_rows_rejected(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/preload_images",
-            json={"selected_rows": ["bogus"]},
-        )
-        assert r.status_code == 400
-
-    def test_bad_cache_size_rejected(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 0},
-        )
-        assert r.status_code == 400
-
-    def test_single_response_caps_thumbnail_batch_size(self, flask_client) -> None:
-        from cryodrgn.dashboard.preload import MAX_PRELOAD_IMAGES_PER_HTTP_RESPONSE
-
-        PRELOAD_CACHE.clear()
-        r = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 5000},
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert len(js["rows"]) <= MAX_PRELOAD_IMAGES_PER_HTTP_RESPONSE
-        assert len(js["rows"]) == len(js["images"])
-
-    def test_restrict_to_scatter_limits_pool(
-        self,
-        flask_client,
-        dashboard_experiment: DashboardExperiment,
-    ) -> None:
-        from cryodrgn.dashboard.plots import plot_df_row_indices_for_explorer_scatter
-
-        PRELOAD_CACHE.clear()
-        cap = 12
-        r = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 50,
-                "restrict_to_scatter_plot": True,
-                "scatter_max_points": cap,
-            },
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        pool = set(
-            plot_df_row_indices_for_explorer_scatter(dashboard_experiment.plot_df, cap)
-        )
-        assert pool
-        assert set(js["rows"]).issubset(pool)
-
-    def test_selected_rows_only_off_scatter_subsample_returns_no_images(
-        self,
-        flask_client,
-        dashboard_experiment: DashboardExperiment,
-    ) -> None:
-        """Selection-only preload intersects with scatter pool; off-pool rows encode nothing.
-
-        Matches chunked ``Add selection images`` when some picks are not in the
-        downsampled scatter — the UI should plateau instead of erroring.
-        """
-        from cryodrgn.dashboard.plots import plot_df_row_indices_for_explorer_scatter
-
-        PRELOAD_CACHE.clear()
-        cap = 10
-        pool = set(
-            plot_df_row_indices_for_explorer_scatter(dashboard_experiment.plot_df, cap)
-        )
-        assert len(pool) == cap
-        n = len(dashboard_experiment.plot_df)
-        off_scatter = next(i for i in range(n) if i not in pool)
-
-        r = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 5,
-                "restrict_to_scatter_plot": True,
-                "scatter_max_points": cap,
-                "selected_rows": [off_scatter],
-            },
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert js["rows"] == []
-        assert js["images"] == []
-
-
-class TestPreloadDeltaResponses:
-    def test_delta_response_returns_only_new_images_and_total_cached(
-        self, flask_client
-    ) -> None:
-        PRELOAD_CACHE.clear()
-        first = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 2},
-        )
-        assert first.status_code == 200, first.get_json()
-        first_js = first.get_json()
-        assert len(first_js["rows"]) <= 2
-
-        second = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 4,
-                "response_mode": "delta",
-            },
-        )
-        assert second.status_code == 200, second.get_json()
-        second_js = second.get_json()
-        assert second_js["total_cached"] >= len(first_js["rows"])
-        assert set(second_js["rows"]).isdisjoint(set(first_js["rows"]))
-        assert len(second_js["rows"]) == len(second_js["images"])
-        assert "batch_elapsed" in second_js
-        assert isinstance(second_js["batch_elapsed"], int | float)
-        assert second_js["batch_elapsed"] >= 0
-
-    def test_delta_response_empty_when_target_already_cached(
-        self, flask_client
-    ) -> None:
-        PRELOAD_CACHE.clear()
-        first = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 3},
-        )
-        assert first.status_code == 200, first.get_json()
-        cached_count = first.get_json()["total_cached"]
-
-        second = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 3,
-                "response_mode": "delta",
-            },
-        )
-        assert second.status_code == 200, second.get_json()
-        assert second.get_json()["rows"] == []
-        assert second.get_json()["images"] == []
-        assert second.get_json()["total_cached"] == cached_count
-        assert second.get_json().get("batch_elapsed") == 0.0
-
-    def test_delta_response_empty_when_cache_size_below_server_rows(
-        self, flask_client
-    ) -> None:
-        """Smaller ``cache_size`` than the stored PRELOAD_CACHE row count → empty delta.
-
-        The particle explorer must treat this as a plateau (no client-side error), not
-        assume every chunk grows ``cachedImageCount()``.
-        """
-        PRELOAD_CACHE.clear()
-        first = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 6},
-        )
-        assert first.status_code == 200, first.get_json()
-        cached_count = first.get_json()["total_cached"]
-        assert cached_count >= 1
-
-        second = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 2,
-                "response_mode": "delta",
-            },
-        )
-        assert second.status_code == 200, second.get_json()
-        js = second.get_json()
-        assert js["rows"] == []
-        assert js["images"] == []
-        assert js["total_cached"] == cached_count
-
-    def test_post_invalidate_cache_clears_epoch_preloads(self, flask_client) -> None:
-        PRELOAD_CACHE.clear()
-        first = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 6},
-        )
-        assert first.status_code == 200, first.get_json()
-        assert len(PRELOAD_CACHE) >= 1
-
-        inv = flask_client.post(
-            "/api/preload_images",
-            json={"invalidate_cache": True},
-        )
-        assert inv.status_code == 200, inv.get_json()
-        assert inv.get_json().get("ok") is True
-        assert PRELOAD_CACHE == {}
-
-        again = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 3},
-        )
-        assert again.status_code == 200, again.get_json()
-        assert again.get_json()["total_cached"] <= 3
-
-    def test_delta_nothing_new_when_extending_with_same_cap_and_full_cache(
-        self, flask_client
-    ) -> None:
-        PRELOAD_CACHE.clear()
-        first = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": 4},
-        )
-        assert first.status_code == 200, first.get_json()
-        n0 = first.get_json()["total_cached"]
-
-        second = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 8,
-                "response_mode": "delta",
-            },
-        )
-        assert second.status_code == 200, second.get_json()
-        n1 = second.get_json()["total_cached"]
-        assert n1 >= n0
-
-        third = flask_client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": 8,
-                "response_mode": "delta",
-            },
-        )
-        assert third.status_code == 200, third.get_json()
-        js = third.get_json()
-        assert js["rows"] == []
-        assert js["images"] == []
-        assert js["total_cached"] == n1
-
-    @pytest.mark.parametrize("bad_cache_size", [True, False, 2.5, "2.5"])
-    def test_non_integer_cache_sizes_are_rejected(
-        self, flask_client, bad_cache_size: object
-    ) -> None:
-        r = flask_client.post(
-            "/api/preload_images",
-            json={"x": "UMAP1", "y": "UMAP2", "cache_size": bad_cache_size},
-        )
-        assert r.status_code == 400
-
-
-class TestParticleExplorerBrowserSmoke:
-    """Headless Chromium: cache/montage, colour legend, panels, and save modal."""
-
-    pytestmark = pytest.mark.browser
+        workdir = _copy_of_run(dashboard_workdir, tmp_path / "cryo_out")
+        with _config_of(workdir) as cfg:
+            cfg["dataset_args"]["particles"] = _write_star(
+                tmp_path / "particles.star",
+                [{"ImageName": f"{row % 4 + 1}@{stack}"} for row in range(N_PARTICLES)],
+            )
+        with dash_app.create_app(workdir=workdir).test_client() as client:
+            reply = _thumbnails(client, selected_rows=[0, 1, 2, 7])
+        sizes = {
+            Image.open(io.BytesIO(base64.b64decode(image))).size
+            for image in reply["images"]
+        }
+        assert sizes == {(96, 96)}
+        assert [_hand_image_in(image) for image in reply["images"]] == [
+            row % 4 for row in reply["rows"]
+        ]
 
     @pytest.mark.parametrize(
-        "smoke_name,checks",
+        "body, count, among",
         [
+            ({"selected_rows": [3, 1, 2]}, 3, {1, 2, 3}),
+            ({"selected_rows": []}, N_PARTICLES, None),  # no selection: any particle
+            ({"cache_size": 2}, 2, None),
+            ({"cache_size": 5000}, N_PARTICLES, None),
+            ({"cache_size": 3, "initial_rows": [0, 1]}, 2, {0, 1}),
+            ({"cache_size": 50, "restrict_to_scatter_plot": True}, 50, None),
             (
-                "dashboard_smoke_particle_explorer",
-                ("cached_images>=1", "grid_images>=1", "scatter_letters.count>=1"),
+                {
+                    "cache_size": 50,
+                    "restrict_to_scatter_plot": True,
+                    "scatter_max_points": 12,
+                },
+                12,
+                "a scatter of 12 points",
             ),
             (
-                "dashboard_smoke_particle_explorer_color_covariate",
-                ("discrete_toggles>=1", "points_after_color==scatter_points"),
-            ),
-            (
-                "dashboard_smoke_particle_explorer_cache_expand",
-                ("expanded_cached>initial_cached",),
+                {
+                    "cache_size": 5,
+                    "restrict_to_scatter_plot": True,
+                    "scatter_max_points": 10,
+                    "selected_rows": "a row that a scatter of 10 points leaves out",
+                },
+                0,
+                None,
             ),
         ],
-        ids=["cache_montage", "color_covariate", "cache_expand"],
     )
-    def test_plotly_smokes(
-        self,
-        smoke_name: str,
-        checks: tuple[str, ...],
-        playwright_page,
-        dashboard_live_url,
-    ) -> None:
-        import tests.conftest as cf
-
-        out = getattr(cf, smoke_name)(playwright_page, dashboard_live_url)
-        for check in checks:
-            if check == "points_after_color==scatter_points":
-                assert out["points_after_color"] == out["scatter_points"]
-            elif check == "expanded_cached>initial_cached":
-                assert out["expanded_cached"] > out["initial_cached"]
-            elif check.endswith(">=1"):
-                key = check[: -len(">=1")]
-                if "." in key:
-                    cur = out
-                    for part in key.split("."):
-                        cur = cur[part]
-                    assert cur >= 1
-                else:
-                    assert out[key] >= 1
-            else:
-                raise AssertionError(f"unknown check {check!r}")
-
-    def test_selection_save_modal_opens(
-        self, playwright_page, dashboard_live_url
-    ) -> None:
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            _dashboard_smoke_wait_plot_ready,
-        )
-
-        base = dashboard_live_url.rstrip("/")
-        playwright_page.goto(
-            f"{base}/explorer",
-            wait_until="domcontentloaded",
-            timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-        )
-        _dashboard_smoke_wait_plot_ready(
-            playwright_page, "scatter", timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        playwright_page.evaluate(
-            """() => {
-              var fs = document.getElementById('particle-sel-fieldset');
-              if (fs) fs.disabled = false;
-            }"""
-        )
-        playwright_page.click("#save-indices-custom")
-        playwright_page.wait_for_function(
-            """() => {
-              var panel = document.getElementById('sel-file-browser-panel');
-              return panel && !panel.hidden;
-            }""",
-            timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-        )
-        assert playwright_page.evaluate(
-            """() => document.body.classList.contains('cryo-explorer-save-modal-open')"""
-        )
-
-    def test_volume_explorer_panels_attached(
-        self, playwright_page, dashboard_volumes_eligible_live_url
-    ) -> None:
-        from tests.conftest import dashboard_smoke_particle_explorer_panels
-
-        out = dashboard_smoke_particle_explorer_panels(
-            playwright_page, dashboard_volumes_eligible_live_url
-        )
-        assert out["panels"] >= 12
-        assert out["volumes_panel"]
-
-    def test_volumes_panel_omitted_when_ineligible(
-        self, playwright_page, dashboard_volumes_ineligible_live_url
-    ) -> None:
-        from tests.conftest import dashboard_smoke_particle_explorer_no_volumes_panel
-
-        out = dashboard_smoke_particle_explorer_no_volumes_panel(
-            playwright_page, dashboard_volumes_ineligible_live_url
-        )
-        assert out["volumes_panel"] is False
-
-
-class TestExplorerScatterSupersededRequest:
-    """Two quick colour changes whose replies arrive in the wrong order.
-
-    The colour menu then reads ``znorm``, and the plot must show ``znorm`` too:
-    the late reply to the first change belongs to a request that has been
-    replaced, so neither its figure nor its failure may reach the page.
-    """
-
-    pytestmark = pytest.mark.browser
-
-    _STATE_JS = """() => {
-      var gd = document.getElementById('scatter');
-      var meta = (gd.layout && gd.layout.meta) || {};
-      var status = document.getElementById('scatter-plot-status');
-      return {
-        menu: document.getElementById('sc').value,
-        colorMode: meta.cdrgn_color_mode || 'none',
-        legendTitle: (meta.cdrgn_color_legend || {}).title || null,
-        loading: !!document.querySelector('.cryo-plot-rendering-overlay--show'),
-        status: status ? status.textContent : ''
-      };
-    }"""
-
-    def _state_after_late_first_reply(
-        self, page, base_url: str, *, fails: bool
-    ) -> dict:
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            explorer_open_scatter_ready,
-        )
-
-        explorer_open_scatter_ready(page, base_url)
-        held: list = []
-
-        def _hold_first_labels_request(route) -> None:
-            if "color=labels" in route.request.url and not held:
-                held.append(route)  # answered below, after the znorm reply
-                return
-            route.continue_()
-
-        page.route("**/api/scatter?*", _hold_first_labels_request)
-        try:
-            page.select_option("#sc", "labels")
-            deadline = time.monotonic() + DASHBOARD_BROWSER_FAST_TIMEOUT_MS / 1000
-            while not held and time.monotonic() < deadline:
-                page.wait_for_timeout(50)
-            assert held, "the first colour change did not request a scatter"
-
-            page.select_option("#sc", "znorm")
-            page.wait_for_function(
-                f"""() => {{
-                  var s = ({self._STATE_JS})();
-                  return s.legendTitle === 'znorm' && !s.loading;
-                }}""",
-                timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
+    def test_which_particles_get_a_thumbnail(self, subset_client, body, count, among):
+        """With ``restrict_to_scatter_plot`` only particles on the scatter get one: a
+        selection made by colour can hold particles the scatter left out, and the page
+        then stops at what it has instead of failing."""
+        plotted = None
+        if "scatter_max_points" in body:
+            points = _scatter(
+                subset_client,
+                explorer_scatter="0",
+                max_points=body["scatter_max_points"],
             )
+            plotted = {int(c[1]) for c in points["data"][0]["customdata"]}
+            assert len(plotted) == body["scatter_max_points"]
+        if isinstance(body.get("selected_rows"), str):
+            left_out = next(r for r in range(N_PARTICLES) if r not in plotted)
+            body = {**body, "selected_rows": [left_out]}
+        reply = _thumbnails(subset_client, **body)
+        rows = reply["rows"]
+        assert len(set(rows)) == len(rows) == len(reply["images"]) == count
+        assert count <= MAX_PRELOAD_IMAGES_PER_HTTP_RESPONSE
+        if among is not None:
+            assert set(rows) <= (plotted if isinstance(among, str) else among)
 
-            with page.expect_response(
-                lambda r: "color=labels" in r.url,
-                timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            ) as late:
-                if fails:
-                    held[0].fulfill(
-                        status=500,
-                        content_type="application/json",
-                        body='{"error": "simulated failure"}',
-                    )
-                else:
-                    held[0].continue_()
-            late.value.finished()
-            # Time for the page to act on the late reply, were it to act on it.
-            page.wait_for_timeout(1500)
-            return page.evaluate(self._STATE_JS)
-        finally:
-            page.unroute("**/api/scatter?*")
+    def test_a_selection_can_also_be_asked_for_in_the_address(self, subset_client):
+        reply = subset_client.get(
+            "/api/preload_images?x=UMAP1&y=UMAP2&selected_rows=0,1,2,3"
+        ).get_json()
+        assert sorted(reply["rows"]) == [0, 1, 2, 3] and len(reply["images"]) == 4
 
-    def test_late_figure_does_not_replace_the_newer_one(
-        self, playwright_page, dashboard_live_url
-    ) -> None:
-        state = self._state_after_late_first_reply(
-            playwright_page, dashboard_live_url, fails=False
-        )
-        assert state["menu"] == "znorm"
-        assert state["colorMode"] == "continuous", state
-        assert state["legendTitle"] == "znorm", state
-        assert state["loading"] is False
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"cache_size": 0},
+            {"cache_size": -3},
+            {"cache_size": True},
+            {"cache_size": False},
+            {"cache_size": 2.5},
+            {"cache_size": "2.5"},
+            {"cache_size": [2]},
+            {"selected_rows": ["bogus"]},
+            {"selected_rows": "1,2"},
+            {"initial_rows": ["bogus"]},
+            {"initial_rows": "1,2"},
+        ],
+    )
+    def test_a_request_that_makes_no_sense_is_refused(self, subset_client, body):
+        reply = subset_client.post("/api/preload_images", json=body)
+        assert reply.status_code == 400 and reply.get_json()["error"]
+        reply = subset_client.get("/api/preload_images?selected_rows=1,b")
+        assert reply.status_code == 400
+        assert PRELOAD_CACHE == {}
 
-    def test_late_failure_is_not_reported_on_the_newer_plot(
-        self, playwright_page, dashboard_live_url, browser_problems
-    ) -> None:
-        browser_problems.allow(r"HTTP 500 GET /api/scatter", r"simulated failure")
-        state = self._state_after_late_first_reply(
-            playwright_page, dashboard_live_url, fails=True
-        )
-        assert state["legendTitle"] == "znorm", state
-        assert state["status"] == "", state
-        assert state["loading"] is False
-
-
-_COUNT_SCATTER_PLOTLY_CALLS_JS = """
-() => {
-  window.__scatterCalls = [];
-  if (window.__scatterCallsCounted) return;
-  window.__scatterCallsCounted = true;
-  ['newPlot', 'react', 'restyle', 'relayout', 'update', 'addTraces', 'deleteTraces',
-   'redraw'].forEach(function (name) {
-    var fn = Plotly[name];
-    Plotly[name] = function (gd) {
-      var el = typeof gd === 'string' ? document.getElementById(gd) : gd;
-      if (el && el.id === 'scatter') window.__scatterCalls.push(name);
-      return fn.apply(this, arguments);
-    };
-  });
-}
-"""
-
-_SCATTER_DRAWN_STATE_JS = """
-() => {
-  var gd = document.getElementById('scatter');
-  var shapes = (gd.layout && gd.layout.shapes) || [];
-  return {
-    calls: window.__scatterCalls.slice(),
-    traceTypes: gd.data.map(function (t) { return t.type; }),
-    selected: gd.data[0].selectedpoints ? gd.data[0].selectedpoints.length : 0,
-    regionShapes: shapes.filter(function (s) {
-      return String(s.name || '').indexOf('cdrgn_commit_shape') === 0;
-    }).length,
-    shapeNodes: gd.querySelectorAll('g[class*="shapelayer"] path[data-index]').length,
-    selections: ((gd.layout && gd.layout.selections) || []).length
-  };
-}
-"""
-
-
-class TestExplorerRedraws:
-    """A control change should draw the scatter once.
-
-    Every Plotly call that touches a trace or the selection redraws all the points. After
-    drawing a new figure the page used to add the highlight trace, re-apply the selection
-    and re-draw the region overlays as six more such calls (and a dozen more on an axis
-    change, on a plot it was about to replace).
-    """
-
-    pytestmark = pytest.mark.browser
-
-    BOX = dict(x0=0.05, x1=0.45, y0=0.05, y1=0.95)
-
-    @pytest.fixture
-    def explorer(self, playwright_page, dashboard_live_url):
-        from tests.conftest import explorer_open_scatter_ready
-
-        explorer_open_scatter_ready(playwright_page, dashboard_live_url)
-        return playwright_page
-
-    @staticmethod
-    def _change(page, select_id: str, value: str) -> dict:
-        """Change a menu, wait for the new scatter to settle, return what was drawn."""
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            _dashboard_smoke_set_select_value,
-        )
-
-        page.evaluate(_COUNT_SCATTER_PLOTLY_CALLS_JS)
-        _dashboard_smoke_set_select_value(page, select_id, value)
-        page.wait_for_function(
-            "() => window.__scatterCalls.indexOf('react') >= 0",
-            timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            polling=50,
-        )
-        page.wait_for_function(
-            """() => !document.getElementById('scatter-rendering-overlay')
-                  .classList.contains('cryo-plot-rendering-overlay--show')""",
-            timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-        )
-        # Past the page's fallback timer and the frames it queues after a draw.
-        page.wait_for_timeout(1200)
-        return page.evaluate(_SCATTER_DRAWN_STATE_JS)
-
-    def test_the_scatter_opens_with_its_hidden_highlight_trace(self, explorer) -> None:
-        """The trace is now part of the figure drawn, no longer added after the draw."""
-        state = explorer.evaluate(
-            """() => document.getElementById('scatter').data.map(function (t) {
-              return [t.type, t.visible === undefined ? true : t.visible];
-            })"""
-        )
-        assert state == [["scattergl", True], ["scatter", False]]
-
-    def test_a_colour_change_draws_the_scatter_once(self, explorer) -> None:
-        state = self._change(explorer, "sc", "labels")
-        assert state["calls"] == ["react"]
-        assert state["traceTypes"] == ["scattergl", "scatter"]
-
-    def test_selection_and_region_survive_a_colour_change_in_that_one_draw(
-        self, explorer
-    ) -> None:
-        from tests.conftest import (
-            explorer_commit_scatter_region,
-            explorer_scatter_region_state,
-        )
-
-        explorer_commit_scatter_region(explorer, expect_regions=1, **self.BOX)
-        before = explorer_scatter_region_state(explorer)
-        assert before["selectedPointCount"], "the box must select some particles"
-
-        state = self._change(explorer, "sc", "znorm")
-        assert state["calls"] == ["react"]
-        assert state["selected"] == before["selectedPointCount"]
-        assert state["regionShapes"] == 1
-        assert state["selections"] == 0
-        after = explorer_scatter_region_state(explorer)
-        assert after["shapeNames"] == before["shapeNames"]
-        assert after["selCountText"] == before["selCountText"]
-
-    def test_an_axis_change_takes_the_region_outline_off_the_plot(
-        self, explorer
-    ) -> None:
-        """Plotly keeps the SVG node of a removed shape that was drawn between grid and
-        traces, so a plot that is merely given fewer shapes still shows the old box."""
-        from tests.conftest import explorer_commit_scatter_region
-
-        explorer_commit_scatter_region(explorer, expect_regions=1, **self.BOX)
-        explorer.evaluate(_COUNT_SCATTER_PLOTLY_CALLS_JS)
-        with_region = explorer.evaluate(_SCATTER_DRAWN_STATE_JS)
-        assert with_region["shapeNodes"] >= 1, "the region outline should be drawn"
-
-        state = self._change(explorer, "sx", "PC1")
-        assert state["regionShapes"] == 0
-        assert state["shapeNodes"] == 0, "the old region outline is still on the plot"
-        assert state["selected"] == 0
-        assert state["selections"] == 0
-        assert state["calls"].count("react") == 1
-        # Deleting shapes redraws no points; nothing else may touch the old plot.
-        assert set(state["calls"]) <= {"react", "relayout"}
-        assert state["calls"].count("relayout") <= 2
-
-    def test_a_legend_switch_restyles_the_selection_without_relayouts(
-        self, explorer
-    ) -> None:
-        """With no lasso or box on the plot there is no selection geometry to clear."""
-        self._change(explorer, "sc", "labels")
-        explorer.evaluate(_COUNT_SCATTER_PLOTLY_CALLS_JS)
-        explorer.locator(
-            "#color-discrete-switches input[type='checkbox']"
-        ).first.click()
-        explorer.wait_for_function(
-            "() => (document.getElementById('scatter').data[0].selectedpoints || []).length > 0",
-            timeout=30_000,
-        )
-        explorer.wait_for_timeout(1200)
-        state = explorer.evaluate(_SCATTER_DRAWN_STATE_JS)
-        assert state["selected"] > 0
-        assert "relayout" not in state["calls"], state["calls"]
-        assert "react" not in state["calls"], state["calls"]
-        assert state["calls"].count("restyle") <= 2, state["calls"]
-
-
-class TestParticleExplorerMultiRegionSelection:
-    """Multi-region lasso/box selection on the explorer scatter.
-
-    Selections accumulate into ``committedScatterRegions``, each drawn as its own
-    ``cdrgn_commit_shape_*`` overlay with a chip, and the union drives the montage
-    pool. The state lives in a closure, so these drive the real handlers and read
-    the DOM and Plotly graph state back rather than inspecting variables.
-    """
-
-    pytestmark = pytest.mark.browser
-
-    # Two disjoint boxes on the left and right of the plot, plus a third that
-    # overlaps the first, expressed as fractions of the axis ranges.
-    LEFT_BOX = dict(x0=0.05, x1=0.35, y0=0.05, y1=0.95)
-    RIGHT_BOX = dict(x0=0.65, x1=0.95, y0=0.05, y1=0.95)
-    OVERLAPS_LEFT_BOX = dict(x0=0.20, x1=0.50, y0=0.05, y1=0.95)
-
-    @pytest.fixture
-    def explorer(self, playwright_page, dashboard_live_url):
-        from tests.conftest import explorer_open_scatter_ready
-
-        explorer_open_scatter_ready(playwright_page, dashboard_live_url)
-        return playwright_page
-
-    @staticmethod
-    def _commit(page, box, *, expect_regions):
-        from tests.conftest import explorer_commit_scatter_region
-
-        return explorer_commit_scatter_region(
-            page, expect_regions=expect_regions, **box
-        )
-
-    @staticmethod
-    def _state(page):
-        from tests.conftest import explorer_scatter_region_state
-
-        return explorer_scatter_region_state(page)
-
-    def test_single_region_commits_one_overlay_and_enables_the_selection_controls(
-        self, explorer
+    @pytest.mark.xfail(
+        strict=True,
+        reason="The server's thumbnail store is keyed by epoch, k-means folder and"
+        " axes, not by run. Of two browsers that have each picked a run of one"
+        " dashboard (started on a folder of runs), the second is sent the images of the"
+        " first run when both show the same epoch and axes.",
+    )
+    def test_two_runs_picked_in_two_browsers_get_their_own_thumbnails(
+        self, dashboard_workdir, subset_run, tmp_path
     ):
-        emitted = self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        assert emitted["emitted"] > 0, "box must cover some plotted particles"
-
-        state = self._state(explorer)
-        assert state["regionShapes"] == 1
-        assert state["shapeNames"] == ["cdrgn_commit_shape_0"]
-        assert state["fieldsetDisabled"] is False
-        assert state["clearDisabled"] is False
-        assert "Selected:" in state["selCountText"]
-
-    def test_committed_region_draws_between_grid_and_traces(self, explorer):
-        """``layer: "between"`` keeps grid-letter markers visible above the fill."""
-        self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        assert self._state(explorer)["shapeLayers"] == ["between"]
-
-    def test_commit_clears_the_transient_selection_geometry(self, explorer):
-        """Committed regions move to ``layout.shapes``; leftover selections repaint."""
-        self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        assert self._state(explorer)["pendingSelections"] == 0
-
-    def test_second_disjoint_region_accumulates_rather_than_replacing(self, explorer):
-        first = self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        after_first = self._state(explorer)
-
-        second = self._commit(explorer, self.RIGHT_BOX, expect_regions=2)
-        after_second = self._state(explorer)
-
-        assert after_first["regionShapes"] == 1
-        assert after_second["regionShapes"] == 2
-        assert after_second["shapeNames"] == [
-            "cdrgn_commit_shape_0",
-            "cdrgn_commit_shape_1",
-        ]
-        assert (
-            after_second["selectedPointCount"] >= first["emitted"] + second["emitted"]
+        os.symlink(subset_run.workdir, tmp_path / "subset")
+        _copy_of_run(dashboard_workdir, tmp_path / "whole")  # its row i is image i
+        app = dash_app.create_app(workdir=None, discovery_root=str(tmp_path))
+        one, other = app.test_client(), app.test_client()  # each with its own session
+        for browser, run in ((one, "subset"), (other, "whole")):
+            picked = browser.post(
+                "/api/set_workdir", json={"workdir": str(tmp_path / run)}
+            )
+            assert picked.status_code == 200, picked.get_json()
+        first = _thumbnails(one, cache_size=5)
+        second = _thumbnails(other, cache_size=5)
+        assert [_hand_image_in(image) for image in first["images"]] == (
+            subset_run.image[first["rows"]].tolist()
         )
+        assert [_hand_image_in(image) for image in second["images"]] == second["rows"]
 
-    def test_each_region_gets_its_own_overlay_colour(self, explorer):
-        self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        self._commit(explorer, self.RIGHT_BOX, expect_regions=2)
-
-        colours = self._state(explorer)["shapeLineColors"]
-        assert len(colours) == 2
-        assert colours[0] and colours[1]
-        assert colours[0] != colours[1], "regions must be distinguishable on the plot"
-
-    def test_chips_appear_only_once_a_second_region_exists(self, explorer):
-        self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        assert self._state(explorer)["chips"] == [], "one region needs no chip legend"
-
-        self._commit(explorer, self.RIGHT_BOX, expect_regions=2)
-        chips = self._state(explorer)["chips"]
-        assert len(chips) == 2
-        assert [c["idx"] for c in chips] == ["0", "1"]
-        for chip in chips:
-            assert chip["solo"] and chip["wheel"] and chip["remove"]
-            assert chip["count"], "chip must report its particle count"
-
-    def test_overlapping_region_preserves_the_earlier_region(self, explorer):
-        """Overlapping lassos keep every particle inside their own geometry."""
-        self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        self._commit(explorer, self.OVERLAPS_LEFT_BOX, expect_regions=2)
-
-        state = self._state(explorer)
-        assert state["regionShapes"] == 2, "overlap must not merge or clip regions"
-        assert len(state["chips"]) == 2
-        assert state["selectedPointCount"] >= 1
-
-    def test_removing_a_region_drops_its_overlay_and_shrinks_the_selection(
-        self, explorer
+    def test_a_cache_grows_by_what_is_new_until_it_is_dropped(
+        self, subset_client, subset_run
     ):
-        self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        self._commit(explorer, self.RIGHT_BOX, expect_regions=2)
-        before = self._state(explorer)
+        """The page first asks for a list, then for what was added to it (``delta``)."""
+        first = _thumbnails(subset_client, cache_size=2)
+        assert len(first["rows"]) == first["total_cached"] == 2
 
-        explorer.click(
-            ".cryo-explorer-scatter-region-chip[data-region-idx='1'] "
-            ".cryo-explorer-scatter-region-chip__remove"
+        again = _thumbnails(subset_client, cache_size=4)
+        assert again["rows"][:2] == first["rows"] and len(again["rows"]) == 4
+
+        nothing_new = _thumbnails(subset_client, cache_size=4, response_mode="delta")
+        _check(nothing_new, rows=[], images=[], total_cached=4, batch_elapsed=0.0)
+
+        more = _thumbnails(subset_client, cache_size=8, response_mode="delta")
+        assert len(more["rows"]) == len(more["images"]) == 4
+        assert not set(more["rows"]) & set(again["rows"])
+        assert more["total_cached"] == 8 and more["batch_elapsed"] >= 0
+
+        # Asked for less than it holds, the server has nothing to add.
+        fewer = _thumbnails(subset_client, cache_size=2, response_mode="delta")
+        _check(fewer, rows=[], images=[], total_cached=8)
+
+        # Another restriction is another list; the same restriction extends its own,
+        # until it has no particle left to add.
+        of_two = _thumbnails(subset_client, cache_size=1, initial_rows=[0, 1])
+        both = _thumbnails(subset_client, cache_size=2, initial_rows=[0, 1])
+        assert both["rows"][:1] == of_two["rows"] and sorted(both["rows"]) == [0, 1]
+        no_third = _thumbnails(subset_client, cache_size=3, initial_rows=[0, 1])
+        assert no_third["rows"] == both["rows"]
+        no_third = _thumbnails(
+            subset_client, cache_size=3, initial_rows=[0, 1], response_mode="delta"
         )
-        explorer.wait_for_function(
-            """() => {
-              var gd = document.getElementById('scatter');
-              return ((gd.layout && gd.layout.shapes) || []).filter(function (s) {
-                return String(s.name || '').indexOf('cdrgn_commit_shape') === 0;
-              }).length === 1;
-            }""",
-            timeout=30_000,
+        _check(no_third, rows=[], total_cached=2)
+        assert len(PRELOAD_CACHE) == 2
+
+        dropped = subset_client.post(
+            "/api/preload_images", json={"invalidate_cache": True}
         )
+        assert dropped.get_json() == {"ok": True, "cleared": 2}
+        assert PRELOAD_CACHE == {}
+        rebuilt = _thumbnails(subset_client, cache_size=3, response_mode="delta")
+        assert len(rebuilt["images"]) == rebuilt["total_cached"] == 3
 
-        after = self._state(explorer)
-        assert after["regionShapes"] == 1
-        assert after["selectedPointCount"] < before["selectedPointCount"]
+        # Choosing an epoch (this run has one to choose) drops the thumbnails too.
+        epoch = max(list_z_epochs(subset_run.workdir))
+        chosen = subset_client.post("/api/set_epoch", json={"epoch": epoch})
+        assert chosen.status_code == 200 and PRELOAD_CACHE == {}
 
-    def test_solo_keeps_only_the_chosen_region(self, explorer):
-        self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        self._commit(explorer, self.RIGHT_BOX, expect_regions=2)
 
-        explorer.click(
-            ".cryo-explorer-scatter-region-chip[data-region-idx='0'] "
-            ".cryo-cc-discrete-solo-btn"
+class TestPreviewMontageReplies:
+    """``/api/preview_montage``: one picture of up to 25 particles."""
+
+    def test_the_montage_is_a_png_of_the_rows_asked_for_up_to_25(self, subset_client):
+        from PIL import Image
+
+        def picture(rows: range) -> tuple:
+            reply = subset_client.get(
+                "/api/preview_montage", query_string={"rows": ",".join(map(str, rows))}
+            )
+            assert reply.mimetype == "image/png"
+            return Image.open(io.BytesIO(reply.data)).size
+
+        hint, four, most, more = (picture(range(n)) for n in (0, 4, 25, 30))
+        assert len({hint, four, most}) == 3
+        assert more == most
+
+    def test_rows_that_are_no_numbers_are_refused(self, subset_client):
+        reply = subset_client.get("/api/preview_montage?rows=one,two")
+        assert (reply.status_code, reply.get_json()) == (
+            400,
+            {"error": "rows must be integers"},
         )
-        explorer.wait_for_function(
-            """() => {
-              var gd = document.getElementById('scatter');
-              return ((gd.layout && gd.layout.shapes) || []).filter(function (s) {
-                return String(s.name || '').indexOf('cdrgn_commit_shape') === 0;
-              }).length === 1;
-            }""",
-            timeout=30_000,
-        )
-        assert self._state(explorer)["regionShapes"] == 1
-
-    def test_clear_selection_removes_every_region(self, explorer):
-        self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        self._commit(explorer, self.RIGHT_BOX, expect_regions=2)
-
-        explorer.click("#clear-explorer-selection")
-        explorer.wait_for_function(
-            """() => {
-              var gd = document.getElementById('scatter');
-              var shapes = ((gd.layout && gd.layout.shapes) || []).filter(function (s) {
-                return String(s.name || '').indexOf('cdrgn_commit_shape') === 0;
-              });
-              var fs = document.getElementById('particle-sel-fieldset');
-              return shapes.length === 0 && (!fs || fs.disabled);
-            }""",
-            timeout=30_000,
-        )
-
-        state = self._state(explorer)
-        assert state["regionShapes"] == 0
-        assert state["chips"] == []
-        assert state["fieldsetDisabled"] is True
-
-    def test_regions_survive_a_plotly_deselect(self, explorer):
-        """Only an explicit clear drops regions; a bare deselect must not."""
-        self._commit(explorer, self.LEFT_BOX, expect_regions=1)
-        self._commit(explorer, self.RIGHT_BOX, expect_regions=2)
-
-        explorer.evaluate(
-            "() => document.getElementById('scatter').emit('plotly_deselect', {})"
-        )
-        explorer.wait_for_timeout(400)
-
-        state = self._state(explorer)
-        assert state["regionShapes"] == 2
-        assert state["fieldsetDisabled"] is False
 
 
 # ---------------------------------------------------------------------------
-# Multi-request explorer workflows
+# Tables
 # ---------------------------------------------------------------------------
 
 
-class TestSelectionPersistenceWorkflow:
-    """Scatter → selection → ``save_selection`` → the file another command reads.
+@pytest.mark.parametrize(
+    "columns, order",
+    [
+        # The first usable column decides: accumulated dose, then pre-exposure, both
+        # smallest first; then the CTF scale factor, largest first (cryoDRGN's tilt 0).
+        (
+            {"accumulated_dose": [4.0, 0.5, 2.0], "ctf_scale": [0.9, 0.1, 0.4]},
+            [11, 12, 10],
+        ),
+        ({"pre_exposure": [9.0, 0.0, 3.0]}, [11, 12, 10]),
+        ({"ctf_scale": [0.2, 0.9, 0.5]}, [11, 12, 10]),
+        (
+            {"accumulated_dose": [np.nan, 1.0, 0.0], "ctf_scale": [0.2, 0.9, 0.5]},
+            [11, 12, 10],
+        ),
+        # No usable column: the star file's own order.
+        ({"ctf_scale": [0.2, np.nan, 0.9]}, [10, 11, 12]),
+        ({}, [10, 11, 12]),
+    ],
+)
+def test_tilt_images_are_ordered_from_the_lowest_dose(columns, order) -> None:
+    """The montage's default image is the lowest-dose tilt of each particle; the arrows
+    of its grid step to the later ones."""
+    columns = {name: np.array(values) for name, values in columns.items()}
+    ordered = lowest_dose_order(np.array([10, 11, 12]), **columns)
+    assert ordered.tolist() == order
 
-    The saved pickle holds *dataset* indices while the client works in *plot* rows, a
-    distinction that has produced index-space bugs elsewhere in the dashboard.
-    """
 
-    def test_saved_selection_holds_dataset_indices_for_the_chosen_rows(
-        self, flask_client, dashboard_experiment: DashboardExperiment, tmp_path
-    ):
-        rows = explorer_scatter_rows(flask_client)[:8]
-        assert rows, "scatter returned no plot rows"
+@pytest.mark.parametrize(
+    "star, options, groups",
+    [
+        # star rows as (particle, accumulated dose, CTF scale factor)
+        (
+            [
+                ("p0", 3, 0.2),
+                ("p0", 0, 0.1),
+                ("p1", 2, 0.9),
+                ("p1", 0, 0.2),
+                ("p0", 1, 0.8),
+            ],
+            {"n_particles": 2},
+            [[1, 4, 0], [3, 2]],
+        ),
+        # An index filter drops tilt images, and the particles left with none.
+        (
+            [("p0", 3, 0.2), ("p0", 0, 0.1), ("p1", 2, 0.9), ("p1", 0, 0.2)],
+            {"n_particles": 2, "keep_tilt_indices": np.array([0, 3])},
+            [[0], [3]],
+        ),
+        (
+            [("p0", 3, 0.2), ("p0", 0, 0.1), ("p1", 2, 0.9), ("p1", 0, 0.2)],
+            {"keep_tilt_indices": slice(2)},
+            [[1, 0]],
+        ),
+        # A particle count that does not fit refuses the map: no image rather than
+        # that of another particle.
+        ([("p0", 0, 1.0), ("p0", 1, 0.5)], {"n_particles": 4}, None),
+        ([("p0", 0, 1.0), ("p0", 1, 0.5)], {"keep_tilt_indices": np.array([7])}, None),
+    ],
+)
+def test_the_tilt_images_of_each_particle_are_read_from_the_star_file(
+    tmp_path, star, options, groups
+) -> None:
+    path = _write_star(
+        tmp_path / "particles.star",
+        [
+            {
+                "GroupName": name,
+                "AccumulatedDose": dose,
+                "CtfScalefactor": scale,
+                "ImageName": f"{i + 1}@tilts.mrcs",
+            }
+            for i, (name, dose, scale) in enumerate(star)
+        ],
+    )
+    built = build_tilt_by_particle(path, **options)
+    assert (built and [group.tolist() for group in built]) == groups
 
-        r = flask_client.post(
-            "/api/save_selection",
-            json={
-                "rows": rows,
-                "basename": "workflow_sel",
-                "sel_dir": str(tmp_path),
-                "save_inverse": False,
-            },
+
+@pytest.mark.parametrize("particles", ["particles.mrcs", "particles.txt", ""])
+def test_a_stack_that_is_no_star_file_has_no_tilt_map(tmp_path, particles) -> None:
+    path = str(tmp_path / particles) if particles else ""
+    assert build_tilt_by_particle(path, n_particles=1) is None
+
+
+@pytest.mark.parametrize(
+    "plotted, first_cache",
+    [
+        (0, 1),
+        (5, 1),
+        (100, 1),
+        (1000, 10),
+        (10_000, 100),
+        (49_999, 1000),
+        (200_000, 10_000),
+    ],
+)
+def test_the_first_cache_offered_is_the_power_of_ten_within_5_percent_of_the_plot(
+    plotted, first_cache
+) -> None:
+    """The size the explorer's cache field opens with (and the fixture's 100 particles
+    can only show its smallest value)."""
+    assert explorer_initial_preload_image_limit(plotted) == first_cache
+
+
+@pytest.mark.parametrize(
+    "cells, want, picked",
+    [
+        # Points by falling outlier score: one near the first corner, that corner, the
+        # other three. With 2 x 2 cells the first corner shares a cell and waits;
+        (2, 4, [4, 3, 1, 2]),
+        # it is taken once every cell has given a point;
+        (2, 5, [4, 3, 1, 2, 0]),
+        # and with finer cells it has one of its own, and its turn by score.
+        (4, 4, [4, 0, 3, 1]),
+    ],
+)
+def test_outlying_thumbnails_are_spread_one_per_part_of_the_plot_first(
+    cells, want, picked
+) -> None:
+    """Half of a cache is drawn at random and half from the outliers of the plot, at
+    most one per grid cell while cells are left: they do not pile up in one corner."""
+    corners_and_one_more = np.array([[0, 0], [1, 0], [0, 1], [1, 1], [0.4, 0.4]])
+    by_score = np.array([4, 0, 3, 1, 2])
+    assert (
+        _grid_spaced_outlier_pick(
+            corners_and_one_more, by_score, want=want, exclude=set(), n_bins=cells
         )
-        assert r.status_code == 200, r.get_data(as_text=True)[:400]
-        payload = r.get_json()
-        assert payload["n_selected"] == len(set(rows))
-
-        with open(payload["path"], "rb") as handle:
-            saved = np.asarray(pickle.load(handle))
-        expected = np.asarray(dashboard_experiment.all_indices[sorted(set(rows))])
-        np.testing.assert_array_equal(np.sort(saved), np.sort(expected))
-
-    def test_inverse_selection_is_the_exact_complement(
-        self, flask_client, dashboard_experiment: DashboardExperiment, tmp_path
-    ):
-        rows = explorer_scatter_rows(flask_client)[:10]
-        r = flask_client.post(
-            "/api/save_selection",
-            json={
-                "rows": rows,
-                "basename": "workflow_pair",
-                "sel_dir": str(tmp_path),
-                "save_inverse": True,
-            },
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)[:400]
-        payload = r.get_json()
-        assert payload.get("inverse_path"), "inverse file was requested but not written"
-
-        with open(payload["path"], "rb") as handle:
-            selected = set(np.asarray(pickle.load(handle)).tolist())
-        with open(payload["inverse_path"], "rb") as handle:
-            inverse = set(np.asarray(pickle.load(handle)).tolist())
-
-        assert not (selected & inverse), "a particle appears in both halves"
-        assert selected | inverse == set(
-            np.asarray(dashboard_experiment.all_indices).tolist()
-        )
-
-    def test_rows_beyond_the_plot_are_refused_before_anything_is_written(
-        self, flask_client, dashboard_experiment: DashboardExperiment, tmp_path
-    ):
-        out_of_range = len(dashboard_experiment.plot_df) + 5
-        r = flask_client.post(
-            "/api/save_selection",
-            json={
-                "rows": [0, out_of_range],
-                "basename": "workflow_bad",
-                "sel_dir": str(tmp_path),
-            },
-        )
-        assert r.status_code == 400
-        assert not list(tmp_path.glob("workflow_bad*")), "wrote a file despite failing"
-
-
-class TestPreloadCacheLifecycleWorkflow:
-    """Warm the montage cache, then confirm each control resets it as advertised."""
-
-    @staticmethod
-    def _delta(client, cache_size: int = 12) -> dict:
-        r = client.post(
-            "/api/preload_images",
-            json={
-                "x": "UMAP1",
-                "y": "UMAP2",
-                "cache_size": cache_size,
-                "response_mode": "delta",
-            },
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)[:400]
-        return r.get_json()
-
-    def test_second_request_serves_the_warm_cache_instead_of_re_encoding(
-        self, flask_client
-    ):
-        first = self._delta(flask_client)
-        assert first.get("total_cached", 0) > 0
-
-        second = self._delta(flask_client)
-        assert second.get("total_cached") == first.get("total_cached")
-        assert (
-            len(second.get("images") or []) == 0
-        ), "an already-cached request must not re-send images"
-
-    def test_invalidating_the_cache_makes_the_next_request_rebuild_it(
-        self, flask_client
-    ):
-        warmed = self._delta(flask_client)
-        assert warmed.get("total_cached", 0) > 0
-
-        r = flask_client.post("/api/preload_images", json={"invalidate_cache": True})
-        assert r.status_code == 200, r.get_data(as_text=True)[:400]
-
-        rebuilt = self._delta(flask_client)
-        assert (
-            len(rebuilt.get("images") or []) > 0
-        ), "after invalidation the server must send images again"
-
-    def test_switching_epoch_does_not_leave_the_previous_cache_in_place(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ):
-        """Epoch is part of the cache key, so a switch must not serve stale montages."""
-        self._delta(flask_client)
-
-        r = flask_client.post(
-            "/api/set_epoch", json={"epoch": int(dashboard_experiment.epoch)}
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)[:400]
-
-        after = self._delta(flask_client)
-        assert after.get("total_cached", 0) > 0
-        assert after.get("rows") is not None
-
-
-class TestCovariateFilterWorkflow:
-    """Legend context → threshold rows → the row set a filtered view would draw."""
-
-    @staticmethod
-    def _continuous_column(client) -> tuple[str, list[float]] | None:
-        for column in ("znorm", "index"):
-            r = client.post("/api/covariate_legend_context", json={"column": column})
-            if r.status_code != 200:
-                continue
-            payload = r.get_json()
-            if payload.get("mode") == "continuous" and payload.get("values"):
-                return column, [float(v) for v in payload["values"]]
-        return None
-
-    def test_legend_context_and_threshold_rows_describe_the_same_particles(
-        self, flask_client
-    ):
-        found = self._continuous_column(flask_client)
-        if not found:
-            pytest.skip("no continuous covariate available on this fixture")
-        column, values = found
-        midpoint = float(np.median(values))
-
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={"column": column, "level": midpoint, "use_max": True},
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)[:400]
-        payload = r.get_json()
-        expected = sum(1 for v in values if v <= midpoint)
-        assert payload["n"] == len(payload["rows"])
-        assert (
-            payload["n"] == expected
-        ), "threshold endpoint disagrees with the values the legend advertised"
-
-    def test_raising_the_threshold_only_ever_adds_particles(self, flask_client):
-        """Monotonicity: the two endpoints must agree on ordering, not just counts."""
-        found = self._continuous_column(flask_client)
-        if not found:
-            pytest.skip("no continuous covariate available on this fixture")
-        column, values = found
-        low, high = float(np.percentile(values, 25)), float(np.percentile(values, 75))
-
-        row_sets = []
-        for level in (low, high):
-            r = flask_client.post(
-                "/api/covariate_threshold_rows",
-                json={"column": column, "level": level, "use_max": True},
-            )
-            assert r.status_code == 200, r.get_data(as_text=True)[:400]
-            row_sets.append(set(r.get_json()["rows"]))
-
-        assert row_sets[0] <= row_sets[1], "a higher maximum dropped particles"
-
-    def test_threshold_rows_stay_within_the_plotted_rows(self, flask_client):
-        found = self._continuous_column(flask_client)
-        if not found:
-            pytest.skip("no continuous covariate available on this fixture")
-        column, values = found
-
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={"column": column, "level": float(max(values)), "use_max": True},
-        )
-        assert r.status_code == 200
-        rows = set(r.get_json()["rows"])
-        assert rows <= set(
-            explorer_scatter_rows(flask_client, color=column)
-        ), "threshold returned rows the scatter does not plot"
-
-
-class TestExplorerColumnConsistency:
-    """Every column the explorer page offers must be usable by the APIs behind it.
-
-    ``explorer()`` injects ``numeric_cols`` and ``color_cols`` straight into the
-    template's axis and colour menus, and ``/api/scatter`` validates them again
-    independently. When the two lists drift apart the menu grows entries that only
-    produce errors, which is exactly how the landscape colour menu broke.
-
-    The lists are read back from the rendered page rather than from the experiment
-    object, both because that is what the user's menus actually contain and because
-    loading an external covariate pickle elsewhere in the suite adds columns to the
-    server's experiment that a separately loaded copy would not have.
-    """
-
-    @staticmethod
-    def _page_columns(client) -> tuple[list[str], list[str]]:
-        body = client.get("/explorer").get_data(as_text=True)
-        axes = re.search(r"var cols = (\[.*?\]);", body, re.S)
-        colours = re.search(r"var colorCols = (\[.*?\]);", body, re.S)
-        assert axes and colours, "explorer page did not embed its column menus"
-        return json.loads(axes.group(1)), json.loads(colours.group(1))
-
-    @staticmethod
-    def _scatter(client, **params):
-        query = {"explorer_scatter": "1", **params}
-        return client.get("/api/scatter", query_string=query)
-
-    def test_every_advertised_axis_is_plottable(self, flask_client) -> None:
-        axes, _ = self._page_columns(flask_client)
-        assert len(axes) >= 2, "explorer needs at least two axis columns"
-
-        for axis in axes:
-            partner = next(other for other in axes if other != axis)
-            r = self._scatter(flask_client, x=axis, y=partner, color="none")
-            assert r.status_code == 200, (
-                f"page offers axis {axis!r} but scatter rejects it: "
-                f"{r.get_data(as_text=True)[:200]}"
-            )
-
-    def test_every_advertised_colour_column_is_accepted(self, flask_client) -> None:
-        axes, colours = self._page_columns(flask_client)
-        for column in ["none", *colours]:
-            r = self._scatter(flask_client, x=axes[0], y=axes[1], color=column)
-            assert r.status_code == 200, (
-                f"page offers colour {column!r} but scatter rejects it: "
-                f"{r.get_data(as_text=True)[:200]}"
-            )
-
-    def test_every_colour_column_has_legend_context(self, flask_client) -> None:
-        """The colour panel asks for this on every change; a gap leaves it blank."""
-        _, colours = self._page_columns(flask_client)
-        for column in colours:
-            r = flask_client.post(
-                "/api/covariate_legend_context", json={"column": column}
-            )
-            assert r.status_code == 200, (
-                f"no legend context for advertised colour {column!r}: "
-                f"{r.get_data(as_text=True)[:200]}"
-            )
-            assert r.get_json().get("mode") in ("discrete", "continuous")
-
-    def test_every_colour_column_is_either_thresholdable_or_discrete(
-        self, flask_client
-    ) -> None:
-        """Continuous columns drive the histogram slider; discrete ones drive chips.
-
-        A column that is neither leaves the colour panel with no usable control.
-        """
-        _, colours = self._page_columns(flask_client)
-        for column in colours:
-            payload = flask_client.post(
-                "/api/covariate_legend_context", json={"column": column}
-            ).get_json()
-            if payload.get("mode") == "discrete":
-                assert payload.get(
-                    "categories"
-                ), f"discrete colour {column!r} offered no categories to toggle"
-                continue
-            values = payload.get("values")
-            assert values, f"continuous colour {column!r} offered no values"
-            r = flask_client.post(
-                "/api/covariate_threshold_rows",
-                json={
-                    "column": column,
-                    "level": float(np.median(values)),
-                    "use_max": True,
-                },
-            )
-            assert r.status_code == 200, (
-                f"continuous colour {column!r} cannot be thresholded: "
-                f"{r.get_data(as_text=True)[:200]}"
-            )
+        == picked
+    )

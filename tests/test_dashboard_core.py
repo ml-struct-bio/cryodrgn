@@ -1,1271 +1,803 @@
-"""Core dashboard smoke, context, session, app-shell, template contracts, and small helpers."""
+"""Launch and access, the landing page, loading and switching runs, what pages share.
+
+Journeys come first (a user in a browser), then server replies (what a route answers
+for a run folder prepared in some way), then tables (computations of the shared script
+modules, run in a blank page). See ``tests/DASHBOARD_TESTS.md``.
+"""
 
 from __future__ import annotations
 
 import base64
+import datetime
 import os
 import pickle
+import queue
+import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
+from contextlib import contextmanager
+from urllib.parse import parse_qs, quote, urlsplit
+
 import numpy as np
 import pytest
-
 import yaml
+from scipy.spatial.transform import Rotation
 
+import cryodrgn
 from cryodrgn.dashboard import app as dash_app
-from cryodrgn.dashboard import column_names
-from cryodrgn.dashboard import covariate_labels
-from cryodrgn.dashboard import palette_config
-from cryodrgn.dashboard.context import (
-    EXP_CACHE,
-    EXPERIMENT_STORE,
-    PRELOAD_CACHE,
-    _argv_four_command_lines,
-    _cmd_argv_for_nav_display,
-    _config_has_cryodrgn_cmd,
-    _run_log_cryodrgn_version,
-    _workdir_options,
-    abbrev_middle,
-    nav_interface_title,
-    active_workdir,
-    clear_experiment_caches,
-    discover_cryodrgn_workdirs,
-    epochs_for_workdir,
-    resolve_epoch,
-)
-from cryodrgn.dashboard.data import DashboardExperiment, list_z_epochs, load_experiment
-from cryodrgn.dashboard.trajectory import _TRAJ_GRAPH_NEIGHBOR_CACHE
+from cryodrgn.dashboard import experiment_store, tempdirs
+from cryodrgn.dashboard.context import EXPERIMENT_STORE
 from tests.conftest import (
-    WEBGL_REQUIRED_ENV,
-    _DASHBOARD_DEFAULT_TEST_CACHE,
-    _DASHBOARD_FIXTURE_SUBDIR,
-    _dashboard_is_usable_workdir,
-    _dashboard_resolve_fixture_workdir,
+    _dashboard_write_minimal_landscape_full,
+    _dashboard_write_minimal_landscape_volpca,
+    _launch_playwright_chromium,
+    _patch_explorer_volumes_eligible,
+    dashboard_page_webgl_alive,
     dashboard_webgl_report,
     decode_plotly_figure,
-    decode_plotly_value,
-    read_dashboard_template,
+    playwright_route_volume_viewer_render_stub,
     skip_or_fail_without_webgl,
     webgl_is_required,
 )
+from tests.dashboard_browser_support import WatchedBrowser
+from tests.dashboard_pages import VIEWPORT, DashboardPage
+from tests.dashboard_pages.landing import LandingPage, NavigationBar
 
 pytestmark = pytest.mark.dashboard
 
 ANALYZE_EPOCH = 2
-
-
-class TestDashboardFixtureCache:
-    def test_session_workdir_is_usable(self, dashboard_workdir: str) -> None:
-        assert _dashboard_is_usable_workdir(dashboard_workdir)
-
-    def test_complete_default_cache_skips_tmp_build(
-        self, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("CRYODRGN_DASHBOARD_TEST_OUTDIR", raising=False)
-        default = os.path.join(_DASHBOARD_DEFAULT_TEST_CACHE, _DASHBOARD_FIXTURE_SUBDIR)
-        workdir, shared = _dashboard_resolve_fixture_workdir(tmp_path_factory)
-        if _dashboard_is_usable_workdir(default):
-            assert workdir == default
-            assert shared is True
-        else:
-            assert shared is False
-            assert workdir != default
-
-
-class TestDashboardExperiment:
-    """Smoke-test ``load_experiment`` + basic shape invariants."""
-
-    def test_list_z_epochs(self, dashboard_workdir: str) -> None:
-        assert list_z_epochs(dashboard_workdir) == [ANALYZE_EPOCH]
-
-    def test_load_experiment_shapes(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        e = dashboard_experiment
-        assert e.epoch == ANALYZE_EPOCH
-        assert e.z.shape == (100, 4)
-        assert len(e.plot_df) == 100
-        # A handful of columns every dashboard view expects to be present.
-        for col in ("UMAP1", "UMAP2", "PC1", "z0", "znorm", "labels"):
-            assert col in e.plot_df.columns, col
-
-    def test_load_experiment_without_umap(
-        self, dashboard_workdir_plain_copy: str
-    ) -> None:
-        umap_path = os.path.join(
-            dashboard_workdir_plain_copy,
-            f"analyze.{ANALYZE_EPOCH}",
-            "umap.pkl",
-        )
-        os.remove(umap_path)
-        e = load_experiment(dashboard_workdir_plain_copy)
-        assert e.umap is None
-        assert "UMAP1" not in e.plot_df.columns
-        assert "z0" in e.plot_df.columns
-
-    def test_tilt_vae_load_skips_parsing_the_star_file(
-        self,
-        dashboard_workdir: str,
-        tmp_path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Tilt-series VAE runs infer particle ids from ``z``, not the ``.star``."""
-        import shutil
-        import yaml
-
-        from cryodrgn.dataset import TiltSeriesData
-
-        workdir = tmp_path / "cryo_out"
-        shutil.copytree(dashboard_workdir, workdir)
-        cfg_path = workdir / "config.yaml"
-        with open(cfg_path) as fh:
-            cfg = yaml.safe_load(fh)
-        data_dir = os.path.join(os.path.dirname(__file__), "data")
-        cfg["model_args"]["encode_mode"] = "tilt"
-        cfg["dataset_args"]["particles"] = os.path.join(data_dir, "sta_testing.star")
-        with open(cfg_path, "w") as fh:
-            yaml.safe_dump(cfg, fh)
-
-        def _fail_parse(_path: str):
-            raise AssertionError("parse_particle_tilt should not run on dashboard load")
-
-        monkeypatch.setattr(TiltSeriesData, "parse_particle_tilt", _fail_parse)
-        e = load_experiment(str(workdir))
-        np.testing.assert_array_equal(e.all_indices, np.arange(e.z.shape[0]))
-
-
-class TestLegacyRedirects:
-    """Old bookmark URLs should still land on the right shell."""
-
-    def test_abinit_builder_redirects_to_command_builder(self, flask_client) -> None:
-        r = flask_client.get("/abinit-builder", follow_redirects=False)
-        assert r.status_code == 302
-        assert r.headers.get("Location", "").endswith("/command-builder")
-
-    def test_filter_redirects_to_explorer(self, flask_client) -> None:
-        r = flask_client.get("/filter", follow_redirects=False)
-        assert r.status_code == 302
-        assert r.headers.get("Location", "").endswith("/explorer")
-
-
-class TestDashboardPages:
-    """Every top-level Flask view should render without error."""
-
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "/",
-            "/explorer",
-            "/pairplot",
-            "/latent-3d",
-            "/landscape-full-3d",
-            "/trajectory",
-            "/command-builder",
-            "/landscape-volpca",
-        ],
-    )
-    def test_page_renders(self, flask_client, path: str) -> None:
-        r = flask_client.get(path)
-        assert r.status_code == 200, f"{path} returned {r.status_code}"
-        assert r.data, f"{path} returned empty body"
-
-    def test_explorer_page_preserves_embedding_axis_defaults(
-        self, flask_client
-    ) -> None:
-        body = flask_client.get("/explorer").get_data(as_text=True)
-        assert 'var dx = "UMAP1";' in body
-        assert 'var dy = "UMAP2";' in body
-
-    def test_volume_viewer_url_redirects_to_trajectory(self, flask_client) -> None:
-        r = flask_client.get("/volume-viewer", follow_redirects=False)
-        assert r.status_code in (301, 302, 303, 307, 308)
-        assert "/trajectory" in (r.headers.get("Location") or "")
-
-
-class TestDashboardScatterApis:
-    """2-D scatter and shared preview endpoints (3-D scatter: ``test_dashboard_scatter3d``)."""
-
-    def test_api_scatter_json(self, flask_client) -> None:
-        r = flask_client.get("/api/scatter?x=UMAP1&y=UMAP2&color=labels&filter_ui=1")
-        assert r.status_code == 200
-        js = r.get_json()
-        assert "data" in js  # Plotly figure
-        assert js["data"]
-
-    def test_api_scatter_no_color(self, flask_client) -> None:
-        r = flask_client.get("/api/scatter?x=UMAP1&y=UMAP2&color=none&marker_size=3")
-        assert r.status_code == 200
-
-    def test_api_scatter_discrete_label_colors(self, flask_client) -> None:
-        import json
-        from urllib.parse import quote
-
-        overrides = json.dumps({"1": "#ff0000"})
-        r = flask_client.get(
-            "/api/scatter?x=UMAP1&y=UMAP2&color=labels&filter_ui=1"
-            + "&discrete_label_colors="
-            + quote(overrides)
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        colors = js["data"][0]["marker"]["color"]
-        assert isinstance(colors, list)
-        assert "#ff0000" in colors
-        meta = js.get("layout", {}).get("meta", {})
-        assert meta.get("cdrgn_color_legend", {}).get("type") == "discrete"
-        assert meta["cdrgn_color_legend"]["items"]
-
-    def test_api_scatter_honors_explicit_max_points(self, flask_client) -> None:
-        r = flask_client.get("/api/scatter?x=UMAP1&y=UMAP2&color=none&max_points=2")
-        assert r.status_code == 200
-        js = decode_plotly_figure(r.get_json())
-        assert len(decode_plotly_value(js["data"][0]["customdata"])) == 2
-
-    def test_api_covariate_legend_context_landscape_scope_without_outputs_is_400(
-        self, flask_client
-    ) -> None:
-        r = flask_client.post(
-            "/api/covariate_legend_context",
-            json={"column": "z0", "scope": "landscape_full_sampled"},
-        )
-        assert r.status_code == 400
-
-    def test_api_preview_montage(self, flask_client) -> None:
-        r = flask_client.get("/api/preview_montage?rows=0,1,2,3")
-        assert r.status_code == 200
-        assert r.data[:8] == b"\x89PNG\r\n\x1a\n"
-
-    def test_api_scatter_preselect_rows_highlights_points(self, flask_client) -> None:
-        r = flask_client.get(
-            "/api/scatter?x=UMAP1&y=UMAP2&color=labels&preselect_rows=3,7,11"
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        meta = (js.get("layout") or {}).get("meta") or {}
-        pre_trace_idx = meta.get("cdrgn_preselected")
-        assert pre_trace_idx is not None and len(pre_trace_idx) == 3
-        cd = decode_plotly_value(js["data"][0]["customdata"])
-        rows_highlighted = {int(cd[int(i)][1]) for i in pre_trace_idx}
-        assert rows_highlighted == {3, 7, 11}
-
-    def test_api_scatter_invalid_preselect_rows_is_400(self, flask_client) -> None:
-        r = flask_client.get(
-            "/api/scatter?x=UMAP1&y=UMAP2&color=labels&preselect_rows=0,foo"
-        )
-        assert r.status_code == 400
-        assert "preselect" in (r.get_json().get("error") or "").lower()
-
-    def test_api_scatter_explorer_flag_uses_explorer_cap_path(
-        self, flask_client
-    ) -> None:
-        r = flask_client.get(
-            "/api/scatter?x=UMAP1&y=UMAP2&color=none&explorer_scatter=1"
-        )
-        assert r.status_code == 200
-        js = decode_plotly_figure(r.get_json())
-        assert len(decode_plotly_value(js["data"][0]["customdata"])) == 100
-
-    @pytest.mark.parametrize(
-        "extra_query",
-        [
-            "explorer_scatter=1",
-            "filter_ui=1",
-            "",
-        ],
-    )
-    def test_api_scatter_main_trace_is_scattergl(
-        self, flask_client, extra_query: str
-    ) -> None:
-        """Browser scatter must use Plotly Scattergl — SVG Scatter does not scale to explorer caps."""
-        base = "x=UMAP1&y=UMAP2&color=labels"
-        q = f"{base}&{extra_query}" if extra_query else base
-        r = flask_client.get(f"/api/scatter?{q}")
-        assert r.status_code == 200, r.get_data(as_text=True)
-        js = r.get_json()
-        assert js["data"], js
-        assert js["data"][0].get("type") == "scattergl"
-
-    def test_api_scatter_full_returns_entire_df(self, flask_client) -> None:
-        r = flask_client.get("/api/scatter?x=UMAP1&y=UMAP2&color=none&full=1")
-        assert r.status_code == 200
-        js = decode_plotly_figure(r.get_json())
-        assert len(decode_plotly_value(js["data"][0]["customdata"])) == 100
-
-
-class TestDashboardScatterCapHelpers:
-    """Caps shared by the CLI ``--filter-max`` flag and explorer scatter."""
-
-    @pytest.mark.parametrize(
-        "env_value,expected_cap,expected_from_env,func",
-        [
-            ("120000", 120_000, True, dash_app._particle_explorer_scatter_max_points),
-            (
-                "not_an_int",
-                200_000,
-                False,
-                dash_app._particle_explorer_scatter_max_points,
-            ),
-            ("nope", 500_000, False, dash_app._filter_ui_scatter_max_points),
-            ("800000", 800_000, True, dash_app._particle_explorer_scatter_max_points),
-            (
-                "30000000",
-                2_000_000,
-                True,
-                dash_app._particle_explorer_scatter_max_points,
-            ),  # clamped to max
-            (
-                "10",
-                50_000,
-                True,
-                dash_app._particle_explorer_scatter_max_points,
-            ),  # clamped to min
-        ],
-    )
-    def test_scatter_cap_env_variations(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        env_value: str,
-        expected_cap: int,
-        expected_from_env: bool,
-        func: callable,
-    ) -> None:
-        """Consolidated test for scatter cap helpers with various env values."""
-        monkeypatch.setenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", env_value)
-        assert func() == expected_cap
-        monkeypatch.delenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", raising=False)
-
-    def test_scatter_cap_base_helper_directly(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test the base _scatter_cap helper that powers all cap functions."""
-        from cryodrgn.dashboard.route_helpers import _scatter_cap
-
-        # Valid env value
-        monkeypatch.setenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", "75000")
-        cap, from_env = _scatter_cap(100_000)
-        assert cap == 75_000
-        assert from_env is True
-
-        # Invalid env value falls back to default
-        monkeypatch.setenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", "invalid")
-        cap, from_env = _scatter_cap(100_000)
-        assert cap == 100_000
-        assert from_env is False
-
-        # Empty env uses default
-        monkeypatch.delenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", raising=False)
-        cap, from_env = _scatter_cap(100_000)
-        assert cap == 100_000
-        assert from_env is False
-
-    def test_explorer_scatter_cap_from_env_indicator(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test the boolean indicator for env override presence."""
-        monkeypatch.setenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", "12345")
-        assert dash_app._particle_explorer_scatter_cap_from_env() is True
-        monkeypatch.delenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", raising=False)
-
-        monkeypatch.setenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", "bad")
-        assert dash_app._particle_explorer_scatter_cap_from_env() is False
-        monkeypatch.delenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", raising=False)
-
-
-class TestDashboardZPkl:
-    """Shape checks against the raw training artefacts the dashboard consumes."""
-
-    def test_z_pkl_matches_experiment(
-        self,
-        dashboard_workdir: str,
-        dashboard_experiment: DashboardExperiment,
-    ) -> None:
-        with open(
-            os.path.join(dashboard_workdir, f"z.{ANALYZE_EPOCH}.pkl"), "rb"
-        ) as fh:
-            z = pickle.load(fh)
-        assert z.shape == dashboard_experiment.z.shape
-        np.testing.assert_allclose(z, dashboard_experiment.z, rtol=1e-5)
-
-
-class TestListZEpochs:
-    """Epoch discovery from z.N.pkl + analyze.N directory pairs."""
-
-    @pytest.mark.parametrize(
-        "setup_func,expected",
-        [
-            # Missing workdir returns empty
-            (lambda p: None, []),
-            # z.N.pkl without matching analyze.N is skipped
-            (
-                lambda p: [
-                    (p / "z.1.pkl").write_bytes(b""),
-                    (p / "z.2.pkl").write_bytes(b""),
-                    (p / "analyze.2").mkdir(),
-                ],
-                [2],
-            ),
-            # Multiple epochs are sorted
-            (
-                lambda p: [
-                    [
-                        (p / f"z.{ep}.pkl").write_bytes(b""),
-                        (p / f"analyze.{ep}").mkdir(),
-                    ]
-                    for ep in (5, 1, 3)
-                ],
-                [1, 3, 5],
-            ),
-        ],
-    )
-    def test_epoch_discovery(self, tmp_path, setup_func, expected) -> None:
-        """Consolidated tests for epoch listing with various directory states."""
-        if setup_func is not None:
-            setup_func(tmp_path)
-        assert list_z_epochs(str(tmp_path)) == expected
-
-
-class TestDashboardExperimentExtras:
-    def test_can_preview_particles_is_true(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        assert dashboard_experiment.can_preview_particles is True
-
-    def test_numeric_columns_exclude_index(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        cols = dashboard_experiment.numeric_columns
-        assert "index" not in cols
-        assert "UMAP1" in cols and "PC1" in cols
-
+# Where the package under test is imported from, for the processes the tests start.
+CODE = os.path.dirname(os.path.dirname(os.path.abspath(cryodrgn.__file__)))
 
 # ---------------------------------------------------------------------------
-# context.py/app.py: context, session routes, and app-shell behaviour
+# Run folders prepared for a test, and dashboards started on them
 # ---------------------------------------------------------------------------
 
 
-class TestConfigHasCryodrgnCmd:
-    @pytest.mark.parametrize(
-        "cfg,expected",
-        [
-            ({"cmd": "cryodrgn train_vae ..."}, True),
-            ({"cmd": ["cryodrgn", "train_vae", "..."]}, True),
-            ({"cmd": "relion_refine"}, False),
-            ({}, False),
-            ({"cmd": None}, False),
-            ("not a dict", False),
-        ],
-    )
-    def test_detects_cryodrgn(self, cfg: object, expected: bool) -> None:
-        assert _config_has_cryodrgn_cmd(cfg) is expected
+def write(path, content) -> str:
+    """Write text as text, anything else as a pickle."""
+    if isinstance(content, str):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    else:
+        with open(path, "wb") as fh:
+            pickle.dump(content, fh)
+    return str(path)
 
 
-class TestRunLogCryodrgnVersion:
-    """``run.log`` parsing for the dashboard ``trained with cryoDRGN …`` stamp.
+def linked_run(source: str, folder, *, epochs=(ANALYZE_EPOCH,), own=None) -> str:
+    """A run folder that shares the files of the trained run ``source`` through links.
 
-    The first line is often ``sys.argv`` (``.../cryodrgn train_vae ...``). The parser
-    must not treat ``train_vae`` as a version string.
+    Nothing is copied (the trained run is half a gigabyte), and the files a test adds to
+    the folder stay out of ``source``. ``epochs`` are the epochs the folder offers as
+    analysed; each gets the analysis of the source run. ``own`` maps a path inside the
+    folder to the folder's own version of that file (see ``write``), or to ``None`` when
+    the folder is to lack it.
     """
-
-    def test_prefers_version_line_after_argv(self, tmp_path) -> None:
-        log = tmp_path / "run.log"
-        log.write_text(
-            "/opt/conda/bin/cryodrgn train_vae particles.txt -o out\n"
-            "cryoDRGN 4.2.2.dev3+g7c39d6d22.d20260426\n",
-            encoding="utf-8",
-        )
-        full, short, title = _run_log_cryodrgn_version(str(tmp_path))
-        assert full == "4.2.2.dev3+g7c39d6d22.d20260426"
-        assert short == "4.2.2.dev3"
-        assert title is not None
-        assert "4.2.2.dev3" in title
-        assert str(log.resolve()) in title or str(log) in title
-
-    def test_skips_subcommand_without_leading_digit(self, tmp_path) -> None:
-        (tmp_path / "run.log").write_text(
-            "prefix cryodrgn train_vae suffix\n",
-            encoding="utf-8",
-        )
-        assert _run_log_cryodrgn_version(str(tmp_path)) == (None, None, None)
-
-    def test_matches_logged_line_with_level_prefix(self, tmp_path) -> None:
-        (tmp_path / "run.log").write_text(
-            "INFO:__main__:cryoDRGN 3.1.0\n",
-            encoding="utf-8",
-        )
-        full, short, title = _run_log_cryodrgn_version(str(tmp_path))
-        assert full == "3.1.0"
-        assert short == "3.1.0"
-        assert title and "3.1.0" in title
-
-    def test_missing_run_log_returns_none(self, tmp_path) -> None:
-        assert _run_log_cryodrgn_version(str(tmp_path)) == (None, None, None)
-
-    def test_empty_workdir_returns_none(self) -> None:
-        assert _run_log_cryodrgn_version("") == (None, None, None)
+    folder = str(folder)
+    os.makedirs(folder)
+    for name in os.listdir(source):
+        if re.fullmatch(r"config\.yaml|run\.log|(z|weights)(\.\d+)?\.pkl", name):
+            os.symlink(os.path.join(source, name), os.path.join(folder, name))
+    analysis = os.path.join(source, f"analyze.{ANALYZE_EPOCH}")
+    for epoch in epochs:
+        os.makedirs(os.path.join(folder, f"analyze.{epoch}"))
+        for name in os.listdir(analysis):
+            os.symlink(
+                os.path.join(analysis, name),
+                os.path.join(folder, f"analyze.{epoch}", name),
+            )
+        if not os.path.lexists(os.path.join(folder, f"z.{epoch}.pkl")):
+            os.symlink(
+                os.path.join(source, f"z.{ANALYZE_EPOCH}.pkl"),
+                os.path.join(folder, f"z.{epoch}.pkl"),
+            )
+    for path, content in (own or {}).items():
+        if os.path.lexists(os.path.join(folder, path)):
+            os.remove(os.path.join(folder, path))
+        if content is not None:
+            write(os.path.join(folder, path), content)
+    return folder
 
 
-class TestDiscoverCryodrgnWorkdirs:
-    def test_only_returns_cryodrgn_workdirs(self, tmp_path) -> None:
-        good = tmp_path / "run_vae"
-        good.mkdir()
-        (good / "config.yaml").write_text(
-            yaml.safe_dump({"cmd": ["cryodrgn", "train_vae"]})
-        )
-
-        other_cmd = tmp_path / "relion_run"
-        other_cmd.mkdir()
-        (other_cmd / "config.yaml").write_text(
-            yaml.safe_dump({"cmd": ["relion_refine"]})
-        )
-
-        no_cfg = tmp_path / "bare"
-        no_cfg.mkdir()
-
-        bad_yaml = tmp_path / "broken"
-        bad_yaml.mkdir()
-        (bad_yaml / "config.yaml").write_text(": : :\nnot valid")
-
-        file_not_dir = tmp_path / "notdir.yaml"
-        file_not_dir.write_text("cmd: cryodrgn train_vae")
-
-        found = discover_cryodrgn_workdirs(str(tmp_path))
-        assert [os.path.basename(p) for p in found] == ["run_vae"]
-
-    def test_nonexistent_cwd_returns_empty(self, tmp_path) -> None:
-        assert discover_cryodrgn_workdirs(str(tmp_path / "no_such")) == []
+def config_of(source: str, **changes) -> str:
+    """The ``config.yaml`` of the run ``source`` as text, with some entries changed."""
+    with open(os.path.join(source, "config.yaml"), encoding="utf-8") as fh:
+        return yaml.safe_dump({**yaml.safe_load(fh), **changes})
 
 
-class TestWorkdirOptions:
-    def test_relative_labels(self, tmp_path) -> None:
-        (tmp_path / "a").mkdir()
-        (tmp_path / "b").mkdir()
-        abs_a = str((tmp_path / "a").resolve())
-        abs_b = str((tmp_path / "b").resolve())
-        opts = _workdir_options([abs_a, abs_b], str(tmp_path.resolve()))
-        assert opts[0]["value"] == abs_a
-        assert opts[0]["label"] == "a"
-        assert opts[1]["label"] == "b"
+def synthetic_run(folder, *, particles: int, zdim: int = 2, epoch: int = 1) -> str:
+    """A run folder written from scratch: random latents for ``particles`` particles."""
+    folder = str(folder)
+    rng = np.random.default_rng(0)
+    os.makedirs(os.path.join(folder, f"analyze.{epoch}", "kmeans3"))
+    rotations = Rotation.random(particles, random_state=0).as_matrix()
+    files = {
+        f"z.{epoch}.pkl": rng.standard_normal((particles, zdim)).astype(np.float32),
+        "poses.pkl": (rotations.astype(np.float32), np.zeros((particles, 2), "f4")),
+        "ctf.pkl": np.ones((particles, 9), dtype=np.float32),
+        f"analyze.{epoch}/kmeans3/labels.pkl": rng.integers(0, 3, particles),
+    }
+    for name, content in files.items():
+        write(os.path.join(folder, name), content)
+    config = {
+        "cmd": ["cryodrgn", "train_vae", "particles.mrcs", "--zdim", str(zdim)],
+        "dataset_args": {
+            "particles": os.path.join(folder, "particles.mrcs"),
+            "ctf": os.path.join(folder, "ctf.pkl"),
+            "poses": os.path.join(folder, "poses.pkl"),
+            "ind": None,
+            "datadir": None,
+        },
+        "model_args": {"zdim": zdim, "encode_mode": "resid"},
+    }
+    write(os.path.join(folder, "config.yaml"), yaml.safe_dump(config))
+    return folder
 
 
-class TestEpochsForWorkdir:
-    def test_returns_analyzed_epochs_sorted(self, dashboard_workdir: str) -> None:
-        # Re-fetch via helper; should reuse the cached list.
-        epochs = epochs_for_workdir(dashboard_workdir)
-        assert epochs == sorted(epochs)
-        assert ANALYZE_EPOCH in epochs
+def on_folder(parent, **options):
+    """The dashboard that ``cryodrgn dashboard <parent>`` makes of a folder of runs."""
+    return dash_app.create_app(workdir=None, discovery_root=str(parent), **options)
 
 
-class TestContextDisplayHelpers:
-    @pytest.mark.parametrize(
-        "text,maxlen,expected",
-        [
-            ("hello", 30, "hello"),
-            (None, 30, ""),
-            ("abcdef", 3, "abc"),
-        ],
+@contextmanager
+def serving(app):
+    """The address of ``app``, served in threads as ``cryodrgn dashboard`` serves it."""
+    from werkzeug.serving import make_server
+
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
-    def test_abbrev_middle_simple_cases(
-        self, text: str | None, maxlen: int, expected: str
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        thread.join(timeout=10)
+
+
+@contextmanager
+def landing_page_of(app, browser):
+    """The landing page of ``app``, open in a browser context of its own."""
+    context = browser.new_context(viewport=VIEWPORT)
+    try:
+        with serving(app) as url:
+            yield LandingPage(context.new_page(), url).open()
+    finally:
+        context.close()
+
+
+def runs_held(parent) -> set:
+    """The runs under ``parent`` the server has loaded, as ``(folder name, epoch)``."""
+    return {
+        (os.path.basename(workdir), epoch)
+        for workdir, epoch, _kmeans in list(EXPERIMENT_STORE.experiments)
+        if os.path.dirname(workdir) == str(parent)
+    }
+
+
+def embedding(run: int, epoch: int, particles: int = 100) -> np.ndarray:
+    """A UMAP table that names its run and epoch: no two of them share a point."""
+    t = np.linspace(0.0, 1.0, particles)
+    return np.column_stack([t + 10 * run, t * t + epoch]).astype(np.float32)
+
+
+def plotted(driver: DashboardPage) -> np.ndarray:
+    """The points of the page's scatter plot, one row per particle, in table order."""
+    trace = driver.trace(0, keys=("x", "y", "customdata"))
+    rows = np.argsort([int(c[1]) for c in trace["customdata"]])
+    return np.column_stack([trace["x"], trace["y"]])[rows]
+
+
+# ===========================================================================
+# Journeys
+# ===========================================================================
+
+
+# The two runs of the journeys: the epochs each was analysed at, its training command as
+# the navigation bar shows it, and the version its log names (the second names none).
+TWO_RUNS = {
+    "first": ((1, 2, 3), "cryodrgn train_vae|apo.mrcs|-o first|-n 5", "4.2.2.dev3"),
+    "second": ((2,), "cryodrgn abinit|bound.mrcs|-o second|-n 5", None),
+}
+
+
+@pytest.fixture(scope="class")
+def two_runs(dashboard_workdir, tmp_path_factory):
+    """A folder with the runs of ``TWO_RUNS``. Each analysis has an embedding of its own
+    (``embedding``), so that a plot says which run and epoch it shows."""
+    parent = tmp_path_factory.mktemp("experiments")
+    for number, (name, (epochs, command, version)) in enumerate(TWO_RUNS.items()):
+        command = command.replace("|", " ")
+        own = {
+            "config.yaml": config_of(dashboard_workdir, cmd=command.split()),
+            "run.log": f"{command}\ncryoDRGN {version or 'src'}+g7c39d6d\n",
+            **{f"analyze.{ep}/umap.pkl": embedding(number, ep) for ep in epochs},
+        }
+        linked_run(dashboard_workdir, parent / name, epochs=epochs, own=own)
+    return parent
+
+
+@pytest.fixture(scope="class")
+def two_runs_url(two_runs):
+    with serving(on_folder(two_runs)) as url:
+        yield url
+
+
+class TestSwitchingRunAndEpoch:
+    """A dashboard started on a folder that holds two analysed runs. The user moves from
+    run to run, and between the epochs of one, with the menus of the navigation bar."""
+
+    @pytest.fixture(autouse=True)
+    def _none_of_its_runs_loaded(self, two_runs):
+        """As after its start. The runs a server has loaded are kept for the process,
+        and the tests of the class share one server."""
+        for key in list(EXPERIMENT_STORE.experiments):
+            if os.path.dirname(key[0]) == str(two_runs):
+                del EXPERIMENT_STORE.experiments[key]
+
+    def test_each_choice_shows_that_run_and_epoch_on_every_page(
+        self, browser_page, two_runs_url, two_runs
     ) -> None:
-        assert abbrev_middle(text, maxlen=maxlen) == expected
+        def on_disk(run: str, epoch: int) -> np.ndarray:
+            with open(two_runs / run / f"analyze.{epoch}" / "umap.pkl", "rb") as fh:
+                return pickle.load(fh)
 
-    def test_abbrev_middle_long_uses_middle_ellipsis(self) -> None:
-        out = abbrev_middle("a" * 20 + "b" * 20, maxlen=20)
-        assert len(out) == 20
-        assert "\u2026" in out
-        assert out.startswith("a")
-        assert out.endswith("b")
+        def shows(nav: NavigationBar, run: str, epoch: int) -> None:
+            """The bar says of the run, at that epoch, what the run's folder holds."""
+            epochs, command, version = TWO_RUNS[run]
+            changed = os.path.getmtime(two_runs / run / f"analyze.{epoch}")
+            when = datetime.datetime.fromtimestamp(changed).strftime("%Y-%m-%d %H:%M")
+            expected = {
+                "run": run,
+                "epochs": list(epochs),
+                "epoch": epoch,
+                "analysed": f"analyze.{epoch} updated {when}",
+                "command": command.split("|"),
+                "trained_with": version and f"trained with cryoDRGN v{version}",
+                "kmeans": "k-means 5",
+            }
+            state = nav.state()
+            assert {key: state[key] for key in expected} == expected
 
-    @pytest.mark.parametrize(
-        "raw,expected",
-        [
-            ("3D Visualizer", "3D visualizer"),
-            ("PARTICLE explorer", "particle explorer"),
-            ("3-D latent space", "3D latent space"),
-            ("", ""),
-            (None, ""),
-        ],
-    )
-    def test_nav_interface_title(self, raw: str | None, expected: str) -> None:
-        assert nav_interface_title(raw) == expected
+        # The landing page offers the runs; none is loaded yet.
+        landing = LandingPage(browser_page, two_runs_url).open()
+        nav = landing.nav.state()
+        assert nav["runs"] == ["first", "second"]
+        assert (nav["run"], nav["epochs"], nav["command"]) == (None, [], [])
+        assert nav["version"] == "v" + cryodrgn.__version__.split("+")[0]
+        assert landing.active_cards() == {"Command builder": "/command-builder"}
+        assert runs_held(two_runs) == set()
 
-    @pytest.mark.parametrize(
-        "argv,expected",
-        [
-            (
-                ["/usr/bin/python", "-m", "cryodrgn", "train_vae", "-o", "out"],
-                ["cryodrgn", "train_vae", "-o", "out"],
-            ),
-            (
-                ["/opt/envs/cdrgn/bin/cryodrgn", "train_vae", "-o", "out"],
-                ["cryodrgn", "train_vae", "-o", "out"],
-            ),
-            (
-                ["/usr/bin/python", "/opt/envs/cdrgn/bin/cryodrgn", "analyze", "10"],
-                ["cryodrgn", "analyze", "10"],
-            ),
-            ([], []),
-            (["bash", "foo.sh"], ["bash", "foo.sh"]),
-        ],
-    )
-    def test_cmd_argv_for_nav_display(
-        self, argv: list[str], expected: list[str]
-    ) -> None:
-        assert _cmd_argv_for_nav_display(argv) == expected
+        # The first run: its latest epoch, its command, the version in its log.
+        landing.nav.choose_run("first")
+        shows(landing.nav, "first", 3)
+        assert runs_held(two_runs) == {("first", 3)}
 
-    @pytest.mark.parametrize(
-        "argv,expected",
-        [
-            ([], []),
-            (["cryodrgn"], ["cryodrgn"]),
-        ],
-    )
-    def test_argv_four_command_lines_simple_cases(
-        self, argv: list[str], expected: list[str]
-    ) -> None:
-        assert _argv_four_command_lines(argv) == expected
+        # Its particle explorer plots the embedding of that run at that epoch.
+        landing.open_card("Particle explorer")
+        nav = NavigationBar.of_open_page(browser_page, two_runs_url, plot_id="scatter")
+        assert nav.state()["page"] == "particle explorer"
+        shows(nav, "first", 3)
+        assert plotted(nav.driver) == pytest.approx(on_disk("first", 3))
 
-    def test_argv_four_command_lines_groups_head_and_abbreviates(self) -> None:
-        out = _argv_four_command_lines(
-            ["cryodrgn", "train_vae", "particles.mrcs", "-o", "out", "--zdim", "8"]
-        )
-        assert out[0] == "cryodrgn train_vae"
-        assert 1 <= len(out) - 1 <= 3
+        # The other run, from the menu of the explorer: one epoch, no version stamp.
+        nav.choose_run("second")
+        shows(nav, "second", 2)
+        assert plotted(nav.driver) == pytest.approx(on_disk("second", 2))
+        assert runs_held(two_runs) == {("second", 2)}
 
-        long_out = _argv_four_command_lines(
-            ["cryodrgn", "train_vae", "/a/" + "x" * 300]
-        )
-        assert any("\u2026" in line for line in long_out)
+        # Back to the first run, then to an earlier epoch of it.
+        nav.choose_run("first")
+        shows(nav, "first", 3)
+        nav.choose_epoch(1)
+        shows(nav, "first", 1)
+        assert plotted(nav.driver) == pytest.approx(on_disk("first", 1))
+        assert runs_held(two_runs) == {("first", 1)}
 
+        # The choice goes with the user to the other pages.
+        nav.go_home()
+        shows(landing.nav, "first", 1)
+        landing.open_card("Command builder")
+        nav = NavigationBar.of_open_page(browser_page, two_runs_url)
+        shows(nav, "first", 1)
 
-class TestExperimentStore:
-    def test_get_experiment_caches_by_key(
-        self, dashboard_workdir: str, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        EXPERIMENT_STORE.clear_all()
-        a = EXPERIMENT_STORE.get_experiment(
-            dashboard_workdir, dashboard_experiment.epoch, -1
-        )
-        b = EXPERIMENT_STORE.get_experiment(
-            dashboard_workdir, dashboard_experiment.epoch, -1
-        )
-        assert a is b
-        assert len(EXPERIMENT_STORE.experiments) == 1
-
-    def test_concurrent_first_requests_load_the_run_once(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        dashboard_experiment: DashboardExperiment,
-    ) -> None:
-        """A page fires several requests at once; only one of them may load."""
-        from cryodrgn.dashboard import experiment_store as store_mod
-
-        calls: list[tuple] = []
-
-        def _slow_load(workdir, epoch=-1, kmeans=-1):
-            calls.append((workdir, epoch, kmeans))
-            time.sleep(0.2)
-            return dashboard_experiment
-
-        monkeypatch.setattr(store_mod, "load_experiment", _slow_load)
-        store = store_mod.ExperimentStore()
-        n_requests = 8
-        start = threading.Barrier(n_requests)
-        got: list[DashboardExperiment] = []
-
-        def _request() -> None:
-            start.wait()
-            got.append(store.get_experiment("/some/run", 3, -1))
-
-        threads = [threading.Thread(target=_request) for _ in range(n_requests)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=30)
-        assert calls == [("/some/run", 3, -1)]
-        assert len(got) == n_requests
-        assert all(e is dashboard_experiment for e in got)
-
-    def test_failed_load_is_not_cached_and_does_not_block_the_next_request(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        dashboard_experiment: DashboardExperiment,
-    ) -> None:
-        from cryodrgn.dashboard import experiment_store as store_mod
-
-        outcomes: list = [ValueError("no analysis yet"), dashboard_experiment]
-
-        def _load(workdir, epoch=-1, kmeans=-1):
-            out = outcomes.pop(0)
-            if isinstance(out, Exception):
-                raise out
-            return out
-
-        monkeypatch.setattr(store_mod, "load_experiment", _load)
-        store = store_mod.ExperimentStore()
-        with pytest.raises(ValueError, match="no analysis yet"):
-            store.get_experiment("/some/run", 3, -1)
-        assert store.experiments == {}
-        assert store.get_experiment("/some/run", 3, -1) is dashboard_experiment
+        # "No output folder" lets go of the run.
+        nav.choose_no_run()
+        state = nav.state()
+        assert (state["run"], state["epochs"], state["command"]) == (None, [], [])
+        assert runs_held(two_runs) == set()
 
     @pytest.mark.parametrize(
-        "path",
-        [
-            "/static/css/cryo_dashboard.css",
-            "/static/js/cryo_figure_columns.js",
-            "/static/favicon.png",
-            "/vendor/plotly.min.js",
-        ],
+        "failure, message",
+        [("no reply", "Failed to fetch"), ("an error reply", "the server refused it.")],
     )
-    def test_static_files_are_served_without_loading_the_run(
-        self, flask_client, monkeypatch: pytest.MonkeyPatch, path: str
+    def test_a_switch_that_fails_leaves_the_page_on_its_data_and_says_why(
+        self, browser_page, browser_problems, two_runs_url, two_runs, failure, message
     ) -> None:
-        """Stylesheets and scripts must not wait behind (or start) a load."""
-
-        def _refuse(*_args, **_kwargs):
-            raise AssertionError("a static file request loaded the experiment")
-
-        monkeypatch.setattr(EXPERIMENT_STORE, "get_experiment", _refuse)
-        r = flask_client.get(path)
-        assert r.status_code == 200, path
-        assert len(r.data) > 0
-        r.close()
-
-    def test_clear_preloads_for_experiment_is_scoped(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        EXPERIMENT_STORE.clear_all()
-        exp = dashboard_experiment
-        ep = int(exp.epoch)
-        km = int(exp.kmeans_folder_id)
-        PRELOAD_CACHE[(ep, km, "z0", "z1", None)] = ([1], ["img"], 0.1)
-        PRELOAD_CACHE[(ep + 1, km, "z0", "z1", None)] = ([2], ["img2"], 0.2)
-        n = EXPERIMENT_STORE.clear_preloads_for_experiment(exp)
-        assert n == 1
-        assert len(PRELOAD_CACHE) == 1
-        assert PRELOAD_CACHE[(ep + 1, km, "z0", "z1", None)][0] == [2]
-
-
-class TestClearExperimentCaches:
-    def test_clears_all_three_caches(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        EXP_CACHE[("x", 0, -1)] = dashboard_experiment
-        PRELOAD_CACHE[(0, -1, "z0", "z1", None)] = ([1], ["img"], 0.1)
-        from scipy.sparse import csr_matrix
-
-        _TRAJ_GRAPH_NEIGHBOR_CACHE[("wd", 0, 2, 2)] = (
-            np.zeros((1, 1), dtype=np.int64),
-            np.zeros((1, 1), dtype=np.float64),
-            csr_matrix((1, 1)),
+        """The menu used to keep the new value over the old data, without a word."""
+        browser_problems.allow(
+            r"console error: \[cryodrgn\] switching the epoch failed",
+            r"request failed: net::ERR_CONNECTION_REFUSED POST /api/set_epoch",
+            r"HTTP 500 POST /api/set_epoch",
         )
-        clear_experiment_caches()
-        assert not EXP_CACHE
-        assert not PRELOAD_CACHE
-        assert not _TRAJ_GRAPH_NEIGHBOR_CACHE
+
+        def answer(route) -> None:
+            if failure == "no reply":
+                route.abort("connectionrefused")
+            else:
+                route.fulfill(status=500, body="{}")
+
+        landing = LandingPage(browser_page, two_runs_url).open()
+        landing.nav.choose_run("first")
+        before = landing.state()
+        browser_page.route("**/api/set_epoch", answer)
+        said = landing.nav.choose_epoch_refused(2)
+        assert said == f"Could not switch the epoch: {message}"
+        assert landing.state() == before
+        assert runs_held(two_runs) == {("first", 3)}
 
 
-class TestDiscoveryRootApp:
-    def test_create_app_discovery_root_lists_child_runs(self, tmp_path) -> None:
-        run = tmp_path / "run1"
-        (run / "analyze.0").mkdir(parents=True)
-        (run / "z.0.pkl").write_bytes(b"")
-        app = dash_app.create_app(workdir=None, discovery_root=str(tmp_path))
-        discovered = app.config["DASHBOARD_DISCOVERED_WORKDIRS"]
-        assert os.path.abspath(str(run)) in discovered
-        assert app.config["DASHBOARD_DISCOVERY_CWD"] == os.path.abspath(str(tmp_path))
+class TestARestartedDashboard:
+    """The dashboard is stopped and started again while a browser still has the cookie
+    of the earlier session (``CRYODRGN_DASHBOARD_SECRET`` is set, so it can be read)."""
 
-    def test_create_app_discovery_root_empty_raises(self, tmp_path) -> None:
-        empty = tmp_path / "empty"
-        empty.mkdir()
-        with pytest.raises(ValueError, match="No cryoDRGN analyzed"):
-            dash_app.create_app(workdir=None, discovery_root=str(empty))
-
-
-class TestActiveWorkdirAndResolveEpoch:
-    def test_active_workdir_returns_dashboard_workdir(
-        self, dashboard_workdir: str
+    def test_it_starts_as_it_was_launched_not_as_the_browser_left_it(
+        self, browser_page, two_runs, monkeypatch
     ) -> None:
-        app = dash_app.create_app(workdir=dashboard_workdir)
-        with app.test_request_context():
-            assert active_workdir(app) == dashboard_workdir
-            assert resolve_epoch(app) == ANALYZE_EPOCH
+        monkeypatch.setenv("CRYODRGN_DASHBOARD_SECRET", "kept-between-launches")
+        first = str(two_runs / "first")
 
-    def test_no_workdir_returns_none(self) -> None:
+        # Launched on a run: the epoch asked for on the command line is the one shown.
+        with serving(dash_app.create_app(workdir=first)) as url:
+            LandingPage(browser_page, url).open().nav.choose_epoch(1)
+        with serving(dash_app.create_app(workdir=first, epoch=2)) as url:
+            landing = LandingPage(browser_page, url).open()
+            assert landing.nav.state()["epoch"] == 2
+            landing.nav.choose_epoch(3)
+            assert landing.open().nav.state()["epoch"] == 3
+
+        # Launched on a folder of runs: the run is asked for again.
+        with serving(on_folder(two_runs)) as url:
+            LandingPage(browser_page, url).open().nav.choose_run("first")
+        with serving(on_folder(two_runs)) as url:
+            assert LandingPage(browser_page, url).open().nav.state()["run"] is None
+
+
+@pytest.fixture(scope="class")
+def started_in_a_folder(dashboard_workdir, tmp_path_factory):
+    """``cryodrgn dashboard`` with no argument, in a folder that holds this and that."""
+    here = tmp_path_factory.mktemp("projects")
+    trained = {"cmd": ["cryodrgn", "train_vae", "particles.mrcs", "-o", "out"]}
+    linked_run(
+        dashboard_workdir,
+        here / "analysed",
+        own={"config.yaml": config_of(dashboard_workdir, **trained)},
+    )
+    configs = {
+        "trained_only": yaml.safe_dump(trained),
+        "string_command": "cmd: cryodrgn train_vae particles.mrcs -o out\n",
+        "relion_job": yaml.safe_dump({"cmd": ["relion_refine", "--o", "Refine3D"]}),
+        "no_command": "{}\n",
+        "null_command": "cmd: null\n",
+        "not_a_mapping": "just a note\n",
+        "broken_yaml": ": : :\nnot valid",
+    }
+    for name, text in configs.items():
+        (here / name).mkdir()
+        (here / name / "config.yaml").write_text(text)
+    (here / "bare").mkdir()
+    (here / "notes.yaml").write_text(configs["string_command"])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(here)
         app = dash_app.create_app(workdir=None)
-        with app.test_request_context():
-            assert active_workdir(app) is None
+    with serving(app) as url:
+        yield url
 
 
-class TestFlaskErrorPaths:
-    @pytest.mark.parametrize(
-        "method,path,kwargs",
-        [
-            ("get", "/api/scatter?x=labels&y=notacolumn", {}),
-            ("get", "/api/scatter?x=UMAP1&y=UMAP2&color=bogus", {}),
-            ("get", "/api/preview_montage?rows=0,foo,2", {}),
-            ("post", "/api/pairplot", {"json": {"diagonal_emb": "pc"}}),
-            (
-                "post",
-                "/api/pairplot",
-                {
-                    "json": {
-                        "color_col": "labels",
-                        "diagonal_emb": "bogus",
-                        "upper_style": "scatter",
-                    }
-                },
-            ),
-            (
-                "post",
-                "/api/pairplot",
-                {
-                    "json": {
-                        "color_col": "labels",
-                        "diagonal_emb": "umap",
-                        "upper_style": "stack",
-                    }
-                },
-            ),
-            (
-                "post",
-                "/api/pairplot",
-                {
-                    "json": {
-                        "color_col": "z0",
-                        "diagonal_emb": "umap",
-                        "upper_style": "hex",
-                    }
-                },
-            ),
-            ("post", "/api/save_selection", {"json": {"rows": []}}),
-            ("post", "/api/save_selection", {"json": {"rows": [0, 999999]}}),
-        ],
-        ids=[
-            "scatter_bad_axis",
-            "scatter_bad_color",
-            "preview_montage_non_integer_rows",
-            "pairplot_missing_color_col",
-            "pairplot_bogus_diagonal",
-            "pairplot_bogus_upper",
-            "pairplot_z_as_color",
-            "save_selection_empty_rows",
-            "save_selection_out_of_range",
-        ],
-    )
-    def test_common_api_validation_400(
-        self, flask_client, method: str, path: str, kwargs: dict
+class TestStartedWithoutAFolder:
+    """``cryodrgn dashboard`` alone offers the folders beside it that hold a cryoDRGN
+    run: those whose ``config.yaml`` records a ``cryodrgn`` command, analysed or not."""
+
+    def test_only_an_analysed_run_can_be_chosen_and_a_refusal_says_why(
+        self, browser_page, browser_problems, started_in_a_folder
     ) -> None:
-        r = getattr(flask_client, method)(path, **kwargs)
-        assert r.status_code == 400
-        assert "error" in (r.get_json() or {})
-
-
-class TestListServerFiles:
-    def test_lists_workdir_contents(self, flask_client) -> None:
-        r = flask_client.get("/api/list_server_files")
-        assert r.status_code == 200
-        js = r.get_json()
-        assert js["ok"] is True
-        assert "entries" in js
-
-    def test_bad_dir_returns_400(self, flask_client, tmp_path) -> None:
-        r = flask_client.get(
-            "/api/list_server_files?dir=" + str(tmp_path / "does_not_exist")
+        browser_problems.allow(
+            r"console error: \[cryodrgn\] switching the run folder failed",
+            r"HTTP 400 POST /api/set_workdir",
         )
-        assert r.status_code == 400
+        refusal = (
+            "Could not switch the run folder: "
+            "No analyzed epochs found in selected output folder."
+        )
+        landing = LandingPage(browser_page, started_in_a_folder).open()
+        offered = ["analysed", "string_command", "trained_only"]
+        assert landing.nav.state()["runs"] == offered
+
+        assert landing.nav.choose_run_refused("trained_only") == refusal
+        assert landing.nav.state()["run"] is None
+
+        landing.nav.choose_run("analysed")
+        assert landing.nav.state()["run"] == "analysed"
+
+        # On the other pages the folders are a menu, which goes back to the run in use.
+        landing.open_card("Command builder")
+        nav = NavigationBar.of_open_page(browser_page, started_in_a_folder)
+        assert nav.choose_run_refused("string_command") == refusal
+        state = nav.state()
+        assert (state["runs"], state["run"]) == (offered, "analysed")
 
 
-class TestSetEpochEndpoint:
-    def test_post_same_epoch_succeeds(self, flask_client) -> None:
-        r = flask_client.post("/api/set_epoch", json={"epoch": ANALYZE_EPOCH})
-        assert r.status_code == 200
-        assert r.get_json() == {"ok": True, "epoch": ANALYZE_EPOCH}
+# What the bar shows of a run, by what the run's folder holds. Each table has, per run,
+# the one thing that folder has of its own and what follows from it.
+_LONG = "/data/" + "x" * 294
+_LONG_AS_SHOWN = _LONG[:59] + "\u2026" + _LONG[-60:]
+VERSION_IN_THE_LOG = {  # run.log -> the version the run was trained with
+    "after_the_command": (
+        "cryodrgn train_vae p.txt\ncryoDRGN 4.2.2.dev3+g7c3\n",
+        "4.2.2.dev3+g7c3",
+    ),
+    "with_a_log_level": ("INFO:__main__:cryoDRGN 3.1.0\n", "3.1.0"),
+    "command_only": ("/opt/bin/cryodrgn train_vae particles.txt\n", None),
+    "no_log": (None, None),
+}
+COMMAND_RECORDED = {  # the command in config.yaml -> its lines in the bar
+    "as_a_module": (
+        "/usr/bin/python -m cryodrgn train_vae -o out",
+        ["cryodrgn train_vae", "-o out"],
+    ),
+    "by_its_path": (
+        "/opt/envs/cdrgn/bin/cryodrgn analyze out 10",
+        ["cryodrgn analyze", "out", "10"],
+    ),
+    "as_a_script": (
+        "/usr/bin/python /opt/bin/cryodrgn analyze 10",
+        ["cryodrgn analyze", "10"],
+    ),
+    "one_word": ("cryodrgn", ["cryodrgn"]),
+    "another_program": ("bash train.sh", ["bash train.sh"]),
+    "none": ("", ["unknown z4"]),
+    "three_options": (
+        "cryodrgn train_vae particles.mrcs -o out --zdim 8",
+        ["cryodrgn train_vae", "particles.mrcs", "-o out", "--zdim 8"],
+    ),
+    "a_long_path": (
+        f"cryodrgn train_vae {_LONG}",
+        ["cryodrgn train_vae", _LONG_AS_SHOWN],
+    ),
+}
+EPOCHS_ANALYSED = {  # analyze.N beside z.N.pkl -> the epochs offered
+    "once": ((ANALYZE_EPOCH,), [ANALYZE_EPOCH]),
+    "out_of_order": ((5, 1, 3), [1, 3, 5]),
+}
+
+
+@pytest.fixture(scope="class")
+def gallery(dashboard_workdir, tmp_path_factory, playwright_browser):
+    """The landing page of a dashboard on a folder with the runs of the three tables."""
+    parent = tmp_path_factory.mktemp("gallery")
+    for name, (log, _version) in VERSION_IN_THE_LOG.items():
+        linked_run(dashboard_workdir, parent / name, own={"run.log": log})
+    for name, (command, _lines) in COMMAND_RECORDED.items():
+        config = config_of(dashboard_workdir, cmd=command.split())
+        linked_run(dashboard_workdir, parent / name, own={"config.yaml": config})
+    for name, (epochs, _offered) in EPOCHS_ANALYSED.items():
+        linked_run(dashboard_workdir, parent / name, epochs=epochs)
+    with landing_page_of(on_folder(parent), playwright_browser) as landing:
+        yield landing
+
+
+class TestWhatTheBarShowsOfARun:
+    """One dashboard on a folder of runs that differ in one file each; the user chooses
+    them in turn."""
+
+    @staticmethod
+    def bar_of(gallery, run: str) -> dict:
+        gallery.nav.choose_run(run)
+        state = gallery.nav.state()
+        assert state["run"] == run
+        return state
+
+    def test_the_runs_are_named_as_seen_from_the_folder_of_the_dashboard(
+        self, gallery
+    ) -> None:
+        runs = [*VERSION_IN_THE_LOG, *COMMAND_RECORDED, *EPOCHS_ANALYSED]
+        assert gallery.nav.state()["runs"] == sorted(runs)
+
+    @pytest.mark.parametrize("run", VERSION_IN_THE_LOG)
+    def test_the_version_is_the_first_that_the_log_names(self, gallery, run) -> None:
+        """Logs start with the command line: ``cryodrgn train_vae`` names no version."""
+        version = VERSION_IN_THE_LOG[run][1]
+        state = self.bar_of(gallery, run)
+        if version is None:
+            assert state["trained_with"] is None
+        else:
+            read_from = (
+                f"{run}/run.log \u2014 cryoDRGN version from training log: {version}"
+            )
+            short = version.split("+")[0]
+            assert state["trained_with"] == f"trained with cryoDRGN v{short}"
+            assert state["trained_with_tooltip"].endswith(read_from)
+
+    @pytest.mark.parametrize("run", COMMAND_RECORDED)
+    def test_the_command_is_shown_without_its_path_on_at_most_four_lines(
+        self, gallery, run
+    ) -> None:
+        """A word of over 120 characters is cut in its middle; the tooltip is not."""
+        lines = COMMAND_RECORDED[run][1]
+        state = self.bar_of(gallery, run)
+        assert state["command"] == lines
+        assert state["command_tooltip"] == " ".join(lines).replace(
+            _LONG_AS_SHOWN, _LONG
+        )
+
+    @pytest.mark.parametrize("run", EPOCHS_ANALYSED)
+    def test_the_epochs_offered_are_the_analysed_ones_and_the_latest_is_shown(
+        self, gallery, run
+    ) -> None:
+        offered = EPOCHS_ANALYSED[run][1]
+        state = self.bar_of(gallery, run)
+        assert (state["epochs"], state["epoch"]) == (offered, offered[-1])
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="with fewer than three places to break, the bar's command breaks "
+        "between an option and its value (context._argv_four_command_lines falls "
+        "back to fixed cut points): 'particles.mrcs', '-o', 'out'",
+    )
+    def test_an_option_stays_on_one_line_with_its_value(
+        self, dashboard_workdir, tmp_path, browser_page
+    ) -> None:
+        command = "cryodrgn train_vae particles.mrcs -o out".split()
+        config = config_of(dashboard_workdir, cmd=command)
+        run = linked_run(
+            dashboard_workdir, tmp_path / "run", own={"config.yaml": config}
+        )
+        with serving(dash_app.create_app(workdir=run)) as url:
+            shown = LandingPage(browser_page, url).open().nav.state()["command"]
+        assert shown == ["cryodrgn train_vae", "particles.mrcs", "-o out"]
+
+
+CARDS = {
+    "Particle explorer": "/explorer",
+    "Pair-plot generator": "/pairplot",
+    "3D visualizer": "/latent-3d",
+    "Command builder": "/command-builder",
+    "Trajectory creator": "/trajectory",
+    "Volume sketched landscape explorer": "/landscape-volpca",
+    "3D volume landscapes": "/landscape-full-3d",
+}
+_NO_GPU = {"Trajectory creator": "running dashboard on a CUDA-enabled machine"}
+_NO_SKETCH = {"Volume sketched landscape explorer": "analyze_landscape <outdir> 2"}
+_NO_LANDSCAPE = {"3D volume landscapes": "analyze_landscape_full <outdir> 2"}
+# A run, whether the machine has a GPU, and the cards that then open no page, each with
+# what it says is missing. Every other card opens its page.
+INACTIVE_CARDS = [
+    ("plain", False, {**_NO_GPU, **_NO_SKETCH, **_NO_LANDSCAPE}),
+    ("plain", True, {**_NO_SKETCH, **_NO_LANDSCAPE}),
+    ("sketched", False, {**_NO_GPU, **_NO_LANDSCAPE}),
+    ("with_landscapes", False, _NO_GPU),
+    (
+        "two_latent_dimensions",
+        False,
+        {
+            **_NO_GPU,
+            "3D visualizer": "at least three latent dimensions (current: 2)",
+            "Volume sketched landscape explorer": "analyze_landscape <outdir> 1",
+            "3D volume landscapes": "analyze_landscape_full <outdir> 1",
+        },
+    ),
+]
+
+
+@pytest.fixture(scope="class")
+def outputs_landing(dashboard_workdir, tmp_path_factory, playwright_browser):
+    """The landing page of a dashboard on runs that differ in what was computed."""
+    parent = tmp_path_factory.mktemp("outputs")
+    linked_run(dashboard_workdir, parent / "plain")
+    _dashboard_write_minimal_landscape_volpca(
+        linked_run(dashboard_workdir, parent / "sketched")
+    )
+    landscapes = linked_run(dashboard_workdir, parent / "with_landscapes")
+    _dashboard_write_minimal_landscape_volpca(landscapes)
+    _dashboard_write_minimal_landscape_full(landscapes)
+    synthetic_run(parent / "two_latent_dimensions", particles=40, zdim=2)
+    with landing_page_of(on_folder(parent), playwright_browser) as landing:
+        yield landing
+
+
+class TestLandingPageCards:
+    """The landing page has a card per page. A card opens its page when the run in use
+    has what that page needs, and says what is missing when it does not."""
 
     @pytest.mark.parametrize(
-        "payload",
-        [{"epoch": 99999}, {"epoch": "abc"}, {}],
-        ids=["invalid_epoch", "non_integer_epoch", "missing_epoch"],
+        "run, gpu, inactive",
+        INACTIVE_CARDS,
+        ids=[f"{run}{', GPU' if gpu else ''}" for run, gpu, _ in INACTIVE_CARDS],
     )
-    def test_invalid_epoch_payload_is_400(self, flask_client, payload: dict) -> None:
-        r = flask_client.post("/api/set_epoch", json=payload)
-        assert r.status_code == 400
-
-
-class TestSetWorkdirEndpoint:
-    def test_invalid_workdir_rejected_by_default_app(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/set_workdir", json={"workdir": "/nope/does/not/exist"}
-        )
-        assert r.status_code == 400
-
-    def test_clear_workdir_rejected_in_bound_mode(self, flask_client) -> None:
-        # Server was started with a workdir, so clearing is not allowed.
-        r = flask_client.post("/api/set_workdir", json={"workdir": ""})
-        assert r.status_code == 400
-
-    def test_valid_workdir_switch_in_builder_only_mode(
-        self, dashboard_workdir: str
+    def test_cards_follow_what_the_run_has(
+        self, outputs_landing, run, gpu, inactive
     ) -> None:
-        app = dash_app.create_app(workdir=None)
-        # Pretend the session discovered our fixture workdir.
-        app.config["DASHBOARD_DISCOVERED_WORKDIRS"] = [dashboard_workdir]
-        with app.test_client() as client:
-            r = client.post("/api/set_workdir", json={"workdir": dashboard_workdir})
-            assert r.status_code == 200, r.get_json()
-            js = r.get_json()
-            assert js["ok"] is True
-            assert js["workdir"] == dashboard_workdir
+        with _patch_explorer_volumes_eligible(gpu):
+            outputs_landing.nav.choose_run(run)
+            cards = outputs_landing.state()["cards"]
+        assert {title: card["opens"] for title, card in cards.items()} == {
+            title: None if title in inactive else address
+            for title, address in CARDS.items()
+        }
+        said = {title: why in cards[title]["note"] for title, why in inactive.items()}
+        assert all(said.values()), {title: cards[title]["note"] for title in inactive}
 
-    def test_clear_in_builder_only_mode_succeeds(self, dashboard_workdir: str) -> None:
-        app = dash_app.create_app(workdir=None)
-        app.config["DASHBOARD_DISCOVERED_WORKDIRS"] = [dashboard_workdir]
-        with app.test_client() as client:
-            r = client.post("/api/set_workdir", json={"workdir": ""})
-            assert r.status_code == 200
+    def test_without_a_run_only_the_command_builder_opens(
+        self, browser_page, outputs_landing
+    ) -> None:
+        landing = LandingPage(browser_page, outputs_landing.base_url).open()
+        cards = landing.state()["cards"]
+        assert landing.active_cards() == {"Command builder": "/command-builder"}
+        how = "Activate this interface by running cryodrgn dashboard <outdir>"
+        notes = [card["note"] for card in cards.values() if not card["opens"]]
+        assert len(notes) == 6 and all(note.startswith(how) for note in notes), notes
 
 
-class TestChimeraXPathApi:
-    def test_set_chimerax_path_rejected_when_boot_env_set(
-        self, dashboard_workdir: str, monkeypatch: pytest.MonkeyPatch
+class TestChimeraxInstallationDialog:
+    """A dashboard started without ``CHIMERAX_PATH`` has a button in the navigation bar
+    to name the ChimeraX program for the session."""
+
+    def test_a_path_is_checked_saved_shown_again_and_cleared(
+        self, browser_page, browser_problems, plain_run, tmp_path, monkeypatch
+    ) -> None:
+        browser_problems.allow(r"HTTP 400 POST /api/set_chimerax_path")
+        # Not set when the dashboard starts; what it sets later is undone afterwards.
+        monkeypatch.setenv("CHIMERAX_PATH", "")
+        program = tmp_path / "ChimeraX"
+        program.write_text("#!/bin/sh\nexit 0\n")
+        program.chmod(0o755)
+        refused = {
+            "": "Enter the full path to the ChimeraX executable.",
+            write(tmp_path / "notes.txt", "not a program"): "File is not executable.",
+            str(tmp_path / "missing"): "Path is not a regular file.",
+        }
+        unset = "Set CHIMERAX_PATH for this dashboard session"
+
+        with serving(dash_app.create_app(workdir=plain_run)) as url:
+            nav = LandingPage(browser_page, url).open().nav
+            state = nav.state()
+            assert (state["chimerax"], state["chimerax_dialog"]) == (unset, None)
+
+            nav.open_chimerax_dialog()
+            assert nav.state()["chimerax_dialog"] == {"path": "", "message": ""}
+            said = {}
+            for path in refused:
+                nav.type_chimerax_path(path)
+                nav.save_chimerax_path(accepted=False)
+                said[path] = nav.state()["chimerax_dialog"]["message"]
+            assert said == refused
+
+            # Closing the dialog, each way, sets nothing and forgets the message.
+            for how in ("escape", "outside", "cancel"):
+                nav.close_chimerax_dialog(how)
+                assert nav.state()["chimerax_dialog"] is None, how
+                nav.open_chimerax_dialog()
+                assert nav.state()["chimerax_dialog"]["message"] == "", how
+            assert "CHIMERAX_PATH" not in os.environ
+
+            # A program is accepted: the server now starts ChimeraX from that path.
+            nav.type_chimerax_path(str(program))
+            nav.save_chimerax_path(accepted=True)
+            assert nav.state()["chimerax"] == "Change or clear saved ChimeraX path"
+            assert os.environ["CHIMERAX_PATH"] == os.path.realpath(program)
+            nav.open_chimerax_dialog()
+            assert nav.state()["chimerax_dialog"]["path"] == os.path.realpath(program)
+
+            nav.clear_chimerax_path()
+            assert nav.state()["chimerax"] == unset
+            assert "CHIMERAX_PATH" not in os.environ
+            nav.open_chimerax_dialog()
+            assert nav.state()["chimerax_dialog"] == {"path": "", "message": ""}
+            nav.close_chimerax_dialog()
+            assert nav.state()["chimerax_dialog"] is None
+
+    def test_a_dashboard_started_with_chimerax_path_keeps_it(
+        self, plain_run, monkeypatch
     ) -> None:
         monkeypatch.setenv("CHIMERAX_PATH", "/opt/chimerax/bin/ChimeraX")
-        app = dash_app.create_app(workdir=dashboard_workdir)
-        with app.test_client() as c:
-            r = c.post("/api/set_chimerax_path", json={"path": "/tmp/should-not-apply"})
-            assert r.status_code == 400
-
-    def test_set_chimerax_path_accepts_executable(
-        self, dashboard_workdir: str, monkeypatch: pytest.MonkeyPatch, tmp_path
-    ) -> None:
-        monkeypatch.delenv("CHIMERAX_PATH", raising=False)
-        fake = tmp_path / "fake_chimerax"
-        fake.write_text("#!/bin/sh\nexit 0\n")
-        fake.chmod(0o755)
-        app = dash_app.create_app(workdir=dashboard_workdir)
-        try:
-            with app.test_client() as c:
-                r = c.post("/api/set_chimerax_path", json={"path": str(fake)})
-                assert r.status_code == 200
-                j = r.get_json()
-                assert j is not None
-                assert j.get("ok") is True
-                resolved = os.path.realpath(str(fake))
-                assert j.get("path") == resolved
-                assert os.environ.get("CHIMERAX_PATH") == resolved
-        finally:
-            os.environ.pop("CHIMERAX_PATH", None)
-
-    def test_set_chimerax_path_rejects_non_executable(
-        self, dashboard_workdir: str, monkeypatch: pytest.MonkeyPatch, tmp_path
-    ) -> None:
-        monkeypatch.delenv("CHIMERAX_PATH", raising=False)
-        fake = tmp_path / "not_run"
-        fake.write_text("not a script")
-        fake.chmod(0o644)
-        app = dash_app.create_app(workdir=dashboard_workdir)
-        with app.test_client() as c:
-            r = c.post("/api/set_chimerax_path", json={"path": str(fake)})
-            assert r.status_code == 400
+        client = dash_app.create_app(workdir=plain_run).test_client()
+        reply = client.post("/api/set_chimerax_path", json={"path": "/usr/bin/true"})
+        assert reply.status_code == 400
+        assert "restart the dashboard" in reply.get_json()["error"]
+        assert os.environ["CHIMERAX_PATH"] == "/opt/chimerax/bin/ChimeraX"
 
 
-class TestRoutesTableIntegrity:
-    def test_every_entry_is_callable(self) -> None:
-        for rule, view_func, methods in dash_app._ROUTES:
-            assert callable(view_func), rule
-            # Methods can be a single string or a tuple of strings
-            if isinstance(methods, str):
-                assert methods, rule
-            else:
-                assert isinstance(methods, tuple) and methods, rule
-
-    def test_create_app_registers_every_route(self, dashboard_workdir: str) -> None:
-        app = dash_app.create_app(workdir=dashboard_workdir)
-        rules = {r.rule for r in app.url_map.iter_rules()}
-        for rule, _func, _methods in dash_app._ROUTES:
-            assert rule in rules, f"missing rule: {rule}"
-
-
-class TestIndexTemplateNavLinks:
-    def test_index_landscape_is_inactive_without_analyze_landscape(
-        self, flask_client_no_landscape
-    ) -> None:
-        r = flask_client_no_landscape.get("/")
-        assert r.status_code == 200
-        body = r.get_data(as_text=True)
-        assert "/landscape-volpca" not in body
-        assert "Volume sketched landscape explorer" in body
-        assert "analyze_landscape" in body
-
-
-class TestFontStylesheetsDoNotBlockRendering:
-    """A browser that cannot reach Google Fonts must still paint the page at once.
-
-    A plain ``<link rel="stylesheet">`` in ``<head>`` holds back the first paint
-    until the request answers or gives up, which is seconds on a cluster node
-    without outside network access.
-    """
-
-    @pytest.mark.parametrize("path", ["/", "/explorer", "/command-builder"])
-    def test_font_stylesheets_are_loaded_without_blocking(
-        self, flask_client, path: str
-    ) -> None:
-        html = flask_client.get(path).get_data(as_text=True)
-        head = html.split("</head>", 1)[0]
-        scripted = re.sub(r"<noscript>.*?</noscript>", "", head, flags=re.S)
-        font_sheets = [
-            tag
-            for tag in re.findall(r"<link\b[^>]*>", scripted)
-            if "fonts.googleapis.com/css" in tag and 'rel="stylesheet"' in tag
-        ]
-        assert len(font_sheets) == 2, font_sheets
-        for tag in font_sheets:
-            # Fetched as a print stylesheet (non-blocking), switched on when loaded.
-            assert 'media="print"' in tag, tag
-            assert "onload=\"this.media='all'\"" in tag, tag
-
-    def test_fonts_still_load_without_javascript(self, flask_client) -> None:
-        html = flask_client.get("/").get_data(as_text=True)
-        fallbacks = re.findall(r"<noscript>(.*?)</noscript>", html, flags=re.S)
-        font_fallbacks = [f for f in fallbacks if "fonts.googleapis.com/css" in f]
-        assert len(font_fallbacks) == 2
-        for tag in font_fallbacks:
-            assert 'rel="stylesheet"' in tag and "media=" not in tag
-
-    def test_both_font_families_are_still_requested(self, flask_client) -> None:
-        html = flask_client.get("/").get_data(as_text=True)
-        for family in ("family=Barlow:", "family=Roboto:"):
-            assert family in html, family
-
-
-class TestCommandBuilderOnlyMode:
-    def test_builder_only_index_renders(self, dashboard_workdir: str) -> None:
-        app = dash_app.create_app(workdir=None)
-        with app.test_client() as client:
-            r = client.get("/")
-            assert r.status_code == 200
-            r2 = client.get("/command-builder")
-            assert r2.status_code == 200
-
-    def test_builder_only_explorer_redirects_home(self) -> None:
-        app = dash_app.create_app(workdir=None)
-        with app.test_client() as client:
-            r = client.get("/explorer", follow_redirects=False)
-            assert r.status_code == 302
-            assert r.headers["Location"].endswith("/")
-
-
-class TestDiscreteCovariateLegendContracts:
-    """Guards for discrete covariate toggle legends (CryoColorCovariateLegend hosts).
-
-    The pair-plot generator once advanced ``lastPayload`` before a new ``blob:`` PNG was
-    actually shown (manual ``el.onload()`` right after ``src`` while ``complete`` still
-    described the old bitmap), so the first discrete toggle looked like a no-op.
-    """
-
-    _HOST_TEMPLATES = (
-        "pair_grid.html",
-        "latent_3d.html",
-        "_particle_explorer_montage_load_save.html",
+def started_process(*argv, tmp_dir, **pipes) -> subprocess.Popen:
+    """A Python process that imports the code under test, with ``tmp_dir`` for temp."""
+    env = dict(os.environ, TMPDIR=str(tmp_dir))
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (CODE, env.get("PYTHONPATH")) if p)
+    env.pop("CRYODRGN_DASHBOARD_TOKEN", None)
+    return subprocess.Popen(
+        [sys.executable, *argv], env=env, stdout=subprocess.PIPE, text=True, **pipes
     )
 
-    def _read_template(self, rel: str) -> str:
-        return read_dashboard_template(rel)
 
-    @pytest.mark.parametrize("rel", _HOST_TEMPLATES)
-    def test_discrete_legend_hosts_set_notify_on_refresh_false(self, rel: str) -> None:
-        """``refresh()`` must not fire ``onFilterChange``; hosts redraw via ``afterLayout`` / UI."""
-        text = self._read_template(rel)
-        marker = "new CryoColorCovariateLegend({"
-        starts = [m.start() for m in re.finditer(re.escape(marker), text)]
-        assert (
-            len(starts) == 1
-        ), f"{rel}: expected exactly one {marker!r}, got {len(starts)}"
-        pos = starts[0]
-        window = text[pos : pos + 30_000]
-        assert "notifyOnRefresh: false" in window, (
-            f"{rel}: CryoColorCovariateLegend options must set notifyOnRefresh: false "
-            "within ~30k chars of the constructor (avoids duplicate redraws vs lastPayload)."
-        )
-
-    def test_pairplot_no_synthetic_img_onload_after_blob_src(self) -> None:
-        text = self._read_template("pair_grid.html")
-        bad = re.search(
-            r"el\.src\s*=\s*nextUrl\s*;[\s\S]{0,400}?"
-            r"el\.complete\s*&&\s*el\.naturalWidth[\s\S]{0,120}?"
-            r"el\.onload\s*\(\s*\)",
-            text,
-        )
-        assert bad is None, (
-            "pair_grid.html: do not synthesize img onload from complete/naturalWidth right "
-            "after assigning a new blob src — lastPayload can desync from the visible bitmap."
-        )
+def pid_of_a_finished_process() -> int:
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+    return process.pid
 
 
-@pytest.fixture
-def private_tempdir(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """An empty system temp directory, with no dashboard root made in it yet.
+class DashboardCommand:
+    """``cryodrgn dashboard <folder>`` in a process of its own, as a user starts it."""
 
-    The root this test process already holds is only forgotten for the duration
-    of the test, not deleted: other dashboard modules keep folders inside it.
-    """
-    from cryodrgn.dashboard import tempdirs
+    def __init__(self, folder, tmp_dir) -> None:
+        while True:  # a free port below those the system hands out by itself
+            self.port = random.randint(20000, 30000)
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", self.port)) != 0:
+                    break
+        start = "from cryodrgn.command_line import main_commands; main_commands()"
+        # ``-vv`` makes the server say when it listens; the link is printed regardless.
+        options = ["--no-browser", "--port", str(self.port), "-vv"]
+        # In a checkout that was never run, Python compiles the package first and
+        # warns about an escape sequence in cryodrgn/analysis.py: not the dashboard's.
+        quiet_compile = ["-W", "ignore::SyntaxWarning"]
+        argv = [*quiet_compile, "-c", start, "dashboard", str(folder), *options]
+        self.process = started_process(*argv, tmp_dir=tmp_dir, stderr=subprocess.STDOUT)
+        self.printed: list[str] = []
+        self._lines: queue.Queue = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
 
-    tmp = tmp_path / "tmp"
-    tmp.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp))
-    monkeypatch.setattr(tempdirs, "_root", None)
-    monkeypatch.setattr(tempdirs, "_root_pid", None)
-    return tmp
+    def _read(self) -> None:
+        for line in self.process.stdout:
+            self._lines.put(line.rstrip("\n"))
+        self._lines.put(None)
 
+    def wait_for_line(self, pattern: str, timeout_s: float = 120.0) -> re.Match:
+        """The next line the command prints that matches ``pattern``."""
+        while True:
+            try:
+                line = self._lines.get(timeout=timeout_s)
+            except queue.Empty:
+                line = None
+            if line is None:
+                printed = "\n".join(self.printed)
+                raise AssertionError(f"no line like {pattern!r} in:\n{printed}")
+            self.printed.append(line)
+            found = re.search(pattern, line)
+            if found:
+                return found
 
-class TestDashboardTempdirs:
-    """Decoded volumes go under one per-process folder that is removed at exit."""
-
-    def test_folders_are_created_under_one_root_per_process(
-        self, private_tempdir
-    ) -> None:
-        from cryodrgn.dashboard import tempdirs
-
-        a = tempdirs.make_tempdir("cryodrgn_explorer_mrc_")
-        b = tempdirs.make_tempdir("cryodrgn_trajectory_mrc_")
-        root = tempdirs.session_root()
-        assert os.path.dirname(root) == str(private_tempdir)
-        assert os.path.basename(root).startswith(
-            f"cryodrgn_dashboard_{tempdirs._host_tag()}_{os.getpid()}_"
-        )
-        assert tempdirs._ROOT_RE.match(os.path.basename(root))
-        assert os.path.dirname(a) == root
-        assert os.path.dirname(b) == root
-        assert os.path.basename(a).startswith("cryodrgn_explorer_mrc_")
-        assert a != b and os.path.isdir(a) and os.path.isdir(b)
-        assert os.listdir(private_tempdir) == [os.path.basename(root)]
-
-    def test_removing_the_root_deletes_its_folders_and_a_new_one_is_made_on_demand(
-        self, private_tempdir
-    ) -> None:
-        from cryodrgn.dashboard import tempdirs
-
-        folder = tempdirs.make_tempdir("cryodrgn_explorer_mrc_")
-        with open(os.path.join(folder, "vol_000.mrc"), "wb") as fh:
-            fh.write(b"volume")
-        root = tempdirs.session_root()
-        tempdirs.remove_session_root()
-        assert not os.path.exists(root)
-        assert os.listdir(private_tempdir) == []
-
-        again = tempdirs.make_tempdir("cryodrgn_explorer_mrc_")
-        assert os.path.isdir(again)
-        assert tempdirs.session_root() != root
-
-    def test_root_deleted_by_someone_else_is_made_again(self, private_tempdir) -> None:
-        from cryodrgn.dashboard import tempdirs
-
-        root = tempdirs.session_root()
-        shutil.rmtree(root)
-        assert os.path.isdir(tempdirs.make_tempdir("cryodrgn_explorer_mrc_"))
-
-    def test_only_the_process_that_made_the_root_removes_it(
-        self, private_tempdir, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A forked worker inherits the parent's root and must leave it in place."""
-        from cryodrgn.dashboard import tempdirs
-
-        root = tempdirs.session_root()
-        monkeypatch.setattr(tempdirs, "_root_pid", os.getpid() + 1)
-        tempdirs.remove_session_root()
-        assert os.path.isdir(root)
-
-    @staticmethod
-    def _pid_of_a_finished_process() -> int:
-        proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        proc.wait()
-        return proc.pid
-
-    @staticmethod
-    def _folder(parent, name: str, *, age_s: float = 0.0, file_age_s=None) -> str:
-        """A folder with one file in it, last modified ``age_s`` seconds ago."""
-        path = parent / name
-        path.mkdir()
-        fl = path / "vol_000.mrc"
-        fl.write_bytes(b"volume")
-        now = time.time()
-        file_age_s = age_s if file_age_s is None else file_age_s
-        os.utime(fl, (now - file_age_s, now - file_age_s))
-        os.utime(path, (now - age_s, now - age_s))
-        return str(path)
-
-    def test_sweep_removes_what_dead_dashboards_left_and_nothing_else(
-        self, private_tempdir
-    ) -> None:
-        from cryodrgn.dashboard import tempdirs
-
-        tmp = private_tempdir
-        host = tempdirs._host_tag()
-        dead = self._pid_of_a_finished_process()
-        day = 24 * 3600.0
-
-        dead_root = self._folder(tmp, f"cryodrgn_dashboard_{host}_{dead}_k3x9")
-        old_volumes = [
-            self._folder(tmp, "cryodrgn_explorer_mrc_old", age_s=2 * day),
-            self._folder(tmp, "cryodrgn_trajectory_mrc_old", age_s=2 * day),
-        ]
-        kept = [
-            # A dashboard that is still running (this process).
-            self._folder(tmp, f"cryodrgn_dashboard_{host}_{os.getpid()}_k3x9"),
-            # Same pid number on another machine sharing the temp directory.
-            self._folder(tmp, f"cryodrgn_dashboard_another-node_{dead}_k3x9"),
-            # Volume folders of earlier releases that may still be in use.
-            self._folder(tmp, "cryodrgn_explorer_mrc_recent", age_s=3600.0),
-            self._folder(
-                tmp, "cryodrgn_explorer_mrc_busy", age_s=2 * day, file_age_s=60.0
-            ),
-            # Not the dashboard's.
-            self._folder(tmp, "cryodrgn_smoke_cache", age_s=30 * day),
-            self._folder(tmp, "some_other_tool", age_s=30 * day),
-        ]
-        stray_file = tmp / f"cryodrgn_dashboard_{host}_{dead}_file"
-        stray_file.write_text("not a folder")
-
-        removed = tempdirs.sweep_stale_tempdirs()
-        assert sorted(removed) == sorted([dead_root, *old_volumes])
-        for path in removed:
-            assert not os.path.exists(path), path
-        for path in [*kept, str(stray_file)]:
-            assert os.path.exists(path), path
-
-        # Nothing is left to remove the second time.
-        assert tempdirs.sweep_stale_tempdirs() == []
-
-    def test_sweep_leaves_other_users_folders_alone(
-        self, private_tempdir, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from cryodrgn.dashboard import tempdirs
-
-        host = tempdirs._host_tag()
-        dead = self._pid_of_a_finished_process()
-        root = self._folder(private_tempdir, f"cryodrgn_dashboard_{host}_{dead}_k3x9")
-        old = self._folder(
-            private_tempdir, "cryodrgn_explorer_mrc_old", age_s=2 * 24 * 3600.0
-        )
-        my_uid = os.getuid()
-        monkeypatch.setattr(tempdirs.os, "getuid", lambda: my_uid + 1)
-        assert tempdirs.sweep_stale_tempdirs() == []
-        assert os.path.isdir(root) and os.path.isdir(old)
-
-    def test_sweep_of_a_missing_temp_directory_is_a_no_op(self, tmp_path) -> None:
-        from cryodrgn.dashboard import tempdirs
-
-        assert tempdirs.sweep_stale_tempdirs(str(tmp_path / "missing")) == []
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+        self.process.stdout.close()
 
 
-_SIGNAL_TEST_CHILD = """
+@pytest.fixture(scope="class")
+def dashboard_command(two_runs, tmp_path_factory):
+    """``cryodrgn dashboard`` on the folder of two runs, with a temp directory in which
+    a dashboard that was killed has left its folders (``command.left_behind``)."""
+    tmp_dir = tmp_path_factory.mktemp("tmp_of_the_command")
+    host, pid = tempdirs._host_tag(), pid_of_a_finished_process()
+    dead = f"cryodrgn_dashboard_{host}_{pid}_k3x9"
+    (tmp_dir / dead / "cryodrgn_explorer_mrc_x").mkdir(parents=True)
+    command = DashboardCommand(two_runs, tmp_dir)
+    command.left_behind = tmp_dir / dead
+    yield command
+    command.stop()
+
+
+# A process that sets itself up as ``run_server`` does, makes a temporary folder, prints
+# its path, and then answers each line it is sent for as long as it lives.
+_PROCESS_WITH_A_TEMP_FOLDER = """
 import signal
 import sys
 
@@ -1287,205 +819,638 @@ for line in sys.stdin:
 """
 
 
+# The command is started when the first test of the class starts: importing takes
+# seconds, which that test's own processes spend importing too.
+@pytest.mark.usefixtures("dashboard_command")
 @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="needs POSIX signals")
-class TestDashboardExitCleanup:
-    """A terminated dashboard must still run the hooks that remove its temp files."""
+class TestTheDashboardProcess:
+    """``cryodrgn dashboard`` from the command line to its last moment: the link it
+    prints is the only way in, and however it is stopped, its temporary folders go."""
 
-    def test_handlers_replace_only_the_default_action(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        dispositions = {signal.SIGTERM: signal.SIG_DFL, signal.SIGHUP: signal.SIG_IGN}
-        installed: dict = {}
-        monkeypatch.setattr(signal, "getsignal", lambda sig: dispositions[sig])
-        monkeypatch.setattr(
-            signal, "signal", lambda sig, handler: installed.update({sig: handler})
-        )
-        dash_app._exit_cleanly_on_termination_signals()
-        assert set(installed) == {signal.SIGTERM}
-        with pytest.raises(SystemExit) as exit_info:
-            installed[signal.SIGTERM](signal.SIGTERM, None)
-        assert exit_info.value.code == 128 + signal.SIGTERM
-
-    @staticmethod
-    def _start_child(tmp_dir, mode: str) -> subprocess.Popen:
-        """Start a process that sets itself up the way ``run_server`` does."""
-        import cryodrgn
-
-        # The child must import the code under test, installed or not.
-        pkg_parent = os.path.dirname(
-            os.path.dirname(os.path.abspath(cryodrgn.__file__))
-        )
-        env = dict(os.environ)
-        env["TMPDIR"] = str(tmp_dir)
-        env["PYTHONPATH"] = os.pathsep.join(
-            p for p in (pkg_parent, env.get("PYTHONPATH", "")) if p
-        )
-        return subprocess.Popen(
-            [sys.executable, "-c", _SIGNAL_TEST_CHILD, mode],
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-
-    def test_terminated_process_removes_its_temp_folders(self, tmp_path) -> None:
-        """SIGTERM and SIGHUP exit through ``atexit``; an ignored SIGHUP stays ignored."""
-        cases = {
-            "terminated": ("default", signal.SIGTERM),
-            "hung up": ("default", signal.SIGHUP),
-            "hung up under nohup": ("hangup-ignored", signal.SIGHUP),
+    def test_stopped_by_a_signal_it_removes_its_temporary_folders(self, tmp_path):
+        """SIGTERM and SIGHUP end the process through its exit hooks. A hangup that is
+        ignored, as under ``nohup``, stays ignored."""
+        started = {
+            "terminated": "default",
+            "hung up": "default",
+            "hung up under nohup": "hangup-ignored",
         }
-        procs: dict[str, subprocess.Popen] = {}
+        processes: dict[str, subprocess.Popen] = {}
         try:
-            # Importing the dashboard takes seconds: start the children together.
-            for name, (mode, _sig) in cases.items():
-                tmp_dir = tmp_path / name.replace(" ", "_")
-                tmp_dir.mkdir()
-                procs[name] = self._start_child(tmp_dir, mode)
-            folders = {}
-            for name, proc in procs.items():
-                folders[name] = proc.stdout.readline().strip()
-                assert os.path.isdir(folders[name]), name
+            for name, mode in started.items():
+                (tmp_path / name).mkdir()
+                argv = ("-c", _PROCESS_WITH_A_TEMP_FOLDER, mode)
+                processes[name] = started_process(
+                    *argv, tmp_dir=tmp_path / name, stdin=subprocess.PIPE
+                )
+            roots = {
+                name: os.path.dirname(process.stdout.readline().strip())
+                for name, process in processes.items()
+            }
+            assert all(os.path.isdir(root) for root in roots.values()), roots
 
-            for name in ("terminated", "hung up"):
-                sig = cases[name][1]
-                procs[name].send_signal(sig)
-                assert procs[name].wait(timeout=60) == 128 + sig, name
-                assert not os.path.exists(os.path.dirname(folders[name])), name
+            def ended(name: str, sig: int) -> tuple:
+                processes[name].send_signal(sig)
+                return processes[name].wait(timeout=60), os.path.exists(roots[name])
 
-            # The hangup is ignored, as ``nohup`` asks, and the folders stay ...
-            survivor = procs["hung up under nohup"]
+            assert ended("terminated", signal.SIGTERM) == (128 + signal.SIGTERM, False)
+            assert ended("hung up", signal.SIGHUP) == (128 + signal.SIGHUP, False)
+
+            survivor = processes["hung up under nohup"]
             survivor.send_signal(signal.SIGHUP)
             survivor.stdin.write("are you there?\n")
             survivor.stdin.flush()
             assert survivor.stdout.readline().strip() == "still running"
-            assert os.path.isdir(folders["hung up under nohup"])
-            # ... until the process is terminated.
-            survivor.send_signal(signal.SIGTERM)
-            assert survivor.wait(timeout=60) == 128 + signal.SIGTERM
-            assert not os.path.exists(os.path.dirname(folders["hung up under nohup"]))
+            assert os.path.isdir(roots["hung up under nohup"])
+            ended_at_last = ended("hung up under nohup", signal.SIGTERM)
+            assert ended_at_last == (128 + signal.SIGTERM, False)
         finally:
-            for proc in procs.values():
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-                for stream in (proc.stdin, proc.stdout):
-                    if stream is not None:
-                        stream.close()
+            for process in processes.values():
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                process.stdin.close()
+                process.stdout.close()
 
-
-class TestAccessToken:
-    """Each launch has a token; without it the dashboard answers nobody.
-
-    127.0.0.1 is reachable by every user of a shared node, and endpoints unpickle and
-    write files at paths taken from the request.
-    """
-
-    TOKEN = "test-token-123"
-
-    @pytest.fixture
-    def app(self, dashboard_workdir: str):
-        return dash_app.create_app(workdir=dashboard_workdir, access_token=self.TOKEN)
-
-    def test_pages_and_apis_refuse_requests_without_the_token(self, app) -> None:
-        client = app.test_client()
-        page = client.get("/explorer")
-        assert page.status_code == 403
-        assert "access link" in page.get_data(as_text=True)
-        api = client.get("/api/scatter?x=z0&y=z1")
-        assert api.status_code == 403
-        assert "access link" in api.get_json()["error"]
-
-    def test_a_wrong_token_is_refused(self, app) -> None:
-        client = app.test_client()
-        assert client.get("/?token=wrong").status_code == 403
-        client.set_cookie(app.config["DASHBOARD_ACCESS_COOKIE"], "wrong")
-        assert client.get("/").status_code == 403
-        assert client.get("/", headers={"X-Cryodrgn-Token": "wrong"}).status_code == 403
-
-    def test_the_link_trades_its_token_for_a_cookie(self, app) -> None:
-        client = app.test_client()
-        r = client.get(f"/explorer?token={self.TOKEN}&x=z0")
-        assert r.status_code == 302
-        assert r.headers["Location"] == "/explorer?x=z0", "the token leaves the URL"
-        cookie = r.headers["Set-Cookie"]
-        assert cookie.startswith(app.config["DASHBOARD_ACCESS_COOKIE"] + "=")
-        assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
-        assert client.get("/").status_code == 200
-
-    def test_scripts_can_send_the_token_as_a_header_or_on_api_calls(self, app) -> None:
-        client = app.test_client()
-        header = {"X-Cryodrgn-Token": self.TOKEN}
-        assert client.get("/", headers=header).status_code == 200
-        r = client.get(f"/api/scatter?x=z0&y=z1&token={self.TOKEN}")
-        assert r.status_code == 200, "an API call with the token is answered directly"
-
-    def test_package_files_need_no_token(self, app) -> None:
-        client = app.test_client()
-        assert client.get("/static/js/cryo_status_tones.js").status_code == 200
-        assert client.get("/vendor/plotly.min.js").status_code == 200
-
-    def test_a_refused_request_does_not_load_the_run(
-        self, app, monkeypatch: pytest.MonkeyPatch
+    def test_the_link_it_prints_is_the_only_way_in(
+        self, dashboard_command, browser_page, browser_problems, playwright_browser
     ) -> None:
-        from cryodrgn.dashboard import context as dash_context
+        from playwright.sync_api import Error as PlaywrightError
 
-        loads = []
-        real = dash_context.EXPERIMENT_STORE.get_experiment
-        monkeypatch.setattr(
-            dash_context.EXPERIMENT_STORE,
-            "get_experiment",
-            lambda *a, **k: loads.append(a) or real(*a, **k),
+        browser_problems.allow(
+            r"reply: HTTP 403 GET /$",
+            r"request failed: net::ERR_CONNECTION_REFUSED GET /$",
         )
-        assert app.test_client().get("/explorer").status_code == 403
-        assert loads == []
-
-    def test_two_dashboards_keep_their_own_cookies(
-        self, dashboard_workdir: str
-    ) -> None:
-        """Browsers share cookies between the ports of one host."""
-        a = dash_app.create_app(workdir=dashboard_workdir, access_token="one")
-        b = dash_app.create_app(workdir=dashboard_workdir, access_token="two")
-        for key in ("DASHBOARD_ACCESS_COOKIE", "SESSION_COOKIE_NAME"):
-            assert a.config[key] != b.config[key]
-
-    def test_the_session_key_is_not_a_constant(
-        self, dashboard_workdir: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("CRYODRGN_DASHBOARD_SECRET", raising=False)
-        a = dash_app.create_app(workdir=dashboard_workdir)
-        b = dash_app.create_app(workdir=dashboard_workdir)
-        assert a.secret_key != b.secret_key
-        monkeypatch.setenv("CRYODRGN_DASHBOARD_SECRET", "fixed")
-        assert dash_app.create_app(workdir=dashboard_workdir).secret_key == "fixed"
-
-    def test_the_command_prints_and_opens_the_link_it_passes_on(
-        self,
-        dashboard_workdir: str,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture,
-    ) -> None:
-        import argparse
-
-        from cryodrgn.commands import dashboard as dash_cli
-
-        monkeypatch.delenv("CRYODRGN_DASHBOARD_TOKEN", raising=False)
-        called: dict = {}
-        monkeypatch.setattr(dash_cli, "run_server", lambda **kw: called.update(kw))
-        parser = argparse.ArgumentParser()
-        dash_cli.add_args(parser)
-        dash_cli.main(parser.parse_args([dashboard_workdir, "--no-browser", "--traj"]))
-        token = called["access_token"]
+        command = dashboard_command
+        address = f"http://127.0.0.1:{command.port}"
+        link = command.wait_for_line(rf"^cryoDRGN dashboard: {address}/\?token=(\S+)$")
+        assert command.printed == [link[0]], "the link is the first thing printed"
+        command.wait_for_line(rf"Running on {address}$")
+        token = link[1]
         assert len(token) >= 24
-        out = capsys.readouterr().out
-        assert f"http://127.0.0.1:5050/trajectory?token={token}" in out
+        # What a dashboard that was killed left behind went when this one started.
+        assert not command.left_behind.exists()
 
-        monkeypatch.setenv("CRYODRGN_DASHBOARD_TOKEN", "bookmarked")
-        dash_cli.main(parser.parse_args([dashboard_workdir, "--no-browser"]))
-        assert called["access_token"] == "bookmarked"
+        def headline(page, path: str) -> str:
+            page.goto(address + path, wait_until="domcontentloaded")
+            return page.inner_text("h1")
+
+        refused = "This dashboard needs its access link"
+        assert headline(browser_page, "/") == refused
+        assert headline(browser_page, "/?token=wrong") == refused
+
+        # The link opens the dashboard and leaves the token out of the address bar.
+        landing = LandingPage(browser_page, address).open(f"/?token={token}")
+        assert browser_page.url == f"{address}/"
+        assert landing.nav.state()["runs"] == ["first", "second"]
+        landing.nav.choose_run("second")
+
+        # Later visits need no token, and find the run that was chosen.
+        assert landing.open().nav.state()["run"] == "second"
+
+        # Another user of the machine, who has the address but not the link, is refused;
+        # a script may send the token in a header instead.
+        stranger = playwright_browser.new_context()
+        assert headline(stranger.new_page(), "/") == refused
+        script = stranger.request.get(address, headers={"X-Cryodrgn-Token": token})
+        assert script.status == 200
+        stranger.close()
+
+        # Terminated, it ends as a process that was asked to, and answers no more.
+        command.process.send_signal(signal.SIGTERM)
+        assert command.process.wait(timeout=60) == 128 + signal.SIGTERM
+        with pytest.raises(PlaywrightError, match="ERR_CONNECTION_REFUSED"):
+            browser_page.goto(address + "/")
+
+
+class TestWebFontsNeverHoldUpAPage:
+    """Every page asks fonts.googleapis.com for two font families. A browser that cannot
+    reach it (on a cluster node the request may never be answered) shows the page at
+    once, in other fonts."""
+
+    def test_a_page_is_there_before_the_fonts_answer_and_uses_them_once_they_do(
+        self, browser_page, dashboard_live_url
+    ) -> None:
+        asked: list = []
+        browser_page.route(
+            "https://fonts.googleapis.com/**", lambda route: asked.append(route)
+        )
+        landing = LandingPage(browser_page, dashboard_live_url).open()
+        assert "Command builder" in landing.active_cards()
+        families = {
+            parse_qs(urlsplit(route.request.url).query)["family"][0].split(":")[0]
+            for route in asked
+        }
+        assert families == {"Barlow", "Roboto"}
+        assert landing.web_fonts_in_use() == 0
+
+        for route in asked:
+            route.fulfill(content_type="text/css", body="/* the fonts */")
+        landing.wait_for_web_fonts(2)
+
+
+class TestTwoDashboardsInOneBrowser:
+    """Two dashboards on two ports of one machine, open in one browser. A browser keeps
+    one set of cookies per host, whatever the port."""
+
+    def test_each_keeps_its_own_access_and_its_own_run(
+        self, browser_page, two_runs
+    ) -> None:
+        with serving(on_folder(two_runs, access_token="one")) as here, serving(
+            on_folder(two_runs, access_token="two")
+        ) as there:
+            ours = LandingPage(browser_page, here).open("/?token=one")
+            ours.nav.choose_run("first")
+            theirs = LandingPage(browser_page, there).open("/?token=two")
+            theirs.nav.choose_run("second")
+            shown = {
+                "here": ours.open().nav.state()["run"],
+                "there": theirs.open().nav.state()["run"],
+            }
+        assert shown == {"here": "first", "there": "second"}
+
+
+# ===========================================================================
+# Server replies
+# ===========================================================================
+
+
+@pytest.fixture(scope="module")
+def plain_run(dashboard_workdir, tmp_path_factory) -> str:
+    """The trained run in a folder of this module's own, analysed at one epoch."""
+    return linked_run(dashboard_workdir, tmp_path_factory.mktemp("plain") / "run")
+
+
+@pytest.fixture(scope="module")
+def flat_run(tmp_path_factory) -> str:
+    """A run with two latent dimensions and 60,000 particles (see ``synthetic_run``)."""
+    folder = tmp_path_factory.mktemp("flat") / "run"
+    return synthetic_run(folder, particles=60_000, zdim=2)
+
+
+@pytest.fixture
+def client(plain_run):
+    """Asks a dashboard on ``plain_run`` what its pages ask it."""
+    with dash_app.create_app(workdir=plain_run).test_client() as client:
+        yield client
+
+
+def figure_in(reply) -> dict:
+    """The Plotly figure of a reply, its packed arrays as lists."""
+    assert reply.status_code == 200, reply.get_data(as_text=True)[:300]
+    return decode_plotly_figure(reply.get_json())
+
+
+class TestPagesAndTheirAddresses:
+    """Every address a browser may ask for, on a machine with no GPU."""
+
+    @pytest.fixture(autouse=True)
+    def _no_gpu(self):
+        with _patch_explorer_volumes_eligible(False):
+            yield
 
     @pytest.mark.parametrize(
-        "host, path, expected",
+        "address, title",
+        [
+            ("/", None),
+            ("/explorer", "particle explorer"),
+            ("/pairplot", "pair-plot generator"),
+            ("/latent-3d", "3D visualizer"),
+            ("/command-builder", "command builder"),
+            ("/landscape-volpca", "volume sketched landscape explorer"),
+            ("/landscape-full-3d", "3D volume landscapes"),
+        ],
+    )
+    def test_a_page_answers_under_its_title(self, client, address, title) -> None:
+        reply = client.get(address)
+        named = re.search(
+            r'class="nav-page-title">([^<]*)<', reply.get_data(as_text=True)
+        )
+        assert (reply.status_code, named and named[1]) == (200, title)
+
+    @pytest.mark.parametrize(
+        "run, address, says",
+        [
+            ("plain_run", "/trajectory", "Trajectory creator needs a CUDA GPU"),
+            ("plain_run", "/landscape-volpca", "No landscape.N folders in this output"),
+            ("plain_run", "/landscape-full-3d", "with at least three PCA columns"),
+            ("flat_run", "/latent-3d", "needs at least three latent coordinates"),
+        ],
+    )
+    def test_a_page_the_run_cannot_fill_says_what_is_missing(
+        self, request, run, address, says
+    ) -> None:
+        app = dash_app.create_app(workdir=request.getfixturevalue(run))
+        reply = app.test_client().get(address)
+        assert reply.status_code == 200
+        assert says in reply.get_data(as_text=True)
+
+    @pytest.mark.parametrize(
+        "old, new",
+        [
+            ("/abinit-builder", "/command-builder"),
+            ("/filter", "/explorer"),
+            ("/volume-viewer", "/trajectory"),
+        ],
+    )
+    def test_an_old_address_leads_to_the_page_that_replaced_it(
+        self, client, old, new
+    ) -> None:
+        reply = client.get(old)
+        assert (reply.status_code, reply.headers["Location"]) == (302, new)
+
+    @pytest.mark.parametrize(
+        "address, status, leads_to",
+        [
+            ("/", 200, None),
+            ("/command-builder", 200, None),
+            ("/explorer", 302, "/"),
+            ("/pairplot", 302, "/"),
+            ("/latent-3d", 302, "/"),
+            ("/trajectory", 302, "/"),
+            ("/landscape-volpca", 302, "/"),
+            ("/filter", 302, "/"),
+            ("/api/scatter", 302, "/"),
+        ],
+    )
+    def test_without_a_run_only_the_landing_page_and_the_builder_answer(
+        self, tmp_path, monkeypatch, address, status, leads_to
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        reply = dash_app.create_app(workdir=None).test_client().get(address)
+        assert (reply.status_code, reply.headers.get("Location")) == (status, leads_to)
+
+
+class TestScatterRoute:
+    """``/api/scatter``, which draws the 2-D plot of the explorer and of the trajectory
+    creator, asked about the trained run of 100 particles."""
+
+    AXES = "/api/scatter?x=UMAP1&y=UMAP2"
+
+    @pytest.mark.parametrize(
+        "asked, points, drawn_with, legend",
+        [
+            ("&color=labels&filter_ui=1", 100, "scattergl", "discrete"),
+            ("&color=labels&explorer_scatter=1", 100, "scattergl", "discrete"),
+            ("&color=labels", 100, "scattergl", "discrete"),
+            ("&color=znorm", 100, "scattergl", "continuous"),
+            ("&color=none&marker_size=3", 100, "scattergl", None),
+            ("&color=none&use_svg=1", 100, "scatter", None),
+            ("&color=none&full=1", 100, "scattergl", None),
+            ("&color=none&max_points=2", 2, "scattergl", None),
+            ("&color=none&max_points=many", 100, "scattergl", None),
+        ],
+    )
+    def test_what_is_asked_decides_points_renderer_and_legend(
+        self, client, asked, points, drawn_with, legend
+    ) -> None:
+        """WebGL markers are the rule: SVG ones do not scale to a whole dataset."""
+        figure = figure_in(client.get(self.AXES + asked))
+        trace = figure["data"][0]
+        colours = figure["layout"].get("meta", {}).get("cdrgn_color_legend", {})
+        shown = (len(trace["customdata"]), trace["type"], colours.get("type"))
+        assert shown == (points, drawn_with, legend)
+
+    @pytest.mark.parametrize("x, y", [("z0", "z3"), ("PC1", "znorm")])
+    def test_the_points_are_the_rows_of_the_runs_table(
+        self, client, plain_run, x, y
+    ) -> None:
+        """And the latent columns of the table are ``z.N.pkl`` as the run wrote it."""
+        table = EXPERIMENT_STORE.get_experiment(plain_run, ANALYZE_EPOCH, -1).plot_df
+        trace = figure_in(client.get(f"/api/scatter?x={x}&y={y}&full=1"))["data"][0]
+        assert [int(row[1]) for row in trace["customdata"]] == list(range(100))
+        assert trace["x"] == pytest.approx(table[x].tolist())
+        assert trace["y"] == pytest.approx(table[y].tolist())
+        with open(os.path.join(plain_run, f"z.{ANALYZE_EPOCH}.pkl"), "rb") as fh:
+            latents = pickle.load(fh)
+        assert table[["z0", "z3"]].to_numpy() == pytest.approx(latents[:, [0, 3]])
+
+    def test_rows_named_in_the_request_are_marked_in_the_plot(self, client) -> None:
+        figure = figure_in(
+            client.get(self.AXES + "&color=labels&preselect_rows=3,7,11")
+        )
+        marked = figure["layout"]["meta"]["cdrgn_preselected"]
+        rows = sorted(figure["data"][0]["customdata"][i][1] for i in marked)
+        assert rows == [3, 7, 11]
+
+    def test_a_colour_chosen_for_a_label_is_used_for_its_points(self, client) -> None:
+        chosen = quote('{"1": "#ff0000"}')
+        figure = figure_in(
+            client.get(f"{self.AXES}&color=labels&discrete_label_colors={chosen}")
+        )
+        trace = figure["data"][0]
+        red = {
+            row[2]
+            for row, colour in zip(trace["customdata"], trace["marker"]["color"])
+            if colour == "#ff0000"
+        }
+        legend = figure["layout"]["meta"]["cdrgn_color_legend"]["items"]
+        assert red == {"1"}
+        assert [i["color"] for i in legend if i["label"] == "1"] == ["#ff0000"]
+
+    @pytest.mark.parametrize(
+        "palette, first_colour",
+        [
+            (None, "#440154"),
+            ("viridis", "#440154"),
+            ("PLASMA", "#0d0887"),
+            ("  Plasma  ", "#0d0887"),
+            ("TURBO", "#30123b"),
+            ("not_a_real_palette", "#440154"),
+        ],
+    )
+    def test_a_palette_is_known_by_its_name_in_any_case_and_else_viridis(
+        self, client, palette, first_colour
+    ) -> None:
+        asked = self.AXES + "&color=znorm" + (f"&palette={palette}" if palette else "")
+        scale = figure_in(client.get(asked))["data"][0]["marker"]["colorscale"]
+        assert scale[0] == [0.0, first_colour]
+
+    def test_the_preview_of_some_particles_is_a_picture(self, client) -> None:
+        reply = client.get("/api/preview_montage?rows=0,1,2,3")
+        assert (reply.status_code, reply.data[:8]) == (200, b"\x89PNG\r\n\x1a\n")
+
+    @pytest.mark.parametrize(
+        "limit, asked, points",
+        [
+            (None, "&explorer_scatter=1", 60_000),
+            ("50000", "&explorer_scatter=1", 50_000),
+            ("10", "&explorer_scatter=1", 50_000),
+            ("not a number", "&explorer_scatter=1", 60_000),
+            ("50000", "&filter_ui=1", 50_000),
+            ("50000", "&full=1", 60_000),
+            ("50000", "", 60_000),
+            ("50000", "&max_points=7", 7),
+        ],
+    )
+    def test_the_limit_on_plotted_points(
+        self, flat_run, monkeypatch, limit, asked, points
+    ) -> None:
+        """``--filter-max N`` (``CRYODRGN_DASHBOARD_FILTER_MAX_POINTS``) limits the
+        plots of the explorer, to no fewer than 50,000 points; a plot that asks for the
+        full table, or names a limit of its own, is not affected. The run has 60,000."""
+        from cryodrgn.dashboard.figure_columns import decode_figure_columns
+
+        if limit is None:
+            monkeypatch.delenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", raising=False)
+        else:
+            monkeypatch.setenv("CRYODRGN_DASHBOARD_FILTER_MAX_POINTS", limit)
+        client = dash_app.create_app(workdir=flat_run).test_client()
+        reply = client.get("/api/scatter?x=z0&y=z1&color=none&wire=columns" + asked)
+        assert reply.status_code == 200
+        assert decode_figure_columns(reply.data)[1]["n"] == points
+
+
+class TestRefusedRequests:
+    """A request that cannot be met is refused with status 400 and the reason."""
+
+    PAIRPLOT = {"color_col": "labels", "diagonal_emb": "umap", "upper_style": "scatter"}
+    SCATTER = "/api/scatter?x=UMAP1&y=UMAP2"
+
+    @pytest.mark.parametrize(
+        "method, address, body, reason",
+        [
+            ("get", "/api/scatter?x=labels&y=notacolumn", None, "bad axis column"),
+            ("get", SCATTER + "&color=bogus", None, "bad color column"),
+            ("get", SCATTER + "&preselect_rows=0,foo", None, "invalid preselect_rows"),
+            (
+                "get",
+                SCATTER
+                + "&color=labels&discrete_label_colors="
+                + quote('{"1": "red"}'),
+                None,
+                "Bad hex colour",
+            ),
+            ("get", "/api/preview_montage?rows=0,foo,2", None, "rows must be integers"),
+            ("post", "/api/pairplot", {"diagonal_emb": "pc"}, "Choose a color"),
+            (
+                "post",
+                "/api/pairplot",
+                {**PAIRPLOT, "diagonal_emb": "bogus"},
+                "diagonal_emb must be pc or umap",
+            ),
+            (
+                "post",
+                "/api/pairplot",
+                {**PAIRPLOT, "upper_style": "stack"},
+                "upper_style must be scatter or hex",
+            ),
+            (
+                "post",
+                "/api/pairplot",
+                {**PAIRPLOT, "color_col": "z0"},
+                "Latent z columns cannot be used as the color covariate",
+            ),
+            ("post", "/api/save_selection", {"rows": []}, "No particles selected"),
+            ("post", "/api/save_selection", {"rows": [0, 999999]}, "out of range"),
+            (
+                "post",
+                "/api/covariate_legend_context",
+                {"column": "z0", "scope": "landscape_full_sampled"},
+                "Landscape full outputs not found",
+            ),
+            ("get", "/api/list_server_files?dir=/no/such", None, "directory not found"),
+        ],
+    )
+    def test_the_reply_says_what_is_wrong(
+        self, client, method, address, body, reason
+    ) -> None:
+        reply = getattr(client, method)(address, json=body)
+        assert reply.status_code == 400, reply.get_data(as_text=True)[:300]
+        assert reason in reply.get_json()["error"]
+
+
+class TestSwitchingRoutes:
+    """What ``/api/set_workdir`` and ``/api/set_epoch`` answer when the navigation bar's
+    menus could not have sent the request, or the folder has changed since the page was
+    drawn. (The switches a user makes are in ``TestSwitchingRunAndEpoch``.)"""
+
+    @pytest.mark.parametrize(
+        "started_on, route, body, reply",
+        [
+            ("a run", "set_epoch", {"epoch": 2}, {"ok": True, "epoch": 2}),
+            (
+                "a run",
+                "set_epoch",
+                {"epoch": 9},
+                "Epoch not available for this output folder.",
+            ),
+            ("a run", "set_epoch", {"epoch": "abc"}, "Invalid epoch."),
+            ("a run", "set_epoch", {}, "Invalid epoch."),
+            ("a run", "set_workdir", {"workdir": "/no/such"}, "Invalid output folder."),
+            ("a run", "set_workdir", {}, "Cannot clear output folder in this mode."),
+            ("a folder", "set_epoch", {"epoch": 2}, "Select an output folder first."),
+            ("a folder", "set_workdir", {"workdir": "/etc"}, "Invalid output folder."),
+            ("a folder", "set_workdir", {}, {"ok": True, "workdir": None}),
+            ("nothing", "set_workdir", {}, "No output folders available."),
+        ],
+    )
+    def test_a_switch_is_answered_or_refused_with_the_reason(
+        self, plain_run, tmp_path, monkeypatch, started_on, route, body, reply
+    ) -> None:
+        monkeypatch.chdir(tmp_path)  # no run beside the dashboard started on nothing
+        app = {
+            "a run": lambda: dash_app.create_app(workdir=plain_run),
+            "a folder": lambda: on_folder(os.path.dirname(plain_run)),
+            "nothing": lambda: dash_app.create_app(workdir=None),
+        }[started_on]()
+        got = app.test_client().post(f"/api/{route}", json=body)
+        refused = isinstance(reply, str)
+        expected = (400, {"error": reply}) if refused else (200, reply)
+        assert (got.status_code, got.get_json()) == expected
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="/api/set_workdir accepts a run that cannot be loaded (here: analysed, "
+        "but without k-means). From then on every page of that browser, the landing "
+        "page included, answers Internal Server Error, and no menu is left to switch "
+        "back with: the dashboard must be restarted or its cookie deleted.",
+    )
+    def test_a_run_that_cannot_be_loaded_is_refused_and_the_one_in_use_stays(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        without_clusters = {f"analyze.{ANALYZE_EPOCH}/kmeans5": None}
+        good = linked_run(dashboard_workdir, tmp_path / "runs" / "analysed")
+        half = linked_run(
+            dashboard_workdir, tmp_path / "runs" / "half", own=without_clusters
+        )
+        app = on_folder(tmp_path / "runs")
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+        assert (
+            client.post("/api/set_workdir", json={"workdir": good}).status_code == 200
+        )
+        refused = client.post("/api/set_workdir", json={"workdir": half})
+        landing_page = client.get("/")
+        assert (refused.status_code, landing_page.status_code) == (400, 200)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="the epochs of a run folder are listed once per dashboard process "
+        "(ExperimentStore.epochs_for_workdir; clear_epochs_for_workdir is never "
+        "called). An epoch whose analysis was deleted since stays on offer, "
+        "/api/set_epoch accepts it, and every page then answers Internal Server "
+        "Error. For the same reason an epoch analysed since is not offered.",
+    )
+    def test_an_epoch_whose_analysis_is_gone_is_refused_and_the_one_in_use_stays(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, 2))
+        app = dash_app.create_app(workdir=run)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+        assert client.get("/").status_code == 200
+        shutil.rmtree(os.path.join(run, "analyze.1"))
+        refused = client.post("/api/set_epoch", json={"epoch": 1})
+        landing_page = client.get("/")
+        assert (refused.status_code, landing_page.status_code) == (400, 200)
+
+
+TOKEN = "the-token-of-this-launch"
+
+
+class TestAccessWithTheToken:
+    """Each launch has a token, and without it the dashboard answers nobody: 127.0.0.1
+    is reachable by every user of a shared node, and routes unpickle and write files at
+    paths taken from the request. (A browser's visits: ``TestTheDashboardProcess``.)"""
+
+    @pytest.fixture
+    def guarded(self, plain_run):
+        return dash_app.create_app(workdir=plain_run, access_token=TOKEN)
+
+    @pytest.mark.parametrize(
+        "address, cookie, header, status",
+        [
+            ("/explorer", None, None, 403),
+            ("/api/scatter?x=z0&y=z1", None, None, 403),
+            ("/?token=wrong", None, None, 403),
+            ("/", "wrong", None, 403),
+            ("/", None, "wrong", 403),
+            ("/", TOKEN, None, 200),
+            ("/", None, TOKEN, 200),
+            (f"/api/scatter?x=z0&y=z1&token={TOKEN}", None, None, 200),
+            (f"/explorer?token={TOKEN}", None, None, 302),
+        ],
+    )
+    def test_a_request_is_answered_only_with_the_token(
+        self, guarded, address, cookie, header, status
+    ) -> None:
+        client = guarded.test_client()
+        if cookie:
+            client.set_cookie(guarded.config["DASHBOARD_ACCESS_COOKIE"], cookie)
+        headers = {"X-Cryodrgn-Token": header} if header else {}
+        assert client.get(address, headers=headers).status_code == status
+
+    def test_a_refusal_points_to_the_link_and_loads_nothing(
+        self, guarded, monkeypatch
+    ) -> None:
+        loads = []
+        load = EXPERIMENT_STORE.get_experiment
+        monkeypatch.setattr(
+            EXPERIMENT_STORE,
+            "get_experiment",
+            lambda *a, **k: loads.append(a) or load(*a, **k),
+        )
+        client = guarded.test_client()
+        page = client.get("/explorer").get_data(as_text=True)
+        data = client.get("/api/scatter?x=z0&y=z1").get_json()["error"]
+        assert "access link" in page and "access link" in data
+        assert loads == []
+
+    def test_the_link_is_traded_for_a_cookie_and_an_address_without_the_token(
+        self, guarded
+    ) -> None:
+        client = guarded.test_client()
+        reply = client.get(f"/explorer?token={TOKEN}&x=z0")
+        cookie = reply.headers["Set-Cookie"]
+        assert reply.headers["Location"] == "/explorer?x=z0"
+        assert cookie.startswith(guarded.config["DASHBOARD_ACCESS_COOKIE"] + "=")
+        assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
+        assert client.get("/explorer").status_code == 200
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "/static/css/cryo_dashboard.css",
+            "/static/js/cryo_figure_columns.js",
+            "/static/favicon.png",
+            "/vendor/plotly.min.js",
+        ],
+    )
+    def test_the_files_of_the_package_need_neither_the_token_nor_the_run(
+        self, guarded, monkeypatch, address
+    ) -> None:
+        """Stylesheets and scripts must not wait behind a load, nor start one."""
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("a request for a package file loaded the run")
+
+        monkeypatch.setattr(EXPERIMENT_STORE, "get_experiment", refuse)
+        reply = guarded.test_client().get(address)
+        assert reply.status_code == 200 and len(reply.data) > 0
+        reply.close()
+
+    def test_plotly_comes_from_the_package_not_from_the_internet(self, guarded) -> None:
+        from cryodrgn.dashboard.bundled_plotly import bundled_plotly_js_version
+
+        reply = guarded.test_client().get("/vendor/plotly.min.js")
+        assert "javascript" in reply.content_type
+        assert len(reply.data) > 1_000_000 and b"Plotly" in reply.data
+        assert reply.headers["X-Plotly-Version"] == bundled_plotly_js_version()
+
+    def test_each_dashboard_signs_its_sessions_with_a_key_of_its_own(
+        self, plain_run, monkeypatch
+    ) -> None:
+        """With one fixed key anyone could forge a session, and with it point a
+        dashboard at another folder. ``CRYODRGN_DASHBOARD_SECRET`` names a key."""
+        monkeypatch.delenv("CRYODRGN_DASHBOARD_SECRET", raising=False)
+        keys = {dash_app.create_app(workdir=plain_run).secret_key for _ in range(2)}
+        assert len(keys) == 2
+        monkeypatch.setenv("CRYODRGN_DASHBOARD_SECRET", "chosen")
+        assert dash_app.create_app(workdir=plain_run).secret_key == "chosen"
+
+    @pytest.mark.parametrize(
+        "host, path, link",
         [
             ("127.0.0.1", "/", "http://127.0.0.1:5050/?token=t%2Bu"),
             ("0.0.0.0", "/explorer", "http://127.0.0.1:5050/explorer?token=t%2Bu"),
@@ -1493,1350 +1458,849 @@ class TestAccessToken:
             ("node7", "/a?b=1", "http://node7:5050/a?b=1&token=t%2Bu"),
         ],
     )
-    def test_access_url(self, host: str, path: str, expected: str) -> None:
+    def test_the_link_for_a_host_and_a_page(self, host, path, link) -> None:
         from cryodrgn.dashboard.access import access_url
 
-        assert access_url(host, 5050, path, "t+u") == expected
-
-
-class TestChimeraxAnimation:
-    """Unified ChimeraX rotation GIF helpers (``cryodrgn.dashboard.chimerax_animation``)."""
-
-    @pytest.fixture(autouse=True)
-    def _forget_offscreen_failures(self):
-        """A remembered ``--offscreen`` failure is process-wide: reset it per test."""
-        from cryodrgn.dashboard import chimerax_animation as cx
-
-        def _forget() -> None:
-            cx._OFFSCREEN_UNAVAILABLE.clear()
-            os.environ.pop(cx._OFFSCREEN_UNAVAILABLE_ENV, None)
-
-        _forget()
-        yield
-        _forget()
+        assert access_url(host, 5050, path, "t+u") == link
 
     @pytest.mark.parametrize(
-        "colour, expected",
-        [
-            ("#1f77b4", "#1f77b4"),
-            ("1f77b4", "#1f77b4"),
-            ("ff5500", "#ff5500"),
-            ("#abc", "#abc"),
-            ("cornflowerblue", "cornflowerblue"),
-            ("rgb(31, 119, 180)", "#1f77b4"),
-            ("rgba(31,119,180,0.5)", "#1f77b480"),
-            ("", "cornflowerblue"),
-            ("red; open /etc/passwd", "cornflowerblue"),
-            ("#ff0000; close", "cornflowerblue"),
-            ("rgb(1,2,3); exit", "cornflowerblue"),
-        ],
+        "option, page, named_token",
+        [([], "/", None), (["--pair-grid"], "/pairplot", "bookmarked")],
     )
-    def test_volume_colours_cannot_add_chimerax_commands(
-        self, colour: str, expected: str
+    def test_the_command_prints_one_line_the_link_with_the_servers_token(
+        self, plain_run, monkeypatch, capsys, option, page, named_token
     ) -> None:
-        """Colours come from the request and are written into a ChimeraX script."""
-        from cryodrgn.dashboard.chimerax_animation import chimerax_volume_color_spec
+        """``CRYODRGN_DASHBOARD_TOKEN`` names the token, for a link that can be kept."""
+        import argparse
 
-        assert chimerax_volume_color_spec(colour) == expected
+        from cryodrgn.commands import dashboard as command
 
-    def test_explorer_rotation_gif_frames_default(self) -> None:
-        from cryodrgn.dashboard.chimerax_animation import explorer_rotation_gif_frames
-
-        assert explorer_rotation_gif_frames(8) == 16
-        assert explorer_rotation_gif_frames(1) == 4
-        assert explorer_rotation_gif_frames(32) == 64
-        assert explorer_rotation_gif_frames(100) == 64
-
-    def test_rotation_turn_y_increments_constant_speed(self) -> None:
-        from cryodrgn.dashboard.chimerax_animation import rotation_turn_y_increments
-
-        assert rotation_turn_y_increments(4) == [0.0, 90.0, 90.0, 90.0]
-        assert rotation_turn_y_increments(8) == [0.0] + [45.0] * 7
-        inc = rotation_turn_y_increments(16)
-        assert inc[0] == 0.0
-        assert inc[1:] == pytest.approx([22.5] * 15)
-
-    def test_parallel_jobs_caps_at_eight(self) -> None:
-        from cryodrgn.dashboard.chimerax_animation import (
-            landscape_rotate_parallel_jobs,
-            parallel_jobs,
-        )
-
-        assert parallel_jobs(16, 12) == 8
-        assert parallel_jobs(4, 12) == 4
-        assert landscape_rotate_parallel_jobs(16, 12) == 8
-
-    def test_landscape_rotate_render_strategy_hybrid(self) -> None:
-        from cryodrgn.dashboard.chimerax_animation import (
-            landscape_rotate_render_strategy,
-        )
-
-        assert landscape_rotate_render_strategy(1, 16, 8) == "serial_session"
-        assert landscape_rotate_render_strategy(3, 16, 8) == "parallel_session"
-        assert landscape_rotate_render_strategy(2, 8, 4) == "serial_session"
-
-    def test_landscape_rotate_parallel_jobs_capped_at_eight(self) -> None:
-        from cryodrgn.dashboard.chimerax_animation import (
-            landscape_rotate_parallel_jobs,
-        )
-
-        assert landscape_rotate_parallel_jobs(16, 5) == 5
-        assert landscape_rotate_parallel_jobs(16, 12) == 8
-        assert landscape_rotate_parallel_jobs(4, 12) == 4
-
-    def test_chimerax_animation_meta(self) -> None:
-        from cryodrgn.dashboard.chimerax_animation import chimerax_animation_meta
-
-        meta = chimerax_animation_meta(8)
-        assert meta["chimerax_cpus_effective"] == 8
-        assert meta["chimerax_parallel_volume_cap"] == 8
-
-    def test_rotation_session_cmds_single_exit_incremental_turns(self) -> None:
-        from cryodrgn.dashboard.chimerax_animation import (
-            chimerax_rotation_session_cmds,
-            rotation_turn_y_increments,
-        )
-
-        turns = rotation_turn_y_increments(4)
-        frames = [(f"/tmp/f{i}.png", float(turns[i]), None) for i in range(4)]
-        cmds, matrix_log = chimerax_rotation_session_cmds(
-            "/tmp/x.mrc",
-            frames,
-            100,
-            volume_color="#336699",
-        )
-        assert cmds.count("exit") == 1
-        assert sum(1 for c in cmds if c.startswith("open ")) == 1
-        assert sum(1 for c in cmds if c.startswith("save ")) == 4
-        assert turns[1:] == [90.0, 90.0, 90.0]
-        assert any("turn y 90" in c for c in cmds)
-        assert "surface dust all size 10" in cmds
-        assert "lighting soft" in cmds
-        assert matrix_log is None
-
-    def test_render_rotating_gif_dispatches_to_session(self, monkeypatch) -> None:
-        from cryodrgn.dashboard.chimerax_animation import render_rotating_gif
-
-        called: list[str] = []
-
-        def _fake_session(*_a, **_k):
-            called.append("session")
-            return None
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.chimerax_animation.render_rotating_gif_single_session",
-            _fake_session,
-        )
-        render_rotating_gif("/tmp/x.mrc", "/tmp/out.gif", gif_frames=8, ncpus=4)
-        assert called == ["session"]
-
-    def test_landscape_cycle_reuses_seed_camera_for_batch(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        """Without a pinned camera, later volumes reuse the first view matrix."""
-        from cryodrgn.dashboard.chimerax_animation import (
-            LandscapeStaticView,
-            render_landscape_cycle_static_views,
-        )
-
-        calls: list[dict] = []
-        seed_matrix = "camera 1,0,0,0,0,1,0,0,0,0,1,100"
-
-        def _fake_render(mrc_path, out_png, **kwargs):
-            from PIL import Image
-
-            calls.append(
-                {
-                    "mrc": mrc_path,
-                    "view_matrix_camera": kwargs.get("view_matrix_camera"),
-                    "view_turns": kwargs.get("view_turns"),
-                    "report_view_matrix": kwargs.get("report_view_matrix"),
-                }
-            )
-            Image.new("RGB", (8, 8), color=(200, 200, 255)).save(out_png)
-            return seed_matrix if kwargs.get("report_view_matrix") else None
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.chimerax_animation.render_static_png",
-            _fake_render,
-        )
-        views = [
-            LandscapeStaticView(
-                mrc_path=str(tmp_path / f"v{i}.mrc"),
-                out_png=str(tmp_path / f"v{i}.png"),
-                view_turns=[("y", 15.0)],
-                report_view_matrix=(i == 0),
-            )
-            for i in range(3)
-        ]
-        paths, vm = render_landscape_cycle_static_views(views, chimerax_cpus=2)
-        assert len(paths) == 3
-        assert vm == seed_matrix
-        assert calls[0]["report_view_matrix"] is True
-        assert calls[0]["view_matrix_camera"] is None
-        assert calls[0]["view_turns"] == [("y", 15.0)]
-        for later in calls[1:]:
-            assert later["view_matrix_camera"] == "1,0,0,0,0,1,0,0,0,0,1,100"
-            assert later["view_turns"] is None
-            assert later["report_view_matrix"] is False
-
-    def test_use_chimerax_xvfb_defaults_and_env(self, monkeypatch) -> None:
-        from cryodrgn.dashboard import chimerax_animation as cx
-
-        monkeypatch.delenv("CRYODRGN_CHIMERAX_XVFB", raising=False)
-        monkeypatch.delenv("DISPLAY", raising=False)
-        assert cx.use_chimerax_xvfb() is True
-        monkeypatch.setenv("DISPLAY", ":0")
-        assert cx.use_chimerax_xvfb() is False
-        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
-        assert cx.use_chimerax_xvfb() is True
-        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "0")
-        assert cx.use_chimerax_xvfb() is False
-
-    def test_run_chimerax_cmds_uses_xvfb_when_headless(self, monkeypatch) -> None:
-        from cryodrgn.dashboard import chimerax_animation as cx
-
-        monkeypatch.setenv("CHIMERAX_PATH", "/opt/ChimeraX")
-        monkeypatch.delenv("CRYODRGN_CHIMERAX_XVFB", raising=False)
-        monkeypatch.delenv("DISPLAY", raising=False)
-        monkeypatch.setattr(cx, "_ensure_shared_xvfb_display", lambda: ":91")
-        seen: list[dict] = []
-
-        class _Proc:
-            returncode = 0
-            stdout = "ok"
-            stderr = ""
-
-        def _fake_run(cmd, **kwargs):
-            seen.append({"cmd": cmd, "env": kwargs.get("env")})
-            return _Proc()
-
-        monkeypatch.setattr(cx.subprocess, "run", _fake_run)
-        out, err = cx.run_chimerax_cmds(["open /tmp/a.mrc", "exit"])
-        assert out == "ok" and err == ""
-        assert len(seen) == 1
-        assert "--offscreen" not in seen[0]["cmd"]
-        assert "/opt/ChimeraX" in seen[0]["cmd"]
-        assert seen[0]["env"] is not None
-        assert seen[0]["env"].get("DISPLAY") == ":91"
-
-    def test_run_chimerax_cmds_retries_xvfb_after_opengl_failure(
-        self, monkeypatch
-    ) -> None:
-        from cryodrgn.dashboard import chimerax_animation as cx
-
-        monkeypatch.setenv("CHIMERAX_PATH", "/opt/ChimeraX")
-        monkeypatch.delenv("CRYODRGN_CHIMERAX_XVFB", raising=False)
-        monkeypatch.setenv("DISPLAY", ":99")
-        monkeypatch.setattr(cx, "_ensure_shared_xvfb_display", lambda: ":91")
-        seen: list[dict] = []
-
-        class _Proc:
-            def __init__(self, code: int, err: str):
-                self.returncode = code
-                self.stdout = ""
-                self.stderr = err
-
-        def _fake_run(cmd, **kwargs):
-            seen.append({"cmd": cmd, "env": kwargs.get("env")})
-            if "--offscreen" in cmd:
-                return _Proc(
-                    0,
-                    "LimitationError: Unable to save images because "
-                    "OpenGL rendering is not available",
-                )
-            return _Proc(0, "")
-
-        monkeypatch.setattr(cx.subprocess, "run", _fake_run)
-        cx.run_chimerax_cmds(["save /tmp/x.png", "exit"])
-        assert len(seen) == 2
-        assert "--offscreen" in seen[0]["cmd"]
-        assert "--offscreen" not in seen[1]["cmd"]
-        assert seen[1]["env"] is not None
-        assert seen[1]["env"].get("DISPLAY") == ":91"
-
-    @staticmethod
-    def _fake_chimerax(monkeypatch, *, offscreen_works: bool) -> list[dict]:
-        """Replace the ChimeraX launch; return the list its calls are recorded in."""
-        from cryodrgn.dashboard import chimerax_animation as cx
-
-        monkeypatch.setenv("CHIMERAX_PATH", "/opt/ChimeraX")
-        monkeypatch.delenv("CRYODRGN_CHIMERAX_XVFB", raising=False)
-        monkeypatch.setenv("DISPLAY", ":99")
-        monkeypatch.setattr(cx, "_ensure_shared_xvfb_display", lambda: ":91")
-        seen: list[dict] = []
-
-        class _Proc:
-            def __init__(self, err: str):
-                self.returncode = 0
-                self.stdout = ""
-                self.stderr = err
-
-        def _fake_run(cmd, **kwargs):
-            seen.append({"cmd": cmd, "env": kwargs.get("env")})
-            if "--offscreen" in cmd and not offscreen_works:
-                return _Proc(
-                    "LimitationError: Unable to save images because "
-                    "OpenGL rendering is not available"
-                )
-            return _Proc("")
-
-        monkeypatch.setattr(cx.subprocess, "run", _fake_run)
-        return seen
-
-    def test_offscreen_failure_is_paid_once_per_executable(self, monkeypatch) -> None:
-        """Each failed ``--offscreen`` attempt costs a whole ChimeraX launch."""
-        from cryodrgn.dashboard import chimerax_animation as cx
-
-        seen = self._fake_chimerax(monkeypatch, offscreen_works=False)
-        cx.run_chimerax_cmds(["save /tmp/x.png", "exit"])
-        assert ["--offscreen" in s["cmd"] for s in seen] == [True, False]
-
-        seen.clear()
-        cx.run_chimerax_cmds(["save /tmp/y.png", "exit"])
-        cx.run_chimerax_cmds(["save /tmp/z.png", "exit"])
-        assert ["--offscreen" in s["cmd"] for s in seen] == [False, False]
-        assert all(s["env"].get("DISPLAY") == ":91" for s in seen)
-
-        # Another executable is still tried with --offscreen first.
-        monkeypatch.setenv("CHIMERAX_PATH", "/opt/OtherChimeraX")
-        seen.clear()
-        cx.run_chimerax_cmds(["save /tmp/w.png", "exit"])
-        assert ["--offscreen" in s["cmd"] for s in seen] == [True, False]
-        assert "/opt/OtherChimeraX" in seen[0]["cmd"]
-
-    def test_working_offscreen_mode_keeps_being_used(self, monkeypatch) -> None:
-        from cryodrgn.dashboard import chimerax_animation as cx
-
-        seen = self._fake_chimerax(monkeypatch, offscreen_works=True)
-        cx.run_chimerax_cmds(["save /tmp/x.png", "exit"])
-        cx.run_chimerax_cmds(["save /tmp/y.png", "exit"])
-        assert ["--offscreen" in s["cmd"] for s in seen] == [True, True]
-        assert not cx._OFFSCREEN_UNAVAILABLE
-        assert cx._OFFSCREEN_UNAVAILABLE_ENV not in os.environ
-
-    def test_offscreen_failure_reaches_workers_started_afterwards(
-        self, monkeypatch
-    ) -> None:
-        """Parallel renders run in worker processes, which inherit the environment."""
-        from cryodrgn.dashboard import chimerax_animation as cx
-
-        seen = self._fake_chimerax(monkeypatch, offscreen_works=False)
-        cx.run_chimerax_cmds(["save /tmp/x.png", "exit"])
-        assert os.environ[cx._OFFSCREEN_UNAVAILABLE_ENV] == "/opt/ChimeraX"
-
-        # A process that starts with the variable set has seen no failure itself.
-        cx._OFFSCREEN_UNAVAILABLE.clear()
-        seen.clear()
-        cx.run_chimerax_cmds(["save /tmp/y.png", "exit"])
-        assert ["--offscreen" in s["cmd"] for s in seen] == [False]
-        assert cx._offscreen_known_unavailable("/opt/OtherChimeraX") is False
-
-    def test_forcing_offscreen_overrides_a_remembered_failure(
-        self, monkeypatch
-    ) -> None:
-        """``CRYODRGN_CHIMERAX_XVFB=0`` is the user's explicit choice."""
-        from cryodrgn.dashboard import chimerax_animation as cx
-
-        seen = self._fake_chimerax(monkeypatch, offscreen_works=True)
-        cx._remember_offscreen_unavailable("/opt/ChimeraX")
-        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "0")
-        cx.run_chimerax_cmds(["save /tmp/x.png", "exit"])
-        assert ["--offscreen" in s["cmd"] for s in seen] == [True]
+        if named_token:
+            monkeypatch.setenv("CRYODRGN_DASHBOARD_TOKEN", named_token)
+        else:
+            monkeypatch.delenv("CRYODRGN_DASHBOARD_TOKEN", raising=False)
+        server: dict = {}
+        monkeypatch.setattr(command, "run_server", lambda **kw: server.update(kw))
+        parser = argparse.ArgumentParser()
+        command.add_args(parser)
+        command.main(parser.parse_args([plain_run, "--no-browser", *option]))
+        token = server["access_token"]
+        link = f"cryoDRGN dashboard: http://127.0.0.1:5050{page}?token={token}"
+        assert capsys.readouterr().out.splitlines() == [link]
+        assert token == named_token or (named_token is None and len(token) >= 24)
 
 
-class TestDashboardModules:
-    """Imports, pure helpers, and landscape-full helpers (folded from ``test_dashboard_modules``)."""
-
-    def test_dashboard_import_order_avoids_plots_route_helpers_cycle(self) -> None:
-        """``route_helpers`` must not depend on ``plots`` (historical circular import)."""
-        import cryodrgn.dashboard.route_helpers as rh  # noqa: PLC0415
-
-        assert (
-            rh.normalize_continuous_palette
-            is palette_config.normalize_continuous_palette
-        )
-        import cryodrgn.dashboard.plots as plots  # noqa: PLC0415
-
-        assert plots.scatter_json is not None
-        import cryodrgn.dashboard.landscape_full_3d as lf3  # noqa: PLC0415
-
-        assert (
-            lf3.VOL_LANDSCAPE_3D_PLOT_DF_ROW
-            == column_names.VOL_LANDSCAPE_3D_PLOT_DF_ROW
-        )
+class TestLoadingARun:
+    """What the server reads of a run folder, and when."""
 
     @pytest.mark.parametrize(
-        "raw,expected",
+        "started_on, reason",
         [
-            ("landscape_vol_PC12", "Vol PC12"),
-            ("landscape_vol_cluster", "Vol cluster"),
-            ("landscape_vol_UMAP1", "Vol UMAP1"),
-            ("landscape_vol_umap2", "Vol UMAP2"),
+            ("a folder that is not there", "No analyzed epochs under"),
+            ("a run that was never analysed", "No analyzed epochs under"),
+            ("a folder without analysed runs", "No cryoDRGN analyzed outputs found"),
         ],
     )
-    def test_covariate_display_names(self, raw: str, expected: str) -> None:
-        assert covariate_labels.covariate_display_name(raw) == expected
-
-    def test_landscape_vol_pc_labels_and_display_map_include_variance(self) -> None:
-        evr = np.array([0.453, 0.12], dtype=np.float64)
-        assert covariate_labels.landscape_vol_pc_pretty_label(1, evr) == (
-            "Vol PC1 (45.3%)"
-        )
-        assert covariate_labels.landscape_vol_pc_pretty_label(2, evr) == (
-            "Vol PC2 (12.0%)"
-        )
-        assert covariate_labels.landscape_vol_pc_pretty_label(3, evr) == "Vol PC3"
-
-        display = covariate_labels.covariate_display_map(
-            ["landscape_vol_PC1", "z0"],
-            vol_pc_explained_variance_ratio=np.array([0.1], dtype=np.float64),
-        )
-        assert display["landscape_vol_PC1"] == "Vol PC1 (10.0%)"
-        assert display["z0"] == "z0"
-
-    @pytest.mark.parametrize(
-        "raw,expected,cmap",
-        [
-            (None, "Viridis", "viridis"),
-            ("", "Viridis", "viridis"),
-            ("viridis", "Viridis", "viridis"),
-            ("PLASMA", "Plasma", "plasma"),
-            ("TURBO", "Turbo", "turbo"),
-            ("  Plasma  ", "Plasma", "plasma"),
-            ("not_a_real_palette", "Viridis", "viridis"),
-        ],
-    )
-    def test_continuous_palette_normalization(
-        self, raw: str | None, expected: str, cmap: str
+    def test_the_server_does_not_start_without_an_analysed_run(
+        self, tmp_path, started_on, reason
     ) -> None:
-        assert palette_config.normalize_continuous_palette(raw) == expected
-        assert palette_config.mpl_cmap_for_palette(expected) == cmap
-
-    def test_vol_landscape_plot_df_row_constant_matches_column_names(self) -> None:
-        assert column_names.VOL_LANDSCAPE_3D_PLOT_DF_ROW == "_dashboard_plot_df_row"
-
-    def test_merge_covariate_pkl_1d(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        from cryodrgn.dashboard.covariate_pkl import merge_covariate_pkl
-
-        e = dashboard_experiment
-        n = len(e.plot_df)
-        path = os.path.join(e.workdir, "test_covariate_1d.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump(np.arange(n, dtype=np.float64), fh)
-        cols, discrete = merge_covariate_pkl(e, path)
-        assert cols == ["test_covariate_1d"]
-        assert discrete == []
-        assert "test_covariate_1d" in e.numeric_columns
-        assert e.plot_df["test_covariate_1d"].shape == (n,)
-
-    def test_merge_covariate_pkl_wrong_length(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        from cryodrgn.dashboard.covariate_pkl import merge_covariate_pkl
-
-        e = dashboard_experiment
-        path = os.path.join(e.workdir, "bad_len.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump(np.zeros(3, dtype=np.float64), fh)
-        with pytest.raises(ValueError, match="does not match particle count"):
-            merge_covariate_pkl(e, path)
-
-    def test_merge_covariate_pkl_not_array(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        from cryodrgn.dashboard.covariate_pkl import merge_covariate_pkl
-
-        e = dashboard_experiment
-        path = os.path.join(e.workdir, "not_array.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump({"a": 1}, fh)
-        with pytest.raises(ValueError, match="Expected an array"):
-            merge_covariate_pkl(e, path)
-
-    def test_merge_covariate_pkl_string_labels(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        from cryodrgn.dashboard.covariate_pkl import merge_covariate_pkl
-        from cryodrgn.dashboard.plots_color_covariate import (
-            _lower_color_series_is_discrete,
-        )
-
-        e = dashboard_experiment
-        n = len(e.plot_df)
-        labels = np.array(
-            ["open", "closed"] * (n // 2) + ["open"] * (n % 2), dtype=object
-        )
-        path = os.path.join(e.workdir, "state_labels.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump(labels, fh)
-        cols, discrete = merge_covariate_pkl(e, path)
-        assert cols == ["state_labels"]
-        assert discrete == ["state_labels"]
-        assert "state_labels" in e.color_covariate_columns
-        assert "state_labels" not in e.numeric_columns
-        assert _lower_color_series_is_discrete(e.plot_df["state_labels"])
-
-    def test_merge_covariate_pkl_string_labels_2d(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        from cryodrgn.dashboard.covariate_pkl import merge_covariate_pkl
-
-        e = dashboard_experiment
-        n = len(e.plot_df)
-        arr = np.column_stack(
-            [
-                np.array(["a", "b"] * (n // 2) + ["a"] * (n % 2), dtype=object),
-                np.array(["x", "y"] * (n // 2) + ["x"] * (n % 2), dtype=object),
-            ]
-        )
-        path = os.path.join(e.workdir, "multi_labels.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump(arr, fh)
-        cols, discrete = merge_covariate_pkl(e, path)
-        assert cols == ["multi_labels_0", "multi_labels_1"]
-        assert discrete == cols
-        assert all(c in e.user_covariate_columns for c in cols)
-
-    def test_api_load_covariate_pkl_string_labels(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        e = dashboard_experiment
-        n = len(e.plot_df)
-        path = os.path.join(e.workdir, "api_labels.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump(
-                np.array(["type_a", "type_b"] * (n // 2) + ["type_a"] * (n % 2)), fh
-            )
-        r = flask_client.post("/api/load_covariate_pkl", json={"path": path})
-        assert r.status_code == 200
-        j = r.get_json()
-        assert j["ok"] is True
-        assert j["discrete_columns"] == ["api_labels"]
-        assert "api_labels" in j["color_cols"]
-        r_scatter = flask_client.get(
-            "/api/scatter?x=UMAP1&y=UMAP2&color=api_labels&filter_ui=1"
-        )
-        assert r_scatter.status_code == 200
-
-    def test_api_load_covariate_pkl(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        e = dashboard_experiment
-        n = len(e.plot_df)
-        path = os.path.join(e.workdir, "api_cov.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump(np.linspace(0, 1, n), fh)
-        r = flask_client.post("/api/load_covariate_pkl", json={"path": path})
-        assert r.status_code == 200
-        j = r.get_json()
-        assert j["ok"] is True
-        assert j["primary_column"] == "api_cov"
-        assert "api_cov" in j["numeric_cols"]
-
-    def test_api_load_covariate_pkl_outside_workdir(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        e = dashboard_experiment
-        n = len(e.plot_df)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "outside_cov.pkl")
-            with open(path, "wb") as fh:
-                pickle.dump(np.linspace(0, 1, n), fh)
-            assert not os.path.abspath(path).startswith(
-                os.path.abspath(e.workdir) + os.sep
-            )
-            r = flask_client.post("/api/load_covariate_pkl", json={"path": path})
-            assert r.status_code == 200
-            j = r.get_json()
-            assert j["ok"] is True
-            assert j["primary_column"] == "outside_cov"
-            assert "outside_cov" in j["numeric_cols"]
-
-    def test_api_load_covariate_pkl_bad_format(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        e = dashboard_experiment
-        path = os.path.join(e.workdir, "api_bad.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump([1, 2, 3], fh)
-        r = flask_client.post("/api/load_covariate_pkl", json={"path": path})
-        assert r.status_code == 400
-        assert "error" in r.get_json()
-
-    def test_api_list_server_files_lists_pkl(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        e = dashboard_experiment
-        path = os.path.join(e.workdir, "listed_cov.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump(np.zeros(len(e.plot_df)), fh)
-        r = flask_client.get("/api/list_server_files?kinds=pkl&dir=" + e.workdir)
-        assert r.status_code == 200
-        names = [
-            ent["name"] for ent in r.get_json()["entries"] if ent["type"] == "file"
-        ]
-        assert "listed_cov.pkl" in names
-
-
-class TestDashboardLandscapeHelpers:
-    def test_landscape_full_ready_false_without_outputs(self) -> None:
-        from cryodrgn.dashboard import landscape_full_3d  # noqa: PLC0415
-
-        with tempfile.TemporaryDirectory() as tmp:
-            assert not landscape_full_3d.landscape_full_ready(tmp, 0)
-            assert not landscape_full_3d.landscape_full_3d_ready(tmp, 0)
-
-    def test_landscape_full_numeric_covariates_skip_animation_helper_columns(
-        self,
-    ) -> None:
-        import pandas as pd
-
-        from cryodrgn.dashboard import landscape_full_3d as lf3
-        from cryodrgn.dashboard.column_names import (
-            VOL_LANDSCAPE_3D_PLOT_DF_ROW,
-            VOL_LANDSCAPE_IS_SKETCH_CENTROID,
-            VOL_LANDSCAPE_NEAREST_SKETCH_VOL,
-        )
-
-        df = pd.DataFrame(
-            {
-                "index": [0, 1],
-                "landscape_vol_PC1": [0.0, 1.0],
-                VOL_LANDSCAPE_3D_PLOT_DF_ROW: [10, 11],
-                VOL_LANDSCAPE_NEAREST_SKETCH_VOL: [2, 3],
-            }
-        )
-        cols = lf3.landscape_full_sampled_numeric_covariates(df)
-        assert "landscape_vol_PC1" in cols
-        assert VOL_LANDSCAPE_NEAREST_SKETCH_VOL not in cols
-        assert VOL_LANDSCAPE_IS_SKETCH_CENTROID not in cols
-        assert VOL_LANDSCAPE_3D_PLOT_DF_ROW not in cols
-
-
-class TestDecodePlotlyTypedArrays:
-    """``decode_plotly_value`` matches Plotly 6 binary trace blobs in tests."""
-
-    def test_decode_plotly_value_accepts_string_and_list_shape(self) -> None:
-        import base64
-
-        arr = np.array([[1, 2], [3, 4]], dtype=np.int32)
-        b64 = base64.standard_b64encode(arr.tobytes()).decode("ascii")
-        blob_str = {"dtype": "i4", "bdata": b64, "shape": "2,2"}
-        blob_list = {"dtype": "i4", "bdata": b64, "shape": [2, 2]}
-        assert decode_plotly_value(blob_str) == [[1, 2], [3, 4]]
-        assert decode_plotly_value(blob_list) == [[1, 2], [3, 4]]
-
-
-class TestBundledPlotlyJs:
-    """Plotly.js is served from the installed Python package (not a CDN)."""
-
-    def test_vendor_route_returns_js(self) -> None:
-        from cryodrgn.dashboard.bundled_plotly import bundled_plotly_js_version
-
-        app = dash_app.create_app(workdir=None)
-        with app.test_client() as client:
-            r = client.get("/vendor/plotly.min.js")
-        assert r.status_code == 200
-        assert "javascript" in (r.content_type or "")
-        assert len(r.data) > 1_000_000
-        assert b"Plotly" in r.data
-        assert r.headers.get("X-Plotly-Version") == bundled_plotly_js_version()
-
-    def test_command_builder_page_references_vendor_plotly(self) -> None:
-        app = dash_app.create_app(workdir=None)
-        with app.test_client() as client:
-            r = client.get("/command-builder")
-        assert r.status_code == 200
-        html = r.data.decode("utf-8", errors="replace")
-        assert "cdn.plot.ly" not in html
-        assert "/vendor/plotly.min.js" in html
-
-    @pytest.mark.parametrize("path", ["/explorer", "/latent-3d"])
-    def test_dashboard_pages_reference_vendor_plotly(
-        self, flask_client, path: str
-    ) -> None:
-        r = flask_client.get(path)
-        assert r.status_code == 200
-        html = r.data.decode("utf-8", errors="replace")
-        assert "cdn.plot.ly" not in html
-        assert "/vendor/plotly.min.js" in html
-
-
-class TestDashboardSessionIntegrationFlows:
-    """Multi-step Flask flows spanning session, covariates, and discovery."""
-
-    def test_session_workdir_epoch_roundtrip(self, dashboard_workdir: str) -> None:
-        from cryodrgn.dashboard.context import EXPERIMENT_STORE
-
-        app = dash_app.create_app(workdir=None)
-        app.config["DASHBOARD_DISCOVERED_WORKDIRS"] = [dashboard_workdir]
-        with app.test_client() as client:
-            r = client.post("/api/set_workdir", json={"workdir": dashboard_workdir})
-            assert r.status_code == 200, r.get_json()
-            assert r.get_json()["ok"] is True
-
-            r = client.post("/api/set_epoch", json={"epoch": ANALYZE_EPOCH})
-            assert r.status_code == 200
-            assert r.get_json() == {"ok": True, "epoch": ANALYZE_EPOCH}
-
-            EXPERIMENT_STORE.clear_all()
-            r = client.get("/api/scatter?x=UMAP1&y=UMAP2&color=none")
-            assert r.status_code == 200
-            assert r.get_json()["data"]
-            assert EXPERIMENT_STORE.experiments
-
-    def test_discovery_root_workdir_switching(
-        self, dashboard_workdir: str, tmp_path
-    ) -> None:
-        import shutil
-
-        parent = tmp_path / "experiments"
-        parent.mkdir()
-        run_a = parent / "run_a"
-        run_b = parent / "run_b"
-        shutil.copytree(dashboard_workdir, run_a)
-        shutil.copytree(dashboard_workdir, run_b)
-
-        app = dash_app.create_app(workdir=None, discovery_root=str(parent))
-        discovered = app.config["DASHBOARD_DISCOVERED_WORKDIRS"]
-        assert os.path.abspath(str(run_a)) in discovered
-        assert os.path.abspath(str(run_b)) in discovered
-
-        with app.test_client() as client:
-            r = client.post(
-                "/api/set_workdir", json={"workdir": os.path.abspath(str(run_a))}
-            )
-            assert r.status_code == 200, r.get_json()
-            r_scatter = client.get("/api/scatter?x=z0&y=z1&color=none")
-            assert r_scatter.status_code == 200
-            n_a = len(r_scatter.get_json()["data"][0].get("x") or [])
-
-            r = client.post(
-                "/api/set_workdir", json={"workdir": os.path.abspath(str(run_b))}
-            )
-            assert r.status_code == 200, r.get_json()
-            r_scatter_b = client.get("/api/scatter?x=z0&y=z1&color=none")
-            assert r_scatter_b.status_code == 200
-            n_b = len(r_scatter_b.get_json()["data"][0].get("x") or [])
-            assert n_a == n_b
-            assert n_b > 0
-
-    def test_covariate_filter_save_selection_flow(
-        self, flask_client, dashboard_experiment: DashboardExperiment, tmp_path
-    ) -> None:
-        e = dashboard_experiment
-        n = len(e.plot_df)
-        path = os.path.join(e.workdir, "flow_cov.pkl")
-        with open(path, "wb") as fh:
-            pickle.dump(np.linspace(0, 1, n), fh)
-
-        r = flask_client.post("/api/load_covariate_pkl", json={"path": path})
-        assert r.status_code == 200, r.get_json()
-        assert r.get_json()["primary_column"] == "flow_cov"
-
-        r = flask_client.post(
-            "/api/covariate_threshold_rows",
-            json={"column": "flow_cov", "level": 0.5, "use_max": False},
-        )
-        assert r.status_code == 200, r.get_json()
-        rows = r.get_json()["rows"]
-        assert isinstance(rows, list) and rows
-
-        dest = tmp_path / "sel_out"
-        dest.mkdir()
-        r = flask_client.post(
-            "/api/save_selection",
-            json={
-                "rows": rows[: min(5, len(rows))],
-                "basename": "flow_sel",
-                "sel_dir": str(dest),
+        (tmp_path / "trained").mkdir()
+        (tmp_path / "trained" / "z.1.pkl").write_bytes(b"")
+        how = {
+            "a folder that is not there": {"workdir": str(tmp_path / "missing")},
+            "a run that was never analysed": {"workdir": str(tmp_path / "trained")},
+            "a folder without analysed runs": {
+                "workdir": None,
+                "discovery_root": str(tmp_path),
             },
-        )
-        assert r.status_code == 200, r.get_json()
-        saved = dest / "flow_sel.pkl"
-        assert saved.is_file()
-        with open(saved, "rb") as fh:
-            loaded = pickle.load(fh)
-        assert loaded.size >= 1
+        }
+        with pytest.raises(ValueError, match=reason):
+            dash_app.create_app(**how[started_on])
 
-
-class TestDashboardIndexBrowserSmoke:
-    """Landing page navigation cards."""
-
-    pytestmark = pytest.mark.browser
-
-    def test_landing_cards_nav_and_trajectory_gating(
-        self, playwright_page, dashboard_live_url
+    @pytest.mark.xfail(
+        strict=True,
+        reason="``cryodrgn dashboard <run> --kmeans K`` starts for a K that ``cryodrgn "
+        "analyze`` did not compute, and then answers every page with Internal Server "
+        "Error: 'No k-means results for k=K' reaches the terminal only.",
+    )
+    def test_a_k_means_that_was_not_computed_is_refused_at_the_start(
+        self, plain_run
     ) -> None:
-        from tests.conftest import dashboard_smoke_index
+        with pytest.raises(ValueError, match="No k-means results for k=7"):
+            dash_app.create_app(workdir=plain_run, kmeans=7)
 
-        out = dashboard_smoke_index(playwright_page, dashboard_live_url)
-        assert out["landing_links"] >= 4
-        assert out["mentions_volume_landscapes"]
-        if out["has_trajectory"]:
-            pytest.skip("trajectory card active on this runner (GPU + weights present)")
-        assert out["trajectory_ineligible_note"]
+    def test_tilt_vae_load_skips_parsing_the_star_file(
+        self, dashboard_workdir: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Tilt-series VAE runs infer particle ids from ``z``, not the ``.star``; the
+        landing page of such a run opens without reading it either."""
+        from cryodrgn.dashboard.data import load_experiment
+        from cryodrgn.dataset import TiltSeriesData
+
+        with open(os.path.join(dashboard_workdir, "config.yaml")) as fh:
+            cfg = yaml.safe_load(fh)
+        data_dir = os.path.join(os.path.dirname(__file__), "data")
+        cfg["model_args"]["encode_mode"] = "tilt"
+        cfg["dataset_args"]["particles"] = os.path.join(data_dir, "sta_testing.star")
+        workdir = linked_run(
+            dashboard_workdir,
+            tmp_path / "cryo_out",
+            own={"config.yaml": yaml.safe_dump(cfg)},
+        )
+
+        def _fail_parse(_path: str):
+            raise AssertionError("parse_particle_tilt should not run on dashboard load")
+
+        monkeypatch.setattr(TiltSeriesData, "parse_particle_tilt", _fail_parse)
+        e = load_experiment(str(workdir))
+        np.testing.assert_array_equal(e.all_indices, np.arange(e.z.shape[0]))
+        # With a GPU the page also has to say whether volumes can be decoded, which
+        # asks for the run's images: it has a star file to read, and that is the answer.
+        monkeypatch.setattr(
+            "cryodrgn.dashboard.particle_explorer.torch_cuda_available", lambda: True
+        )
+        landing = dash_app.create_app(workdir=workdir).test_client().get("/")
+        assert landing.status_code == 200
+        cards = re.findall(
+            r'<a class="landing-card landing-card-link" href="([^"]+)"',
+            landing.get_data(as_text=True),
+        )
+        assert "/trajectory" in cards, "the trajectory creator is offered"
+
+    def test_a_run_analysed_without_umap_is_plotted_by_its_other_columns(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        without_umap = {f"analyze.{ANALYZE_EPOCH}/umap.pkl": None}
+        run = linked_run(dashboard_workdir, tmp_path / "run", own=without_umap)
+        client = dash_app.create_app(workdir=run).test_client()
+        umap = client.get("/api/scatter?x=UMAP1&y=UMAP2")
+        latent = figure_in(client.get("/api/scatter?x=z0&y=PC1"))
+        pair = client.post(
+            "/api/pairplot", json={"color_col": "labels", "diagonal_emb": "umap"}
+        )
+        assert (umap.status_code, umap.get_json()["error"]) == (400, "bad axis column")
+        assert len(latent["data"][0]["customdata"]) == 100
+        assert pair.get_json()["error"] == "UMAP is not available for this run."
+
+    def test_a_run_that_fails_to_load_is_tried_again_at_the_next_request(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """A failure must neither be kept as the run nor leave the loading locked."""
+        clusters = f"analyze.{ANALYZE_EPOCH}/kmeans5"
+        run = linked_run(dashboard_workdir, tmp_path / "run", own={clusters: None})
+        app = dash_app.create_app(workdir=run)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+        assert client.get("/").status_code == 500
+        os.symlink(
+            os.path.join(dashboard_workdir, clusters), os.path.join(run, clusters)
+        )
+        assert client.get("/").status_code == 200
+
+    def test_requests_that_arrive_together_load_the_run_once(
+        self, monkeypatch, plain_run
+    ) -> None:
+        """A page sends several requests at once and the server answers them in threads.
+        Each used to read the run from disk and redo its PCA."""
+        loaded = EXPERIMENT_STORE.get_experiment(plain_run, ANALYZE_EPOCH, -1)
+        requests = 8
+        asked = threading.Semaphore(0)
+        loading, finish = threading.Event(), threading.Event()
+        loads: list = []
+
+        def slow_load(workdir, epoch=-1, kmeans=-1):
+            loads.append((workdir, epoch, kmeans))
+            loading.set()
+            finish.wait(timeout=60)
+            return loaded
+
+        monkeypatch.setattr(experiment_store, "load_experiment", slow_load)
+        store = experiment_store.ExperimentStore()
+        got: list = []
+
+        def request() -> None:
+            asked.release()
+            got.append(store.get_experiment("/some/run", 3, -1))
+
+        threads = [threading.Thread(target=request) for _ in range(requests)]
+        for thread in threads:
+            thread.start()
+        # The load ends only once it has begun and every request has been made.
+        assert loading.wait(timeout=60)
+        for _ in range(requests):
+            assert asked.acquire(timeout=60)
+        finish.set()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert loads == [("/some/run", 3, -1)]
+        assert len(got) == requests and all(run is loaded for run in got)
+
+
+_LABELS = np.array(["open", "closed"] * 50, dtype=object)
+# A file of values per particle: its name and content, then the columns the pages gain
+# and which of them are labels rather than numbers.
+COVARIATE_FILES = [
+    ("occupancy.pkl", np.linspace(0.0, 1.0, 100), ["occupancy"], []),
+    (
+        "two scores.pkl",
+        np.linspace(0.0, 1.0, 200).reshape(100, 2),
+        ["two_scores_0", "two_scores_1"],
+        [],
+    ),
+    ("state.pkl", _LABELS, ["state"], ["state"]),
+    (
+        "state pairs.pkl",
+        np.column_stack([_LABELS, _LABELS[::-1]]),
+        ["state_pairs_0", "state_pairs_1"],
+        ["state_pairs_0", "state_pairs_1"],
+    ),
+    ("1st try.pkl", list(range(100)), ["cov_1st_try"], []),
+    ("znorm.pkl", np.linspace(2.0, 3.0, 100), ["znorm_2"], []),
+]
+# A file that does not fit, and the reason given.
+REFUSED_COVARIATE_FILES = [
+    ("short.pkl", np.zeros(3), "Covariate length 3 does not match particle count 100"),
+    ("mapping.pkl", {"a": 1}, "Expected an array"),
+    ("a_number.pkl", 7, "Expected a numpy array"),
+    ("cube.pkl", np.zeros((100, 2, 2)), "must be 1-D"),
+    ("dates.pkl", np.zeros(100, dtype="datetime64[s]"), "numeric or text labels"),
+    ("notes.txt", "one value per line", "Select a .pkl file"),
+    ("missing.pkl", None, "File not found on server"),
+    ("", None, "No file path provided"),
+]
+
+
+@pytest.fixture(scope="class")
+def run_that_gains_columns(dashboard_workdir, tmp_path_factory) -> str:
+    """A run of one class's own: its table of particles gains columns there."""
+    return linked_run(dashboard_workdir, tmp_path_factory.mktemp("columns") / "run")
+
+
+class TestCovariateFiles:
+    """A ``.pkl`` file with a value per particle, read from wherever the user points:
+    it becomes a column that the plots of every page can be coloured by."""
+
+    @pytest.fixture
+    def load(self, run_that_gains_columns, tmp_path):
+        """Write a file (unless it is to be missing) and have the dashboard load it."""
+        client = dash_app.create_app(workdir=run_that_gains_columns).test_client()
+
+        def load(name: str, content):
+            path = str(tmp_path / name) if name else ""
+            if content is not None:
+                write(path, content)
+            return client, client.post("/api/load_covariate_pkl", json={"path": path})
+
+        return load
 
     @pytest.mark.parametrize(
-        "fixture_url,expect_key",
-        [
-            ("dashboard_volumes_eligible_live_url", "has_trajectory"),
-            ("dashboard_landscape_volpca_live_url", "has_landscape_volpca"),
-        ],
-        ids=["trajectory_eligible", "landscape_volpca"],
+        "name, content, columns, labels",
+        COVARIATE_FILES,
+        ids=[row[0] for row in COVARIATE_FILES],
     )
-    def test_landing_feature_cards_when_outputs_present(
-        self, fixture_url: str, expect_key: str, request, playwright_page
+    def test_a_file_becomes_columns_to_colour_by(
+        self, load, name, content, columns, labels
     ) -> None:
-        from tests.conftest import dashboard_smoke_index
+        client, reply = load(name, content)
+        said = reply.get_json()
+        assert reply.status_code == 200, said
+        gained = (said["columns"], said["discrete_columns"], said["primary_column"])
+        assert gained == (columns, labels, columns[0])
+        assert set(columns) <= set(said["color_cols"])
+        assert set(labels) <= set(said["discrete_color_columns"])
+        for column in columns:
+            figure = figure_in(
+                client.get(f"/api/scatter?x=UMAP1&y=UMAP2&color={column}")
+            )
+            legend = figure["layout"]["meta"]["cdrgn_color_legend"]
+            kind = "discrete" if column in labels else "continuous"
+            assert (legend["title"], legend["type"]) == (column, kind)
+            if column in labels:
+                counted = {item["label"]: item["count"] for item in legend["items"]}
+                assert counted == {"closed": 50, "open": 50}
 
-        url = request.getfixturevalue(fixture_url)
-        out = dashboard_smoke_index(playwright_page, url)
-        assert out[expect_key]
+    @pytest.mark.parametrize(
+        "name, content, reason",
+        REFUSED_COVARIATE_FILES,
+        ids=[row[0] or "no path" for row in REFUSED_COVARIATE_FILES],
+    )
+    def test_a_file_that_does_not_fit_the_particles_is_refused_with_the_reason(
+        self, load, name, content, reason
+    ) -> None:
+        _client, reply = load(name, content)
+        assert reply.status_code == 400
+        assert reason in reply.get_json()["error"]
+
+    def test_particles_above_a_level_of_a_loaded_column_are_saved_as_a_selection(
+        self, load, tmp_path
+    ) -> None:
+        values = np.linspace(0.0, 1.0, 100)
+        client, reply = load("score.pkl", values)
+        assert reply.status_code == 200
+
+        level = {"column": "score", "level": 0.5, "use_max": False}
+        above = client.post("/api/covariate_threshold_rows", json=level).get_json()
+        rows = above["rows"]
+        assert rows == np.flatnonzero(values >= 0.5).tolist()
+
+        chosen = {"rows": rows[:5], "basename": "high", "sel_dir": str(tmp_path)}
+        saved = client.post("/api/save_selection", json=chosen).get_json()
+        file = str(tmp_path / "high.pkl")
+        assert saved == {"ok": True, "path": file, "n_selected": 5}
+        with open(file, "rb") as fh:
+            assert pickle.load(fh).tolist() == rows[:5]
 
 
-# ---------------------------------------------------------------------------
-# Plotly 5/6 array compatibility (headless JS module tests)
-# ---------------------------------------------------------------------------
+class TestServerFileBrowser:
+    """``/api/list_server_files``: the folders and files the file dialogs list."""
+
+    @pytest.mark.parametrize(
+        "kinds, files",
+        [
+            ("", ["notes.txt"]),
+            ("kinds=pkl&", ["labels.pkl"]),
+            ("kinds=pkl,txt&", ["labels.pkl", "notes.txt"]),
+            ("kinds=png&", ["notes.txt"]),
+        ],
+    )
+    def test_a_folder_lists_its_folders_and_the_kinds_of_file_asked_for(
+        self, client, tmp_path, kinds, files
+    ) -> None:
+        for name in ("notes.txt", "labels.pkl", "figure.png"):
+            (tmp_path / name).write_bytes(b"")
+        (tmp_path / "older").mkdir()
+        said = client.get(f"/api/list_server_files?{kinds}dir={tmp_path}").get_json()
+        listed = [{"name": name, "type": "file"} for name in files]
+        assert said == {
+            "ok": True,
+            "dir": str(tmp_path),
+            "parent": str(tmp_path.parent),
+            "entries": [*listed, {"name": "older", "type": "dir"}],
+        }
+
+    def test_it_opens_in_the_analysis_folder_of_the_epoch_shown(
+        self, client, plain_run
+    ) -> None:
+        said = client.get("/api/list_server_files").get_json()
+        assert said["dir"] == os.path.join(plain_run, f"analyze.{ANALYZE_EPOCH}")
+        assert said["parent"] == plain_run
+        assert {"name": "kmeans5", "type": "dir"} in said["entries"]
 
 
-def plotly_binary(values, dtype: str = "f8", *, with_shape: bool = False) -> dict:
-    """Build the ``{dtype, bdata[, shape]}`` payload Plotly 6 emits for numpy arrays."""
-    arr = np.asarray(values, dtype=dtype)
-    payload = {
-        "dtype": dtype,
-        "bdata": base64.b64encode(arr.tobytes()).decode("ascii"),
-    }
-    if with_shape and arr.ndim > 1:
-        payload["shape"] = ", ".join(str(d) for d in arr.shape)
-    return payload
+@pytest.fixture(scope="class")
+def landscape_client(dashboard_workdir, tmp_path_factory):
+    """Asks a dashboard on a run with every output of ``analyze_landscape_full``."""
+    run = linked_run(dashboard_workdir, tmp_path_factory.mktemp("landscape") / "run")
+    full = _dashboard_write_minimal_landscape_full(run)
+    variance = types.SimpleNamespace(explained_variance_ratio_=[0.453, 0.12])
+    os.makedirs(os.path.join(full, "full_clustering"))
+    clusters = os.path.join(full, "full_clustering", "cluster_labels.pkl")
+    write(os.path.join(os.path.dirname(full), "vol_pca_obj.pkl"), variance)
+    write(os.path.join(full, "umap_vol_pca.pkl"), embedding(0, 0))
+    write(clusters, np.arange(100) % 4)
+    with dash_app.create_app(workdir=run).test_client() as client:
+        yield client
+
+
+class TestVolumeLandscapeColumnNames:
+    """The columns that ``analyze_landscape_full`` adds, by the names a user reads on
+    the axes and legends of the 3-D volume landscape."""
+
+    def test_the_page_of_the_landscape_opens_for_such_a_run(
+        self, landscape_client
+    ) -> None:
+        reply = landscape_client.get("/landscape-full-3d")
+        assert reply.status_code == 200
+        assert "Double-click a point to add or remove" in reply.get_data(as_text=True)
+
+    def test_the_axes_give_the_share_of_variance_where_it_is_known(
+        self, landscape_client
+    ) -> None:
+        figure = figure_in(landscape_client.get("/api/scatter3d_z_landscape_full"))
+        scene = figure["layout"]["scene"]
+        titles = [scene[axis]["title"]["text"] for axis in ("xaxis", "yaxis", "zaxis")]
+        assert titles == ["Vol PC1 (45.3%)", "Vol PC2 (12.0%)", "Vol PC3"]
+
+    @pytest.mark.parametrize(
+        "column, name",
+        [
+            ("landscape_vol_PC2", "Vol PC2 (12.0%)"),
+            ("landscape_vol_PC4", "Vol PC4"),
+            ("landscape_vol_UMAP1", "Vol UMAP1"),
+            ("landscape_vol_cluster", "Vol cluster"),
+            ("labels", "k-means labels"),
+            ("znorm", "znorm"),
+        ],
+    )
+    def test_a_colour_legend_is_headed_by_the_name_of_its_column(
+        self, landscape_client, column, name
+    ) -> None:
+        figure = figure_in(
+            landscape_client.get(f"/api/scatter3d_z_landscape_full?color={column}")
+        )
+        assert figure["layout"]["meta"]["cdrgn_color_legend"]["title"] == name
+
+
+@pytest.fixture
+def temp_dir_of_its_own(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """An empty system temp directory in which no dashboard has made its root yet.
+
+    The root this test process already holds is only forgotten for the duration of the
+    test, not deleted: other dashboard modules keep folders inside it.
+    """
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp))
+    monkeypatch.setattr(tempdirs, "_root", None)
+    monkeypatch.setattr(tempdirs, "_root_pid", None)
+    return tmp
+
+
+class TestTemporaryFolders:
+    """Decoded volumes are written under one folder per dashboard process. It goes when
+    the process ends; what a killed dashboard leaves is removed when the next one
+    starts. (Processes that end are in ``TestTheDashboardProcess``.)"""
+
+    def test_the_folders_of_a_process_share_one_root_that_only_it_removes(
+        self, temp_dir_of_its_own, monkeypatch
+    ) -> None:
+        made = [
+            tempdirs.make_tempdir("cryodrgn_explorer_mrc_"),
+            tempdirs.make_tempdir("cryodrgn_trajectory_mrc_"),
+        ]
+        root = tempdirs.session_root()
+        assert os.listdir(temp_dir_of_its_own) == [os.path.basename(root)]
+        assert sorted(os.listdir(root)) == sorted(os.path.basename(f) for f in made)
+        named = tempdirs._ROOT_RE.match(os.path.basename(root)).groupdict()
+        assert named == {"host": tempdirs._host_tag(), "pid": str(os.getpid())}
+
+        # A forked worker inherits the root, and leaves it to the process that made it.
+        with monkeypatch.context() as as_a_forked_worker:
+            as_a_forked_worker.setattr(tempdirs, "_root_pid", os.getpid() + 1)
+            tempdirs.remove_session_root()
+        assert os.path.isdir(made[0])
+
+        tempdirs.remove_session_root()
+        assert os.listdir(temp_dir_of_its_own) == []
+
+        # A new root is made when one is needed again, also after someone deleted it.
+        again = tempdirs.session_root()
+        shutil.rmtree(again)
+        assert os.path.isdir(tempdirs.make_tempdir("cryodrgn_explorer_mrc_"))
+        assert tempdirs.session_root() not in (root, again)
+
+    def test_a_starting_dashboard_removes_what_dead_ones_left_and_nothing_else(
+        self, temp_dir_of_its_own, monkeypatch
+    ) -> None:
+        tmp, host, day = temp_dir_of_its_own, tempdirs._host_tag(), 24 * 3600.0
+        dead, alive = pid_of_a_finished_process(), os.getpid()
+
+        def folder(name: str, age_s: float = 0.0, file_age_s=None) -> str:
+            """A folder with one file in it, last changed ``age_s`` seconds ago."""
+            (tmp / name).mkdir()
+            (tmp / name / "vol_000.mrc").write_bytes(b"volume")
+            file_time = time.time() - (age_s if file_age_s is None else file_age_s)
+            os.utime(tmp / name / "vol_000.mrc", (file_time, file_time))
+            os.utime(tmp / name, (time.time() - age_s,) * 2)
+            return name
+
+        removed = [
+            # The root of a dashboard that no longer runs, on this machine.
+            folder(f"cryodrgn_dashboard_{host}_{dead}_k3x9"),
+            # Volume folders of earlier releases, once nothing in them is recent.
+            folder("cryodrgn_explorer_mrc_old", 2 * day),
+            folder("cryodrgn_trajectory_mrc_old", 2 * day),
+        ]
+        kept = [
+            # A dashboard that still runs (this process).
+            folder(f"cryodrgn_dashboard_{host}_{alive}_k3x9"),
+            # The same process number on another machine that shares the directory.
+            folder(f"cryodrgn_dashboard_another-node_{dead}_k3x9"),
+            # Volume folders of earlier releases that may still be in use.
+            folder("cryodrgn_explorer_mrc_recent", 3600.0),
+            folder("cryodrgn_explorer_mrc_busy", 2 * day, file_age_s=60.0),
+            # Not the dashboard's.
+            folder("cryodrgn_smoke_cache", 30 * day),
+            folder("some_other_tool", 30 * day),
+            # Named like a root, but a file.
+            os.path.basename(
+                write(tmp / f"cryodrgn_dashboard_{host}_{dead}_x", "text")
+            ),
+        ]
+
+        # Another user's dashboard touches none of them, nor does a missing directory.
+        with monkeypatch.context() as as_another_user:
+            uid = os.getuid()
+            as_another_user.setattr(tempdirs.os, "getuid", lambda: uid + 1)
+            assert tempdirs.sweep_stale_tempdirs() == []
+        assert tempdirs.sweep_stale_tempdirs(str(tmp / "missing")) == []
+        assert sorted(os.listdir(tmp)) == sorted(removed + kept)
+
+        swept = tempdirs.sweep_stale_tempdirs()
+        assert sorted(swept) == sorted(str(tmp / name) for name in removed)
+        assert sorted(os.listdir(tmp)) == sorted(kept)
+        assert tempdirs.sweep_stale_tempdirs() == []
+
+
+# ===========================================================================
+# Tables: computations of the shared script modules, run in a blank page
+# ===========================================================================
+
+
+def plotly_packed(values, dtype: str = "f8", shape=None) -> dict:
+    """An array as Plotly 6 sends it: ``{dtype, bdata[, shape]}``."""
+    data = base64.b64encode(np.asarray(values, dtype=dtype).tobytes()).decode()
+    return {"dtype": dtype, "bdata": data, **({"shape": shape} if shape else {})}
 
 
 @pytest.mark.jsunit
-class TestPlotlyArrayUtils:
-    """``plotly_array_utils.js`` — the Plotly 5 → 6 typed-array compatibility layer.
+class TestPackedPlotlyArrays:
+    """``plotly_array_utils.js`` reads the arrays of a figure. Plotly 6 packs them as
+    base64 bytes, for which ``Array.isArray`` and ``.length`` give the wrong answer: a
+    length read as 0 once cut an image cache of 5,000 down to a single chunk."""
 
-    Plotly 6 binary-encodes numpy-backed traces, so ``Array.isArray`` and ``.length``
-    silently return the wrong answer. One consequence was a user-entered image cache
-    size of 5000 being clamped to a single chunk because a trace length read as 0.
-    """
+    TABLE = np.array([[7.0, 101.0], [8.0, 202.0], [9.0, 303.0]])
 
     @pytest.fixture(autouse=True)
     def _load(self, dashboard_js):
         self.js = dashboard_js.load("plotly_array_utils.js")
 
-    def test_length_of_plain_list_matches_python(self):
-        n = self.js.evaluate(
-            "(a) => window.CryoPlotlyArrays.length(a)", [1.0, 2.0, 3.0]
-        )
-        assert n == 3
-
-    def test_length_of_binary_array_without_shape_decodes_payload(self):
-        payload = plotly_binary(np.arange(37.0))
-        n = self.js.evaluate("(a) => window.CryoPlotlyArrays.length(a)", payload)
-        assert n == 37
-
-    @pytest.mark.parametrize("as_string", [True, False])
-    def test_length_of_2d_binary_array_is_row_count(self, as_string):
-        payload = plotly_binary(np.arange(20.0).reshape(10, 2), with_shape=True)
-        if not as_string:
-            payload["shape"] = [10, 2]
-        n = self.js.evaluate("(a) => window.CryoPlotlyArrays.length(a)", payload)
-        assert n == 10, "2-D customdata must report rows, not total elements"
-
-    def test_length_of_typed_array_matches_element_count(self):
-        n = self.js.evaluate(
-            "() => window.CryoPlotlyArrays.length(new Float64Array([1, 2, 3, 4]))"
-        )
-        assert n == 4
-
-    def test_length_of_string_is_zero_so_labels_are_never_treated_as_traces(self):
-        assert self.js.evaluate("() => window.CryoPlotlyArrays.length('UMAP1')") == 0
-
-    def test_is_array_accepts_binary_payload_and_rejects_string(self):
-        got = self.js.evaluate(
-            """(a) => ({
-              binary: window.CryoPlotlyArrays.isArray(a),
-              string: window.CryoPlotlyArrays.isArray('nope'),
-              plain: window.CryoPlotlyArrays.isArray([1, 2])
-            })""",
-            plotly_binary([1.0, 2.0, 3.0]),
-        )
-        assert got == {"binary": True, "string": False, "plain": True}
-
-    @pytest.mark.parametrize("dtype", ["f8", "f4", "i4", "i2", "u1"])
-    def test_value_at_decodes_every_dtype_the_server_emits(self, dtype):
-        payload = plotly_binary([10, 20, 30], dtype=dtype)
-        got = self.js.evaluate(
-            "(a) => [0, 1, 2].map(i => window.CryoPlotlyArrays.valueAt(a, i))", payload
-        )
-        assert got == [10, 20, 30]
-
-    def test_row_at_returns_customdata_columns_for_binary_matrix(self):
-        """``snapshotRowsFromPoints`` reads ``customdata[1]`` as the plot row."""
-        payload = plotly_binary(
-            np.array([[7.0, 101.0], [8.0, 202.0], [9.0, 303.0]]), with_shape=True
-        )
-        got = self.js.evaluate("(a) => window.CryoPlotlyArrays.rowAt(a, 1)", payload)
-        assert got == [8.0, 202.0]
-
-    def test_slice_of_binary_array_round_trips_to_plain_numbers(self):
-        payload = plotly_binary([1.5, 2.5, 3.5])
-        got = self.js.evaluate("(a) => window.CryoPlotlyArrays.slice(a)", payload)
-        assert got == [1.5, 2.5, 3.5]
-
-    def test_length_agrees_between_encodings_of_the_same_data(self):
-        """The cache-size regression: binary and plain encodings must not disagree."""
-        values = list(np.arange(5000.0))
-        got = self.js.evaluate(
-            """(p) => ({
-              plain: window.CryoPlotlyArrays.length(p.plain),
-              binary: window.CryoPlotlyArrays.length(p.binary)
-            })""",
-            {"plain": values, "binary": plotly_binary(values)},
-        )
-        assert got["plain"] == got["binary"] == 5000
-
-
-# Shared JS helper: build a TrajectoryVolumeState from a compact per-slot spec.
-# ``vtk`` gives a real ``volume_b64`` blob; ``marker`` is the bare ``{decoded: true}``
-# cache bookkeeping entry; ``img`` attaches a ChimeraX PNG; ``stale`` invalidates.
-
-
-# ---------------------------------------------------------------------------
-# Headless browser WebGL capability
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def webgl_report(dashboard_js_page) -> dict:
-    return dashboard_webgl_report(dashboard_js_page)
-
-
-def _describe(report: dict) -> str:
-    return (
-        f"renderer={report.get('renderer')!r} "
-        f"unmasked={report.get('unmaskedRenderer')!r} "
-        f"version={report.get('version')!r} "
-        f"pixel={report.get('pixel')} "
-        f"error={report.get('error')!r}"
+    @pytest.mark.parametrize(
+        "dtype, count",
+        [(d, 4) for d in ("f8", "<f8", "f4", "i4", "u4", "i2", "u2", "i1", "u1", "i8")]
+        + [("f8", 5000)],
     )
-
-
-@pytest.mark.browser
-@pytest.mark.webgl
-class TestHeadlessWebglCapability:
-    def test_a_webgl_context_can_be_created(self, webgl_report):
-        if not webgl_report["webgl1"]:
-            skip_or_fail_without_webgl(
-                f"headless Chromium provided no WebGL context ({_describe(webgl_report)})"
-            )
-        assert webgl_report["webgl1"]
-
-    def test_webgl2_is_available_for_the_volume_raycaster(self, webgl_report):
-        if not webgl_report["webgl2"]:
-            skip_or_fail_without_webgl(
-                f"no WebGL2 context; VTK raycast tests cannot run "
-                f"({_describe(webgl_report)})"
-            )
-        assert webgl_report["webgl2"]
-
-    def test_webgl_actually_rasterises_a_frame(self, webgl_report):
-        """A context that never draws is worse than none: it skips silently."""
-        if not webgl_report["webgl1"]:
-            skip_or_fail_without_webgl(
-                f"no WebGL context to rasterise with ({_describe(webgl_report)})"
-            )
-        assert webgl_report["rasterised"], (
-            "cleared a canvas to opaque green and read a different pixel back; "
-            f"the GL stack is present but not drawing: {_describe(webgl_report)}"
+    def test_a_packed_column_reads_as_the_numbers_that_were_packed(
+        self, dtype, count
+    ) -> None:
+        values = (np.arange(count) % 100 + 10).astype(dtype)
+        read = self.js.evaluate(
+            """(a) => {
+              var P = window.CryoPlotlyArrays;
+              return {
+                is_array: P.isArray(a), length: P.length(a), values: P.slice(a),
+                last: P.valueAt(a, P.length(a) - 1), beyond: P.valueAt(a, P.length(a))
+              };
+            }""",
+            plotly_packed(values, dtype),
         )
+        assert read == {
+            "is_array": True,
+            "length": count,
+            "values": values.tolist(),
+            "last": values[-1],
+            "beyond": None,
+        }
 
-    def test_renderer_identifies_itself(self, webgl_report):
-        if not webgl_report["webgl1"]:
-            skip_or_fail_without_webgl(
-                f"no WebGL context to query ({_describe(webgl_report)})"
-            )
-        assert webgl_report["renderer"], "WebGL reported an empty RENDERER string"
-
-    @pytest.mark.skipif(
-        not webgl_is_required(),
-        reason=f"{WEBGL_REQUIRED_ENV} not set; software fallback is acceptable locally",
+    @pytest.mark.parametrize(
+        "rows, shape", [(3, "3, 2"), (3, "3,2"), (3, [3, 2]), (12, "12, 2")]
     )
-    def test_software_fallback_is_a_known_rasteriser(self, webgl_report):
-        """On a GPU-less runner the renderer should be SwiftShader, not a stub.
-
-        A blocklisted or stubbed renderer still creates contexts but behaves
-        inconsistently, which is how a browser tier turns into silent skips.
-        """
-        name = (
-            f"{webgl_report.get('unmaskedRenderer') or webgl_report.get('renderer')}"
-        ).lower()
-        known = ("swiftshader", "llvmpipe", "angle", "mesa", "metal", "apple", "nvidia")
-        assert any(k in name for k in known), (
-            f"unrecognised WebGL renderer {name!r}; expected SwiftShader or a real GPU "
-            f"({_describe(webgl_report)})"
+    def test_a_packed_table_reads_row_by_row(self, rows, shape) -> None:
+        """The rows of ``customdata``: particle index, table row. A shape may arrive as
+        text, and its numbers are decimal: twelve rows are twelve."""
+        table = np.arange(2.0 * rows).reshape(rows, 2) + 7
+        read = self.js.evaluate(
+            """([a, n]) => {
+              var P = window.CryoPlotlyArrays;
+              return {
+                length: P.length(a), cell: P.rowValue(a, n - 1, 1),
+                rows: Array.from({length: n}, function (_, i) { return P.rowAt(a, i); })
+              };
+            }""",
+            [plotly_packed(table, shape=shape), rows],
         )
-
-
-@pytest.mark.browser
-@pytest.mark.webgl
-class TestDashboardPagesKeepWebgl:
-    """Pages must not cost the document its WebGL support.
-
-    Loading ``/trajectory`` segfaults Chromium's GPU process under SwiftShader
-    (``GPU process exited unexpectedly: exit_code=139``). Chromium then refuses every
-    further context in that document, so the VTK raycaster never starts and every VTK
-    assertion skips. The crash needs no interaction: loading the page and waiting is
-    enough.
-
-    The core dumps put the faulting instruction inside the ``/memfd:swiftshader_jit``
-    mapping, so this is SwiftShader crashing in its own JIT-compiled shader code
-    rather than anything the dashboard controls. It does not happen on ``/explorer``
-    or ``/latent-3d``, which draw comparable Plotly WebGL canvases, and it survives
-    ``--disable-gpu-compositing``, ``--disable-accelerated-2d-canvas``,
-    ``--use-angle=swiftshader``, ``--disable-gpu-rasterization``, a smaller viewport,
-    and the full Chromium build in new headless mode. A GPU-backed runner, or a
-    Chromium carrying a SwiftShader fix, is what would restore VTK coverage.
-
-    Marked ``xfail`` rather than skipped so it reports XPASS the moment that happens.
-    """
-
-    @staticmethod
-    def _webgl_alive_after_load(page, base_url: str, path: str) -> bool:
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            dashboard_page_webgl_alive,
-        )
-
-        page.goto(
-            f"{base_url.rstrip('/')}{path}",
-            wait_until="domcontentloaded",
-            timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-        )
-        page.wait_for_timeout(4000)
-        return dashboard_page_webgl_alive(page)
-
-    @pytest.mark.parametrize("path", ["/explorer", "/latent-3d"])
-    def test_plotly_pages_keep_webgl_alive(
-        self, playwright_page, dashboard_live_url, path
-    ):
-        assert self._webgl_alive_after_load(playwright_page, dashboard_live_url, path)
+        assert read == {"length": rows, "cell": table[-1, 1], "rows": table.tolist()}
 
     @pytest.mark.xfail(
-        reason="SwiftShader GPU process segfaults on the trajectory page, "
-        "disabling WebGL for the document and blocking all VTK coverage",
-        strict=False,
+        strict=True,
+        reason="CryoPlotlyArrays.rowAt gives [202] for row 3 of a packed table of 3 "
+        "rows of 2: past the last row it falls back to reading the bytes as one "
+        "column. No page asks for such a row today.",
     )
-    def test_trajectory_page_keeps_webgl_alive(
-        self, playwright_page, dashboard_volumes_eligible_live_url
-    ):
-        assert self._webgl_alive_after_load(
-            playwright_page, dashboard_volumes_eligible_live_url, "/trajectory"
+    def test_a_packed_table_has_no_row_beyond_its_last(self) -> None:
+        read = self.js.evaluate(
+            "(a) => window.CryoPlotlyArrays.rowAt(a, 3)",
+            plotly_packed(self.TABLE, shape="3, 2"),
         )
-
-
-@pytest.mark.browser
-@pytest.mark.webgl
-class TestBrowserTierIsRunning:
-    """Guard against the browser tier quietly disappearing from CI."""
-
-    @pytest.mark.skipif(
-        not webgl_is_required(),
-        reason=f"{WEBGL_REQUIRED_ENV} not set; browser tier is optional locally",
-    )
-    def test_chromium_launched_and_can_run_javascript(self, dashboard_js_page):
-        assert dashboard_js_page.evaluate("() => 6 * 7") == 42
-
-
-# ---------------------------------------------------------------------------
-# Command-builder-only mode workflow
-# ---------------------------------------------------------------------------
-
-
-class TestCommandBuilderOnlyModeWorkflow:
-    """With no workdir the app must still serve the builder and refuse the rest."""
-
-    @pytest.fixture
-    def builder_client(self):
-        app = dash_app.create_app(workdir=None)
-        with app.test_client() as client:
-            yield client
-
-    def test_command_builder_is_served_without_an_experiment(self, builder_client):
-        r = builder_client.get("/command-builder")
-        assert r.status_code == 200
-        assert "cmd-type" in r.get_data(as_text=True)
-
-    @pytest.mark.parametrize("path", ["/explorer", "/pairplot", "/trajectory"])
-    def test_experiment_pages_redirect_home_instead_of_erroring(
-        self, builder_client, path
-    ):
-        r = builder_client.get(path)
-        assert r.status_code in (302, 303), f"{path} returned {r.status_code}"
-        assert r.headers["Location"].endswith("/")
-
-    def test_landing_page_still_renders(self, builder_client):
-        r = builder_client.get("/")
-        assert r.status_code == 200
+        assert read == []
 
 
 @pytest.mark.jsunit
-class TestColourLegendPrimitives:
-    """``cryo_cc_legend_primitives.js`` — the numbers and swatches the legend shows.
-
-    Threshold captions, quantile positions, and hex normalisation feed both the
-    colour panel and the plot markers, so a rounding or parsing change silently
-    desynchronises the legend from the points it claims to describe.
-    """
+class TestLegendNumbersAndColours:
+    """``cryo_cc_legend_primitives.js``: the numbers a colour legend prints, and the
+    colours of its swatches, which must be those of the points they stand for."""
 
     @pytest.fixture(autouse=True)
     def _load(self, dashboard_js):
         self.js = dashboard_js.load("cryo_cc_legend_primitives.js")
 
     @pytest.mark.parametrize(
-        "value,expected",
+        "expression, result",
         [
-            (1.23456, "1.235"),
-            (0.0, "0"),
-            (-2.5, "-2.5"),
-            (12345.0, "1.235e+4"),
-            (0.00001, "1.000e-5"),
+            # A level in a caption: three decimals, or powers of ten when far from 1.
+            ("P.formatThresholdValue(1.23456)", "1.235"),
+            ("P.formatThresholdValue(0)", "0"),
+            ("P.formatThresholdValue(-2.5)", "-2.5"),
+            ("P.formatThresholdValue(12345)", "1.235e+4"),
+            ("P.formatThresholdValue(0.00001)", "1.000e-5"),
+            ("[NaN, Infinity, null, 'x'].map(P.formatThresholdValue)", [""] * 4),
+            # A range, whichever handle was dragged past the other.
+            ("P.rangeInequalityPhrase(1, 5, 'znorm')", "1 <= znorm <= 5"),
+            ("P.rangeInequalityPhrase(5, 1, 'znorm')", "1 <= znorm <= 5"),
+            # Quantiles of sorted values, between samples where needed.
+            (
+                "[0, 0.25, 0.5, 1].map(function (q) {"
+                " return P.quantileSorted([0, 1, 2, 3, 4], q); })",
+                [0, 1, 2, 4],
+            ),
+            ("P.quantileSorted([0, 10], 0.25)", 2.5),
+            ("String(P.quantileSorted([], 0.5))", "NaN"),
+            # A swatch colour typed by the user: six hex digits, or not a colour.
+            (
+                "['#AABBCC', 'AABBCC', '  #aabbcc ', '#abc', 'not a colour', null]"
+                ".map(P.normalizeDiscreteLegendHex)",
+                ["#aabbcc", "#aabbcc", "#aabbcc", "", "", ""],
+            ),
+            # A marker colour to its channels and back, byte for byte.
+            ("P.parseMarkerHexRgb('#1d4ed8')", {"r": 29, "g": 78, "b": 216}),
+            ("P.parseMarkerHexRgb('#abc')", {"r": 170, "g": 187, "b": 204}),
+            (
+                "['1d4ed8', '', 'rgb(1,2,3)', '#12'].map(P.parseMarkerHexRgb)",
+                [None] * 4,
+            ),
+            ("P.rgbToHex6(29, 78, 216)", "#1d4ed8"),
+            ("P.rgbToHex6(300, -5, 12.6)", "#ff000d"),
         ],
     )
-    def test_threshold_values_are_formatted_for_the_caption(self, value, expected):
+    def test_what_a_legend_shows(self, expression, result) -> None:
         got = self.js.evaluate(
-            "(v) => window.CryoCcLegendPrimitives.formatThresholdValue(v)", value
+            f"() => {{ var P = window.CryoCcLegendPrimitives; return {expression}; }}"
         )
-        assert got == expected
-
-    def test_non_numeric_thresholds_render_as_empty_rather_than_nan(self):
-        got = self.js.evaluate(
-            """() => [NaN, Infinity, null, "x"].map(
-                 v => window.CryoCcLegendPrimitives.formatThresholdValue(v)
-               )"""
-        )
-        assert got == ["", "", "", ""]
-
-    def test_range_phrase_orders_its_bounds(self):
-        """The panel passes the two handles in whichever order they were dragged."""
-        got = self.js.evaluate(
-            """() => [
-                 window.CryoCcLegendPrimitives.rangeInequalityPhrase(1, 5, "znorm"),
-                 window.CryoCcLegendPrimitives.rangeInequalityPhrase(5, 1, "znorm")
-               ]"""
-        )
-        assert got[0] == got[1] == "1 <= znorm <= 5"
-
-    @pytest.mark.parametrize(
-        "q,expected", [(0.0, 0.0), (0.5, 2.0), (1.0, 4.0), (0.25, 1.0)]
-    )
-    def test_quantiles_interpolate_between_sorted_samples(self, q, expected):
-        got = self.js.evaluate(
-            "(q) => window.CryoCcLegendPrimitives.quantileSorted([0, 1, 2, 3, 4], q)", q
-        )
-        assert got == pytest.approx(expected)
-
-    def test_quantile_of_an_empty_sample_is_not_a_number(self):
-        got = self.js.evaluate(
-            "() => Number.isNaN(window.CryoCcLegendPrimitives.quantileSorted([], 0.5))"
-        )
-        assert got is True
-
-    @pytest.mark.parametrize(
-        "raw,expected",
-        [
-            ("#AABBCC", "#aabbcc"),
-            ("AABBCC", "#aabbcc"),
-            ("  #aabbcc ", "#aabbcc"),
-            ("#abc", ""),
-            ("not a colour", ""),
-            (None, ""),
-        ],
-    )
-    def test_discrete_swatch_hex_is_normalised_or_rejected(self, raw, expected):
-        got = self.js.evaluate(
-            "(h) => window.CryoCcLegendPrimitives.normalizeDiscreteLegendHex(h)", raw
-        )
-        assert got == expected
-
-    def test_marker_hex_round_trips_through_rgb(self):
-        """Legend swatches and Plotly marker colours must agree byte for byte."""
-        got = self.js.evaluate(
-            """() => {
-              var P = window.CryoCcLegendPrimitives;
-              var rgb = P.parseMarkerHexRgb('#1d4ed8');
-              return { rgb: rgb, back: P.rgbToHex6(rgb.r, rgb.g, rgb.b) };
-            }"""
-        )
-        assert got["rgb"] == {"r": 29, "g": 78, "b": 216}
-        assert got["back"] == "#1d4ed8"
-
-    def test_short_hex_is_expanded_the_way_css_does(self):
-        got = self.js.evaluate(
-            "() => window.CryoCcLegendPrimitives.parseMarkerHexRgb('#abc')"
-        )
-        assert got == {"r": 170, "g": 187, "b": 204}
-
-    def test_colours_without_a_hash_are_refused(self):
-        got = self.js.evaluate(
-            """() => ['1d4ed8', '', 'rgb(1,2,3)'].map(
-                 h => window.CryoCcLegendPrimitives.parseMarkerHexRgb(h)
-               )"""
-        )
-        assert got == [None, None, None]
+        assert got == result
 
 
 @pytest.mark.jsunit
-class TestVolume3dUtils:
-    """``volume_3d_utils.js`` — volume decoding and the isosurface slider mapping."""
+class TestVolumeNumbers:
+    """``volume_3d_utils.js``: the density level a position of the level slider stands
+    for, and the volume as the 3-D preview receives it."""
 
     @pytest.fixture(autouse=True)
     def _load(self, dashboard_js):
         self.js = dashboard_js.load("volume_3d_utils.js")
 
-    def test_decoded_volume_matches_the_bytes_the_server_sent(self):
-        """This is the wire format ``volume_array_b64`` produces for the raycaster."""
-        vol = np.arange(27, dtype=np.float32).reshape(3, 3, 3)
-        payload = base64.standard_b64encode(vol.tobytes()).decode("ascii")
+    @pytest.mark.parametrize(
+        "position, low, high, level, position_of_that_level",
+        [
+            (0, 0, 10, 0, 0),
+            (25, 0, 10, 2.5, 25),
+            (50, -1, 1, 0, 50),
+            (100, 0, 10, 10, 100),
+            (150, 0, 10, 10, 100),
+            (-5, 0, 10, 0, 0),
+            (40, 3, 3, 3, 0),
+        ],
+    )
+    def test_a_slider_position_is_a_density_level_and_back(
+        self, position, low, high, level, position_of_that_level
+    ) -> None:
         got = self.js.evaluate(
-            """(p) => {
-              var out = window.CryoVolume3dUtils.decodeFloat32Volume(p.b64, p.d);
-              return { length: out.length, first: out[0], last: out[out.length - 1] };
-            }""",
-            {"b64": payload, "d": 3},
-        )
-        assert got["length"] == 27
-        assert got["first"] == 0.0
-        assert got["last"] == 26.0
-
-    def test_iso_slider_position_round_trips_to_a_data_value(self):
-        got = self.js.evaluate(
-            """() => {
+            """([position, low, high]) => {
               var U = window.CryoVolume3dUtils;
-              var out = [];
-              [0, 25, 50, 75, 100].forEach(function (pos) {
-                var v = U.isoSliderToDataValue(pos, 0, 10);
-                out.push([pos, Math.round(U.isoDataValueToSlider(v, 0, 10))]);
-              });
-              return out;
-            }"""
-        )
-        assert got == [[0, 0], [25, 25], [50, 50], [75, 75], [100, 100]]
-
-    def test_box_average_downsampling_halves_each_dimension(self):
-        vol = np.ones((4, 4, 4), dtype=np.float32)
-        payload = base64.standard_b64encode(vol.tobytes()).decode("ascii")
-        got = self.js.evaluate(
-            """(p) => {
-              var U = window.CryoVolume3dUtils;
-              var vals = U.decodeFloat32Volume(p.b64, 4);
-              var out = U.downsampleVolumeBoxAverage(vals, 4, 2);
-              return { length: out.length, allOnes: Array.prototype.every.call(
-                out, function (v) { return Math.abs(v - 1) < 1e-6; }) };
+              var level = U.isoSliderToDataValue(position, low, high);
+              return [level, U.isoDataValueToSlider(level, low, high)];
             }""",
-            {"b64": payload},
+            [position, low, high],
         )
-        assert got["length"] == 8, "a 4³ volume must box-average down to 2³"
-        assert got["allOnes"] is True, "averaging a constant volume must preserve it"
+        assert got == pytest.approx([level, position_of_that_level])
+
+    def test_a_volume_arrives_as_sent_and_is_halved_by_averaging(self) -> None:
+        volume = np.arange(64, dtype=np.float32).reshape(4, 4, 4)
+        got = self.js.evaluate(
+            """(sent) => {
+              var U = window.CryoVolume3dUtils;
+              var volume = U.decodeFloat32Volume(sent, 4);
+              return {
+                received: Array.from(volume),
+                halved: Array.from(U.downsampleVolumeBoxAverage(volume, 4, 2))
+              };
+            }""",
+            base64.standard_b64encode(volume.tobytes()).decode("ascii"),
+        )
+        blocks = volume.reshape(2, 2, 2, 2, 2, 2).mean(axis=(1, 3, 5))
+        assert got == {
+            "received": volume.ravel().tolist(),
+            "halved": blocks.ravel().tolist(),
+        }
 
 
 @pytest.mark.jsunit
-class TestTrajectoryRenderingHeap:
-    """``trajectory_rendering_heap.js`` — the LRU that avoids re-rendering frames.
-
-    Frames leaving the live slider are parked here so returning to the same volume
-    and view skips a ChimeraX round-trip. Serving a stale frame, or evicting one that
-    is still valid, both show up as wrong images on the slider.
-    """
+class TestRenderedFrameCache:
+    """``trajectory_rendering_heap.js`` keeps the ChimeraX pictures that left the volume
+    slider, so that going back to a volume needs no new render. It has a budget in
+    bytes; here two pictures fit and a third does not."""
 
     @pytest.fixture(autouse=True)
     def _load(self, dashboard_js):
-        self.js = dashboard_js.load("trajectory_rendering_heap.js")
-
-    def test_a_stored_frame_comes_back_unchanged(self):
-        got = self.js.evaluate(
-            """() => {
-              var h = new window.CryoTrajectoryRenderingHeap({});
-              var stored = h.put('vol1|viewA', 'QUJD');
-              return { stored: stored, has: h.has('vol1|viewA'),
-                       value: h.get('vol1|viewA'), size: h.size() };
+        self.js = dashboard_js.load("trajectory_rendering_heap.js").define(
+            """function picturesKept(steps) {
+              var cache = new window.CryoTrajectoryRenderingHeap({ maxBytes: 1 });
+              var picture = new Array(500 * 1024).join('A');
+              var stored = [];
+              steps.split(', ').forEach(function (step) {
+                var key = step.split(' ').pop(), what = step.slice(0, -key.length - 1);
+                if (what === 'store') cache.put(key, picture);
+                var tooLarge = picture + picture + picture;
+                if (what === 'store too large a') cache.put(key, tooLarge);
+                if (/^store/.test(what) && stored.indexOf(key) < 0) stored.push(key);
+                if (what === 'show') cache.get(key);
+                if (what === 'show any of volume') cache.getForVolume(key);
+                if (what === 'drop') cache.remove(key);
+                if (what === 'drop all of volume') cache.removeForVolume(key);
+              });
+              return stored.filter(function (key) { return cache.has(key); }).join(' ');
             }"""
         )
-        assert got == {"stored": True, "has": True, "value": "QUJD", "size": 1}
 
-    def test_data_url_prefixes_are_stripped_before_storing(self):
-        """Callers pass either a bare payload or a full data URL; one key, one value."""
+    @pytest.mark.parametrize(
+        "steps, kept",
+        [
+            ("store a, store b, store c", "b c"),
+            ("store a, store b, show a, store c", "a c"),
+            ("store a, store b, store a, store c", "a c"),
+            ("store a, store b, drop a, store c", "b c"),
+            ("store a, store b, store too large a c", "a b"),
+            (
+                "store cx|1|x|2, store cx|2|x|2, show any of volume 1, store cx|3|x|2",
+                "cx|1|x|2 cx|3|x|2",
+            ),
+            (
+                "store cx|1|x|2, store cx|1|y|2, drop all of volume 1, "
+                "store cx|2|x|2, store cx|3|x|2",
+                "cx|2|x|2 cx|3|x|2",
+            ),
+        ],
+        ids=[
+            "the oldest goes first",
+            "a picture shown again is the newest",
+            "so is one stored again",
+            "a dropped one frees its room",
+            "one too large evicts nothing",
+            "any view of a volume counts as showing it",
+            "the views of a volume are dropped together",
+        ],
+    )
+    def test_the_pictures_used_longest_ago_make_room(self, steps, kept) -> None:
+        assert self.js.evaluate("(steps) => picturesKept(steps)", steps) == kept
+
+    def test_a_picture_comes_back_as_stored_whether_sent_bare_or_as_a_data_url(
+        self,
+    ) -> None:
         got = self.js.evaluate(
             """() => {
-              var h = new window.CryoTrajectoryRenderingHeap({});
-              h.put('k', 'data:image/png;base64,QUJD');
-              return h.get('k');
+              var cache = new window.CryoTrajectoryRenderingHeap({});
+              var refused = [cache.put('', 'QUJD'), cache.put('empty', '')];
+              cache.put('bare', 'QUJD');
+              cache.put('url', 'data:image/png;base64,QUJD');
+              var held = [cache.size(), cache.usedBytes() > 0];
+              var back = [cache.get('bare'), cache.get('url'), cache.get('other')];
+              cache.clear();
+              return {
+                refused: refused, held: held, back: back,
+                after_clearing: [cache.size(), cache.usedBytes()]
+              };
             }"""
         )
-        assert got == "QUJD"
+        assert got == {
+            "refused": [False, False],
+            "held": [2, True],
+            "back": ["QUJD", "QUJD", None],
+            "after_clearing": [0, 0],
+        }
 
-    def test_empty_keys_and_frames_are_refused(self):
-        got = self.js.evaluate(
-            """() => {
-              var h = new window.CryoTrajectoryRenderingHeap({});
-              return [h.put('', 'QUJD'), h.put('k', ''), h.size()];
-            }"""
-        )
-        assert got == [False, False, 0]
 
-    def test_a_frame_larger_than_the_whole_budget_is_not_stored(self):
-        got = self.js.evaluate(
-            """() => {
-              var h = new window.CryoTrajectoryRenderingHeap({ maxBytes: 1 });
-              var big = new Array(4 * 1024 * 1024).join('A');
-              return { stored: h.put('k', big), size: h.size() };
-            }"""
-        )
-        assert got == {"stored": False, "size": 0}
+# ===========================================================================
+# The browser the journeys run in
+# ===========================================================================
 
-    def test_the_least_recently_used_frame_is_evicted_first(self):
-        got = self.js.evaluate(
-            """() => {
-              var h = new window.CryoTrajectoryRenderingHeap({ maxBytes: 1 });
-              var chunk = new Array(500 * 1024).join('A');  // ~366 KB decoded
-              h.put('a', chunk);
-              h.put('b', chunk);
-              h.get('a');            // 'a' is now the most recently used
-              h.put('c', chunk);     // budget forces one eviction
-              return { a: h.has('a'), b: h.has('b'), c: h.has('c') };
-            }"""
-        )
-        assert got["c"] is True
-        assert got["a"] is True, "the recently read frame must survive"
-        assert got["b"] is False, "the least recently used frame should have gone"
 
-    def test_used_bytes_track_what_is_stored(self):
-        got = self.js.evaluate(
-            """() => {
-              var h = new window.CryoTrajectoryRenderingHeap({});
-              var before = h.usedBytes();
-              h.put('k', 'QUJDRA==');
-              var after = h.usedBytes();
-              h.remove('k');
-              return { before: before, after: after, cleared: h.usedBytes() };
-            }"""
-        )
-        assert got["before"] == 0
-        assert got["after"] > 0
-        assert got["cleared"] == 0
+@pytest.mark.browser
+@pytest.mark.webgl
+class TestHeadlessWebglCapability:
+    """Journeys that need a 3-D scene skip without WebGL, and all of them skip without a
+    browser: a suite that passes while it checks nothing. Where
+    ``CRYODRGN_REQUIRE_WEBGL`` is set, as in CI, a browser that is missing or does not
+    draw fails here instead."""
 
-    def test_clearing_drops_every_frame(self):
-        got = self.js.evaluate(
-            """() => {
-              var h = new window.CryoTrajectoryRenderingHeap({});
-              h.put('a', 'QUJD');
-              h.put('b', 'QUJD');
-              h.clear();
-              return { size: h.size(), used: h.usedBytes() };
-            }"""
-        )
-        assert got == {"size": 0, "used": 0}
+    def test_the_browser_runs_scripts_and_draws_with_webgl(self, request) -> None:
+        try:
+            browser = request.getfixturevalue("playwright_isolated_browser")
+        except pytest.skip.Exception as no_browser:
+            if webgl_is_required():
+                pytest.fail(f"there is no browser to run the journeys in: {no_browser}")
+            raise
+        page = browser.new_page()
+        assert page.evaluate("() => 6 * 7") == 42
+        found = dashboard_webgl_report(page)
+        page.close()
+        renderer = found["unmaskedRenderer"] or found["renderer"]
+        if not found["webgl1"]:
+            skip_or_fail_without_webgl(f"the browser gives no WebGL context: {found}")
+        if not found["webgl2"]:
+            skip_or_fail_without_webgl(
+                f"no WebGL 2, which the volume raycaster needs: {found}"
+            )
+        # A context that never draws is worse than none: nothing skips, nothing shows.
+        assert (
+            found["rasterised"] and renderer
+        ), f"a canvas cleared to green read back as another colour: {found}"
+        if webgl_is_required():
+            # A renderer that is a stub still gives contexts, and behaves erratically.
+            known = "swiftshader llvmpipe angle mesa metal apple nvidia".split()
+            assert any(name in renderer.lower() for name in known), found
+
+
+@pytest.mark.browser
+@pytest.mark.webgl
+class TestDashboardPagesKeepWebgl:
+    """A page must not cost its document the WebGL it started with. Each page is opened
+    in a browser process of its own: with the software renderer, what a browser still
+    draws depends on the pages it has shown before."""
+
+    @pytest.fixture
+    def own_browser(self, playwright_instance):
+        browser = _launch_playwright_chromium(playwright_instance)
+        yield WatchedBrowser(browser)
+        browser.close()
+
+    @pytest.mark.parametrize(
+        "address, plot, server",
+        [
+            ("/explorer", "scatter", "dashboard_live_url"),
+            ("/latent-3d", "latent3d", "dashboard_live_url"),
+            pytest.param(
+                "/trajectory",
+                "scatter",
+                "dashboard_volumes_eligible_live_url",
+                marks=pytest.mark.xfail(
+                    strict=False,
+                    reason="with the software renderer (SwiftShader) the trajectory "
+                    "creator crashes the browser's GPU process, in SwiftShader's own "
+                    "compiled shader code; the document then gets no WebGL context "
+                    "and every check of the VTK volume viewer skips. It does not "
+                    "happen on a GPU (CRYODRGN_TEST_BROWSER_ARGS), where this passes.",
+                ),
+            ),
+        ],
+    )
+    def test_a_page_leaves_the_document_its_webgl(
+        self, request, own_browser, address, plot, server
+    ) -> None:
+        context = own_browser.new_context(viewport=VIEWPORT)
+        try:
+            page = DashboardPage(context.new_page(), request.getfixturevalue(server))
+            playwright_route_volume_viewer_render_stub(page.page)
+            page.plot_id = plot
+            page.open(address)
+            assert dashboard_page_webgl_alive(page.page)
+        finally:
+            context.close()

@@ -1,367 +1,554 @@
-"""Pair plot interface tests."""
+"""The pair plot: every pair of latent dimensions in one grid, drawn by the server as a PNG.
+
+The journeys run on a private copy of the fixture run (they save files and load covariates
+into it) and compare the grid on screen with the grid the server renders for the controls
+on screen. What the server draws into a grid is pinned by the tables at the end.
+"""
 
 from __future__ import annotations
 
-import json
 import os
-import re
+import uuid
+from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import pytest
 
-from cryodrgn.dashboard.data import DashboardExperiment
-from cryodrgn.dashboard.plots import (
-    _continuous_series_stats,
-    pair_grid_figure_aspect_ratio,
-    pair_grid_margin_fractions_for_js,
+from cryodrgn import utils
+from cryodrgn.dashboard import plots_pair_grid
+from cryodrgn.dashboard.experiment_store import EXPERIMENT_STORE
+from cryodrgn.dashboard.plots_pair_grid import (
+    _add_points_image,
+    _composite_points,
+    _marker_footprint,
+    _panel_pixels,
     pair_grid_png,
     pair_grid_skeleton_placeholder_layout,
 )
-from cryodrgn.dashboard.plots_color_covariate import covariate_row_filter_key
+from cryodrgn.dashboard.route_helpers import discrete_color_columns_for_exp
+from tests.dashboard_browser_support import HeldReplies
+from tests.dashboard_pages.pairplot import PairPlotPage, png_digest
 
 pytestmark = pytest.mark.dashboard
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-class TestDashboardPairPlot:
-    """``pair_grid_png`` rendering via both the Flask route and direct import."""
+
+@pytest.fixture
+def pair(browser_page, dashboard_plain_live_url) -> PairPlotPage:
+    """The pair plot of the private run, open and drawn, on a page of its own."""
+    return PairPlotPage(browser_page, dashboard_plain_live_url).open()
+
+
+@pytest.fixture
+def private_run(dashboard_workdir_plain_copy):
+    """The run as the journeys' server holds it, with the covariates loaded so far."""
+    folder, store = dashboard_workdir_plain_copy, EXPERIMENT_STORE
+    return store.get_experiment(folder, max(store.epochs_for_workdir(folder)), -1)
+
+
+def colour_menu(run) -> list[str]:
+    """What the page offers as colours: the latent dimensions are the grid's own axes."""
+    latent = {f"z{i}" for i in range(run.z.shape[1])}
+    return [column for column in run.color_covariate_columns if column not in latent]
+
+
+@pytest.fixture
+def analysis_folder(private_run) -> Path:
+    """Where the private run keeps its analysis: saved grids go there."""
+    return Path(private_run.workdir) / f"analyze.{private_run.epoch}"
+
+
+@pytest.fixture
+def covariates(analysis_folder, private_run) -> dict[str, str]:
+    """Three files a user might offer as covariates, named for this test alone."""
+    particles = len(private_run.plot_df)
+    tag = uuid.uuid4().hex[:6]
+    files = {
+        "depth": np.linspace(0.0, 1.0, particles),
+        "too_short": np.arange(3.0),
+        "groups": np.array([f"g{i % 12:02d}" for i in range(particles)], dtype=object),
+    }
+    for name, values in files.items():
+        utils.save_pkl(values, str(analysis_folder / f"{name}_{tag}.pkl"))
+    return {name: f"{name}_{tag}" for name in files}
+
+
+# ---------------------------------------------------------------------------
+# Journeys
+# ---------------------------------------------------------------------------
+
+
+class TestPairPlotChoices:
+    """A user changes what the grid shows, one control at a time."""
+
+    def test_every_choice_redraws_the_grid_as_the_server_draws_it(
+        self, pair, private_run
+    ):
+        steps = [
+            pair.state(),
+            pair.after(pair.choose_upper, "hex"),
+            pair.after(pair.choose_colour, "znorm"),
+            pair.after(pair.choose_palette, "Oranges"),
+            pair.after(pair.choose_diagonal, "pc"),
+        ]
+        shown = [(s["colour"], s["diagonal"], s["upper"], s["palette"]) for s in steps]
+        assert shown == [
+            ("labels", "umap", "scatter", "Viridis"),
+            ("labels", "umap", "hex", "Viridis"),
+            ("znorm", "umap", "hex", "Viridis"),
+            ("znorm", "umap", "hex", "Oranges"),
+            ("znorm", "pc", "hex", "Oranges"),
+        ]
+        assert [s["legend"] for s in steps] == ["discrete"] * 2 + ["continuous"] * 3
+        assert [s["image"] for s in steps] == [pair.server_image(s) for s in steps]
+        assert len({s["image"] for s in steps}) == len(
+            steps
+        ), "a choice changed nothing"
+        sizes = private_run.plot_df["labels"].value_counts().sort_index()
+        assert [c["count"] for c in steps[0]["categories"]] == [
+            f"{n} pts" for n in sizes
+        ]
+        assert steps[0]["colours"] == ["none", *colour_menu(private_run)]
+
+        nothing = pair.after(pair.choose_colour, "none")
+        assert (nothing["image"], nothing["status"], nothing["legend"]) == (
+            None,
+            "Pick a color covariate.",
+            "heading only",
+        )
+
+    def test_legend_switches_keep_and_drop_categories_in_every_panel(
+        self, pair, browser_problems
+    ):
+        browser_problems.allow(r"HTTP 400 POST /api/pairplot")  # nothing left to draw
+        keys = [category["key"] for category in pair.state()["categories"]]
+        steps = {
+            "all": pair.state(),
+            "one off": pair.after(pair.toggle_category, keys[1]),
+            "one alone": pair.after(pair.keep_only_category, keys[2]),
+            "none": pair.after(pair.toggle_category, keys[2]),
+            "another alone": pair.after(pair.keep_only_category, keys[0]),
+            "all but that one": pair.after(pair.invert_categories),
+            "all again": pair.after(pair.toggle_category, keys[0]),
+            "one in red": pair.after(pair.recolour_category, keys[0], "#ff0000"),
+        }
+        switched_on = {
+            step: [
+                category["key"] for category in state["categories"] if category["on"]
+            ]
+            for step, state in steps.items()
+        }
+        assert switched_on == {
+            "all": keys,
+            "one off": keys[:1] + keys[2:],
+            "one alone": [keys[2]],
+            "none": [],
+            "another alone": [keys[0]],
+            "all but that one": keys[1:],
+            "all again": keys,
+            "one in red": keys,
+        }
+        nothing = steps.pop("none")  # refused: the grid stays, and the page says why
+        assert (nothing["image"], nothing["status"]) == (
+            steps["one alone"]["image"],
+            "No particles match the current colour covariate filter.",
+        )
+        red = {"discrete_label_colors": {keys[0]: "#ff0000"}}
+        assert {step: state["image"] for step, state in steps.items()} == {
+            step: pair.server_image(state, **(red if step == "one in red" else {}))
+            for step, state in steps.items()
+        }
+        assert steps["all again"]["image"] == steps["all"]["image"]
+        assert len({state["image"] for state in steps.values()}) == len(steps) - 1
+        assert {state["status"] for state in steps.values()} == {""}
+
+    def test_a_click_or_a_drag_on_the_histogram_keeps_a_range_of_values(self, pair):
+        """``kept`` is what the legend says is kept; the filter is what the page asked
+        the server to draw with."""
+        pair.choose_colour("znorm")
+        steps = {
+            "all": pair.state(),
+            "above the value clicked": pair.after(pair.click_histogram, 0.5),
+            "below it": pair.after(pair.tick_histogram_box, True),
+            "above it again": pair.after(pair.tick_histogram_box, False),
+            "between two values": pair.after(pair.drag_histogram, 0.3, 0.6),
+            # the box now reads "Invert range selection"
+            "outside them": pair.after(pair.tick_histogram_box, True),
+        }
+        # one request for a grid per step after the first
+        filters = dict(
+            zip(steps, [None] + [a["color_filter"] for a in pair.asked[-5:]])
+        )
+        level = filters["below it"]["level"]
+        low, high = (
+            filters["between two values"][k] for k in ("range_min", "range_max")
+        )
+        between = {"kind": "range", "range_min": low, "range_max": high}
+
+        def said(value: float) -> str:
+            return f"{round(value, 3):g}"
+
+        assert {
+            step: (state["kept"], filters[step]) for step, state in steps.items()
+        } == {
+            "all": ("", None),
+            "above the value clicked": (
+                f"Threshold: ≥ {said(level)}",
+                {"kind": "threshold", "level": level, "use_max": False},
+            ),
+            "below it": (
+                f"Threshold: ≤ {said(level)}",
+                {"kind": "threshold", "level": level, "use_max": True},
+            ),
+            "above it again": (
+                f"Threshold: ≥ {said(level)}",
+                {"kind": "threshold", "level": level, "use_max": False},
+            ),
+            "between two values": (
+                f"Range: {said(low)} <= znorm <= {said(high)}",
+                {**between, "invert_range": False},
+            ),
+            "outside them": (
+                f"Outside {said(low)} <= znorm <= {said(high)}",
+                {**between, "invert_range": True},
+            ),
+        }
+        legend = pair.server_reply("/api/covariate_legend_context", {"column": "znorm"})
+        assert min(legend["values"]) < low < level < high < max(legend["values"])
+        assert {step: state["image"] for step, state in steps.items()} == {
+            step: pair.server_image(state, color_filter=filters[step])
+            for step, state in steps.items()
+        }
+        assert (
+            steps["above it again"]["image"]
+            == steps["above the value clicked"]["image"]
+        )
+        assert len({state["image"] for state in steps.values()}) == len(steps) - 1
+
+
+class TestPairPlotFiles:
+    """A user saves the grid, and loads a covariate from a file on the server."""
+
+    def test_save_writes_the_grid_on_screen_under_the_name_typed(
+        self, pair, analysis_folder
+    ):
+        pair.choose_upper("hex")
+        asked = pair.save_png("my grid")
+        saved = pair.state()
+        written = analysis_folder / "my grid.png"
+        files = sorted(os.listdir(analysis_folder))
+        cancelled = pair.save_png(None)
+        pair.choose_colour("none")
+        unasked = pair.save_png("never written")
+        assert (asked, cancelled, unasked) == (
+            f"PNG filename (saved under: {analysis_folder})",
+            asked,
+            "",
+        )
+        assert saved["status"] == f"Saved PNG to {written}"
+        assert png_digest(written.read_bytes()) == saved["image"]
+        assert sorted(os.listdir(analysis_folder)) == files
+        assert pair.state()["status"] == "Pick a color covariate before saving."
+
+    def test_a_covariate_file_becomes_the_colour_of_the_grid(
+        self, pair, analysis_folder, covariates, browser_problems
+    ):
+        browser_problems.allow(r"HTTP 400 POST /api/load_covariate_pkl")
+        before = pair.state()
+        pair.open_covariate_dialog()
+        listed = pair.state()["file_dialog"]
+        pair.close_dialog()
+        closed = pair.state()["file_dialog"]
+        pair.open_covariate_dialog()
+        pair.go_up()
+        above = pair.state()["file_dialog"]["folder"]
+        pair.open_folder(analysis_folder.name)
+        pair.pick_file(f"{covariates['too_short']}.pkl")
+        refused = pair.state()
+        pair.pick_file(f"{covariates['depth']}.pkl")
+        loaded = pair.state()
+        pair.choose_colour("labels")
+        pair.choose_colour(covariates["depth"])
+        chosen_again = pair.state()
+        mismatch = (
+            "Covariate length 3 does not match particle count 100 (plot_df row count)."
+        )
+        assert (listed["folder"], closed, above) == (
+            str(analysis_folder),
+            None,
+            str(analysis_folder.parent),
+        )
+        assert {f"{name}.pkl" for name in covariates.values()} <= set(listed["entries"])
+        assert (refused["file_dialog"]["says"], refused["status"]) == (
+            mismatch,
+            mismatch,
+        )
+        assert (refused["colour"], refused["image"]) == (
+            before["colour"],
+            before["image"],
+        )
+        assert (loaded["file_dialog"], loaded["colour"], loaded["legend"]) == (
+            None,
+            covariates["depth"],
+            "continuous",
+        )
+        assert loaded["colours"] == before["colours"] + [covariates["depth"]]
+        assert loaded["image"] == pair.server_image(loaded) != before["image"]
+        assert chosen_again == loaded
+
+
+class TestPairPlotRepliesOutOfOrder:
+    """A reply for settings the user has left behind must not reach the screen."""
+
+    def test_going_back_to_the_grid_on_screen_drops_the_request_in_flight(self, pair):
+        """Hex, then straight back to Scatter: the hex grid used to land under the Scatter
+        button, because going back to the grid on screen sent no request."""
+        before = pair.state()
+        with HeldReplies(pair.page, "**/api/pairplot") as held:
+            pair.choose_upper("hex", wait=False)
+            held.wait_for(1)
+            pair.choose_upper("scatter", wait=False)
+            held.release()
+            pair.wait_at_rest()
+        assert pair.state() == before
+
+    def test_the_last_of_two_choices_is_drawn_when_its_reply_comes_first(self, pair):
+        with HeldReplies(pair.page, "**/api/pairplot") as held:
+            pair.choose_upper("hex", wait=False)
+            held.wait_for(1)
+            pair.choose_diagonal("pc", wait=False)
+            held.wait_for(2)
+            held.release(1)
+            pair.wait_for_grid()
+            held.release(0)
+            pair.wait_at_rest()
+        state = pair.state()
+        assert (state["upper"], state["diagonal"]) == ("hex", "pc")
+        assert state["image"] == pair.server_image(state)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="the legend takes whichever reply comes last: k-means labels, then znorm "
+        "before the labels' legend has arrived, leaves the labels' switches beside a grid "
+        "coloured by znorm (the trajectory creator drops such a reply)",
+    )
+    def test_a_late_legend_for_the_previous_colour_is_not_shown(self, pair):
+        pair.choose_colour("UMAP1")
+        with HeldReplies(
+            pair.page,
+            "**/api/covariate_legend_context",
+            lambda request: '"labels"' in (request.post_data or ""),
+        ) as held:
+            pair.choose_colour("labels", wait=False)
+            held.wait_for(1)
+            pair.choose_colour("znorm")
+            held.release()
+            pair.wait_at_rest()
+        state = pair.state()
+        assert (state["colour"], state["legend"]) == ("znorm", "continuous")
+        assert state["image"] == pair.server_image({**state, "categories": []})
+
+
+class TestPairPlotLegendLayout:
+    """The legend beside the grid is as tall as the screen allows."""
+
+    def test_a_discrete_legend_lines_up_with_the_menu_and_shows_every_category(
+        self, pair, covariates
+    ):
+        """Five k-means classes, then twelve groups from a file: more than the legend's
+        first height holds, so it grows until all are on screen."""
+        five = pair.legend_box()
+        pair.open_covariate_dialog()
+        pair.pick_file(f"{covariates['groups']}.pkl")
+        twelve = pair.legend_box()
+        assert five["page_scrolled"] == 0
+        assert abs(five["top"] - five["menu_top"]) <= 2
+        assert abs(five["gap_below"] - five["menu_top"]) <= 2
+        assert [
+            (box["cells"], box["cells_outside"], box["cells_scroll"])
+            for box in (five, twelve)
+        ] == [(5, 0, False), (12, 0, False)]
+
+    def test_a_continuous_legend_fills_the_screen_above_its_controls(self, pair):
+        pair.choose_colour("znorm")
+        box = pair.legend_box()
+        assert abs(box["top"] - box["row_top"]) <= 2
+        assert box["menu_top"] - box["top"] > 24
+        assert box["gap_below"] <= 16
+        assert box["histogram_height"] > 160
+        assert 0 <= box["histogram_to_controls"] <= 24
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="opening the palette menu takes room from the histogram, which keeps its "
+        "height and is drawn over the menu: the first six palettes (Viridis to "
+        "Greens), 'Use as maximum' and the menu's own title cannot be clicked",
+    )
+    def test_the_open_palette_menu_is_not_covered_by_the_histogram(self, pair):
+        pair.choose_colour("znorm")
+        pair.open_palette_menu()
+        assert pair.state()["covered_palettes"] == []
+
+
+# ---------------------------------------------------------------------------
+# Server replies
+# ---------------------------------------------------------------------------
+
+
+class TestPairPlotReplies:
+    """What the grid routes answer to requests a page does not normally make."""
 
     @pytest.mark.parametrize(
-        "color_col,diagonal_emb,upper_style",
+        "request_body, refusal",
         [
-            ("labels", "umap", "scatter"),
-            ("znorm", "pc", "hex"),
-            ("UMAP1", "pc", "scatter"),
+            ({}, "Choose a color covariate."),
+            ({"color_col": "no such column"}, "Invalid color column."),
+            (
+                {"color_col": "z0"},
+                "Latent z columns cannot be used as the color covariate.",
+            ),
+            (
+                {"color_col": "znorm", "diagonal_emb": "tsne"},
+                "diagonal_emb must be pc or umap.",
+            ),
+            (
+                {"color_col": "znorm", "upper_style": "kde"},
+                "upper_style must be scatter or hex.",
+            ),
+            (
+                {"color_col": "znorm", "color_filter": "znorm > 3"},
+                "color_filter must be an object.",
+            ),
+            (
+                {"color_col": "znorm", "color_filter": {"kind": "top ten"}},
+                "color_filter kind must be threshold, range, or discrete.",
+            ),
+            (
+                {"color_col": "znorm", "color_filter": {"kind": "threshold"}},
+                "Invalid colour threshold level.",
+            ),
+            (
+                {
+                    "color_col": "znorm",
+                    "color_filter": {"kind": "range", "range_min": 1},
+                },
+                "Invalid colour range bounds.",
+            ),
+            (
+                {
+                    "color_col": "labels",
+                    "color_filter": {"kind": "discrete", "keys": "1"},
+                },
+                "Discrete colour filter requires a keys array.",
+            ),
+            (
+                {
+                    "color_col": "labels",
+                    "color_filter": {"kind": "discrete", "keys": []},
+                },
+                "No particles match the current colour covariate filter.",
+            ),
         ],
     )
-    def test_api_pairplot(
-        self,
-        flask_client,
-        color_col: str,
-        diagonal_emb: str,
-        upper_style: str,
-    ) -> None:
-        r = flask_client.post(
-            "/api/pairplot",
-            json={
-                "color_col": color_col,
-                "diagonal_emb": diagonal_emb,
-                "upper_style": upper_style,
-            },
-        )
-        assert r.status_code == 200, r.get_json()
-        js = r.get_json()
-        # The route returns the PNG as base64 alongside per-cell geometry.
-        assert js.get("png_b64"), "pairplot response missing png_b64"
-        assert js.get("cells"), "pairplot response missing cells"
-        assert len(js["cells"]) == 16  # zdim=4 -> 4x4 grid
+    @pytest.mark.parametrize("route", ["/api/pairplot", "/api/save_pairplot_png"])
+    def test_a_request_that_cannot_be_drawn_is_refused_with_the_reason(
+        self, flask_client, route, request_body, refusal
+    ):
+        reply = flask_client.post(route, json=request_body)
+        assert (reply.status_code, reply.get_json()) == (400, {"error": refusal})
 
-    def test_api_pairplot_accepts_continuous_palette(self, flask_client) -> None:
-        r = flask_client.post(
-            "/api/pairplot",
-            json={
-                "color_col": "znorm",
-                "diagonal_emb": "pc",
-                "upper_style": "hex",
-                "palette": "plasma",
-            },
-        )
-        assert r.status_code == 200, r.get_json()
-        assert r.get_json().get("png_b64")
+    def test_every_colour_of_the_menu_draws_a_grid_and_has_a_legend_of_its_kind(
+        self, flask_client_no_landscape, private_run
+    ):
+        client, menu = flask_client_no_landscape, colour_menu(private_run)
+        discrete = discrete_color_columns_for_exp(private_run)
+        legends = {
+            colour: client.post(
+                "/api/covariate_legend_context", json={"column": colour}
+            ).get_json()["mode"]
+            for colour in menu
+        }
+        grids = {
+            colour: client.post("/api/pairplot", json={"color_col": colour}).status_code
+            for colour in menu
+        }
+        assert len(menu) > 10
+        assert legends == {
+            c: "discrete" if c in discrete else "continuous" for c in menu
+        }
+        assert grids == dict.fromkeys(menu, 200)
 
-    def test_api_pairplot_accepts_discrete_color_filter(
-        self, flask_client, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """First discrete selection must change the PNG (server path + client lastPayload sync)."""
-        s = dashboard_experiment.plot_df["labels"].dropna()
-        if s.nunique() < 2:
-            pytest.skip("fixture needs >=2 label values for discrete filter regression")
-        u = s.value_counts().index[-1]
-        fk = covariate_row_filter_key("labels", u)
-        base = {"color_col": "labels", "diagonal_emb": "umap", "upper_style": "scatter"}
-        r0 = flask_client.post("/api/pairplot", json=base)
-        r1 = flask_client.post(
-            "/api/pairplot",
-            json={**base, "color_filter": {"kind": "discrete", "keys": [fk]}},
-        )
-        assert r0.status_code == 200, r0.get_json()
-        assert r1.status_code == 200, r1.get_json()
-        assert r0.get_json().get("png_b64") != r1.get_json().get("png_b64")
-
-    def test_pair_grid_png_is_deterministic(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Same inputs should give byte-identical PNG output."""
-        png_a, cells_a = pair_grid_png(
-            dashboard_experiment,
-            lower_color_col="labels",
-            diagonal_emb="umap",
-            upper_style="scatter",
-        )
-        png_b, cells_b = pair_grid_png(
-            dashboard_experiment,
-            lower_color_col="labels",
-            diagonal_emb="umap",
-            upper_style="scatter",
-        )
-        assert png_a == png_b, "pair_grid_png is non-deterministic"
-        assert cells_a == cells_b
-        # zdim == 4 -> 4x4 cells.
-        assert len(cells_a) == dashboard_experiment.z.shape[1] ** 2
-
-
-class TestPairGridHelpers:
     @pytest.mark.parametrize(
-        "values,cmin,cmax",
+        "typed, written",
         [
-            ([2.0, 2.0, 2.0], None, None),  # constant → finite span
-            ([np.nan, np.nan], 0.0, 1.0),
-            ([1.0, np.nan, 3.0, 5.0], 1.0, 5.0),
+            ("../../outside the run", "outside the run.png"),
+            ("/tmp/elsewhere.png", "elsewhere.png"),
+            ("grid.PNG", "grid.PNG"),
         ],
-        ids=["constant", "all_nan", "mixed"],
     )
-    def test_continuous_series_stats(
-        self, values: list, cmin: float | None, cmax: float | None
+    def test_a_grid_is_only_ever_saved_into_the_analysis_folder(
+        self, flask_client_no_landscape, analysis_folder, typed, written
+    ):
+        reply = flask_client_no_landscape.post(
+            "/api/save_pairplot_png", json={"color_col": "labels", "filename": typed}
+        )
+        assert (reply.status_code, reply.get_json()) == (
+            200,
+            {"ok": True, "path": str(analysis_folder / written), "filename": written},
+        )
+        assert (analysis_folder / written).read_bytes().startswith(PNG_SIGNATURE)
+
+    def test_a_covariate_with_one_value_for_every_particle_is_drawn(
+        self, flask_client_no_landscape, private_run, analysis_folder
+    ):
+        name = f"flat_{uuid.uuid4().hex[:6]}"
+        utils.save_pkl(
+            np.full(len(private_run.plot_df), 2.5), str(analysis_folder / f"{name}.pkl")
+        )
+        client = flask_client_no_landscape
+        loaded = client.post(
+            "/api/load_covariate_pkl",
+            json={"path": str(analysis_folder / f"{name}.pkl")},
+        )
+        grid = client.post("/api/pairplot", json={"color_col": name})
+        assert (loaded.status_code, loaded.get_json()["columns"]) == (200, [name])
+        assert (grid.status_code, len(grid.get_json()["cells"])) == (
+            200,
+            private_run.z.shape[1] ** 2,
+        )
+
+    def test_switching_back_and_saving_reuse_the_grid(
+        self, flask_client_no_landscape, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        s = pd.Series(values)
-        vals, lo, hi = _continuous_series_stats(s)
-        if cmin is None:
-            assert lo < hi
-        else:
-            assert lo == cmin and hi == cmax
-        if all(isinstance(v, float) and np.isnan(v) for v in values):
-            assert np.isnan(vals).all()
-
-    def test_hex_style_is_png_and_deterministic(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        png_a, cells_a = pair_grid_png(
-            dashboard_experiment,
-            lower_color_col="labels",
-            diagonal_emb="pc",
-            upper_style="hex",
+        renders = []
+        real = plots_pair_grid.pair_grid_png
+        monkeypatch.setattr(
+            plots_pair_grid,
+            "pair_grid_png",
+            lambda *a, **k: renders.append(k.get("upper_style")) or real(*a, **k),
         )
-        png_b, cells_b = pair_grid_png(
-            dashboard_experiment,
-            lower_color_col="labels",
-            diagonal_emb="pc",
-            upper_style="hex",
+        monkeypatch.setattr(
+            plots_pair_grid,
+            "_PAIR_GRID_CACHE",
+            type(plots_pair_grid._PAIR_GRID_CACHE)(),
         )
-        assert png_a[:8] == b"\x89PNG\r\n\x1a\n"
-        assert png_a == png_b
-        assert cells_a == cells_b
-
-    def test_placeholder_layout_shape(self) -> None:
-        cells = pair_grid_skeleton_placeholder_layout(3)
-        assert len(cells) == 9
-        for c in cells:
-            assert {"x0", "y0", "x1", "y1"} <= set(c.keys())
-
-    def test_placeholder_zdim_zero_is_empty(self) -> None:
-        assert pair_grid_skeleton_placeholder_layout(0) == []
-
-    def test_margin_fractions_for_js(self) -> None:
-        m = pair_grid_margin_fractions_for_js()
-        for k in (
-            "left_m",
-            "top_m",
-            "bottom_m",
-            "right_axes",
-            "edge_gap",
-            "right_gap",
-        ):
-            assert k in m
-            assert isinstance(m[k], float)
-
-    def test_placeholder_cell_bboxes_match_png(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        zdim = int(dashboard_experiment.z.shape[1])
-        ph = pair_grid_skeleton_placeholder_layout(zdim)
-        _, cells = pair_grid_png(
-            dashboard_experiment,
-            lower_color_col="labels",
-            diagonal_emb="pc",
-            upper_style="scatter",
+        client = flask_client_no_landscape
+        body = {"color_col": "znorm", "diagonal_emb": "pc", "upper_style": "scatter"}
+        first = client.post("/api/pairplot", json=body).get_json()
+        client.post("/api/pairplot", json={**body, "upper_style": "hex"})
+        again = client.post("/api/pairplot", json=body).get_json()
+        assert again["png_b64"] == first["png_b64"]
+        saved = client.post(
+            "/api/save_pairplot_png", json={**body, "filename": "reused.png"}
         )
-        assert len(ph) == len(cells)
-        for a, b in zip(ph, cells, strict=True):
-            for k in ("x0", "y0", "x1", "y1"):
-                assert abs(float(a[k]) - float(b[k])) < 1e-9
-
-    def test_figure_aspect_ratio_uses_zdim(self) -> None:
-        assert pair_grid_figure_aspect_ratio(0) == 1.0
-        assert pair_grid_figure_aspect_ratio(3) > 0
+        assert saved.status_code == 200
+        assert renders == ["scatter", "hex"], "the scatter grid was rendered once"
 
 
-class TestSavePairPlotPng:
-    def test_writes_png(self, flask_client, tmp_path) -> None:
-        r = flask_client.post(
-            "/api/save_pairplot_png",
-            json={
-                "color_col": "labels",
-                "diagonal_emb": "pc",
-                "upper_style": "scatter",
-                "filename": "pytest_pairplot.png",
-            },
-        )
-        assert r.status_code == 200
-        js = r.get_json()
-        assert js["ok"] is True
-        assert os.path.isfile(js["path"])
-        with open(js["path"], "rb") as fh:
-            assert fh.read(8) == b"\x89PNG\r\n\x1a\n"
-
-
-class TestPairplotBrowserSmoke:
-    """Headless Chromium: pair-grid PNG refresh and upper-triangle style toggle."""
-
-    pytestmark = pytest.mark.browser
-
-    def test_pairplot_image_loads_and_hex_style_redraws(
-        self, playwright_page, dashboard_live_url
-    ) -> None:
-        from tests.conftest import dashboard_smoke_pairplot
-
-        out = dashboard_smoke_pairplot(playwright_page, dashboard_live_url)
-        assert out["src_changed"]
-
-    def test_color_legend_fills_the_screen_with_the_menu_top_margin(
-        self, playwright_page, dashboard_live_url
-    ) -> None:
-        """The right-hand legend is as tall as the screen, inset by the left menu's top gap."""
-        from tests.conftest import _dashboard_smoke_wait_pairplot_image
-
-        page = playwright_page
-        page.goto(f"{dashboard_live_url.rstrip('/')}/pairplot")
-        _dashboard_smoke_wait_pairplot_image(page, timeout_ms=60_000)
-        page.wait_for_function(
-            """() => {
-              var panel = document.getElementById('pair-color-legend-panel');
-              return panel && !panel.hidden && panel.getBoundingClientRect().height > 100;
-            }"""
-        )
-        box = page.evaluate(
-            """() => {
-              var card = document.getElementById('pair-controls-card');
-              var panel = document.getElementById('pair-color-legend-panel');
-              var cardTop = card.getBoundingClientRect().top;
-              var panelBox = panel.getBoundingClientRect();
-              return {
-                cardTop: cardTop,
-                panelTop: panelBox.top,
-                bottomGap: window.innerHeight - panelBox.bottom,
-                scrollY: window.scrollY || 0
-              };
-            }"""
-        )
-        assert box["scrollY"] == 0
-        assert abs(box["panelTop"] - box["cardTop"]) <= 2
-        assert abs(box["bottomGap"] - box["cardTop"]) <= 2
-        visible = page.evaluate(
-            """() => {
-              var sw = document.getElementById('pair-color-discrete-switches');
-              var panel = document.getElementById('pair-color-legend-panel');
-              var nodes = sw.querySelectorAll('.cryo-cc-discrete-cell');
-              var panelBox = panel.getBoundingClientRect();
-              var hidden = 0;
-              for (var i = 0; i < nodes.length; i++) {
-                var r = nodes[i].getBoundingClientRect();
-                var inside = r.height > 2
-                  && r.top >= panelBox.top - 1
-                  && r.bottom <= panelBox.bottom + 1
-                  && r.left >= panelBox.left - 1
-                  && r.right <= panelBox.right + 1;
-                if (!inside) hidden++;
-              }
-              var fits = sw.scrollHeight <= window.innerHeight - panelBox.top - 12;
-              return {n: nodes.length, hidden: hidden, fits: fits};
-            }"""
-        )
-        assert visible["n"] > 0
-        assert visible["fits"]
-        assert visible["hidden"] == 0
-        page.evaluate(
-            """() => {
-              var sw = document.getElementById('pair-color-discrete-switches');
-              var sample = sw.querySelector('.cryo-cc-discrete-cell');
-              for (var i = 0; i < 7; i++) {
-                var cell = sample.cloneNode(true);
-                cell.setAttribute('data-clone', '1');
-                sw.appendChild(cell);
-              }
-              window.dispatchEvent(new Event('resize'));
-            }"""
-        )
-        filled = page.evaluate(
-            """() => {
-              var sw = document.getElementById('pair-color-discrete-switches');
-              var panel = document.getElementById('pair-color-legend-panel');
-              var nodes = sw.querySelectorAll('.cryo-cc-discrete-cell');
-              var panelBox = panel.getBoundingClientRect();
-              var hidden = 0;
-              for (var i = 0; i < nodes.length; i++) {
-                var r = nodes[i].getBoundingClientRect();
-                var inside = r.height > 2
-                  && r.top >= panelBox.top - 1
-                  && r.bottom <= panelBox.bottom + 1
-                  && r.right <= panelBox.right + 1;
-                if (!inside) hidden++;
-              }
-              return {
-                n: nodes.length,
-                hidden: hidden,
-                scrolls: sw.scrollHeight > sw.clientHeight + 1
-              };
-            }"""
-        )
-        assert filled["n"] >= visible["n"]
-        assert filled["hidden"] == 0, filled
-        assert not filled["scrolls"], filled
-
-    def test_continuous_legend_uses_the_screen_height(
-        self, playwright_page, dashboard_live_url
-    ) -> None:
-        """A continuous covariate histogram fills the legend down to the screen."""
-        from tests.conftest import _dashboard_smoke_wait_pairplot_image
-
-        page = playwright_page
-        page.goto(f"{dashboard_live_url.rstrip('/')}/pairplot")
-        _dashboard_smoke_wait_pairplot_image(page, timeout_ms=60_000)
-        page.click('input[name="color_cov"][value="znorm"]')
-        page.wait_for_function(
-            """() => {
-              var wrap = document.getElementById('pair-color-continuous-wrap');
-              var hist = document.getElementById('pair-color-hist');
-              return wrap && !wrap.hidden && hist
-                && hist.getBoundingClientRect().height > 160;
-            }"""
-        )
-        box = page.evaluate(
-            """() => {
-              var card = document.getElementById('pair-controls-card');
-              var row = document.querySelector('.cryo-dash-page--pairplot .cryo-dash-row');
-              var panel = document.getElementById('pair-color-legend-panel');
-              var hist = document.getElementById('pair-color-hist');
-              var footer = panel.querySelector('.cryo-cc-legend__footer--continuous');
-              var panelBox = panel.getBoundingClientRect();
-              var histBox = hist.getBoundingClientRect();
-              var footerTop = footer.getBoundingClientRect().top;
-              return {
-                rowTop: row.getBoundingClientRect().top,
-                cardTop: card.getBoundingClientRect().top,
-                panelTop: panelBox.top,
-                bottomGap: window.innerHeight - panelBox.bottom,
-                histGap: footerTop - histBox.bottom,
-                histH: histBox.height
-              };
-            }"""
-        )
-        assert abs(box["panelTop"] - box["rowTop"]) <= 2
-        assert box["cardTop"] - box["panelTop"] > 24
-        assert box["bottomGap"] <= 16
-        assert box["histH"] > 160
-        assert box["histGap"] <= 24
+# ---------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------
 
 
 class TestPairGridPointRaster:
@@ -376,12 +563,6 @@ class TestPairGridPointRaster:
     def _render(mode: str, x, y, rgb, size: float, alpha: float) -> np.ndarray:
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.figure import Figure
-
-        from cryodrgn.dashboard.plots_pair_grid import (
-            _add_points_image,
-            _composite_points,
-            _panel_pixels,
-        )
 
         # No pyplot and an explicit facecolor: this module's live server may still be
         # drawing a pair grid on its own thread, and rcParams are process-wide.
@@ -423,8 +604,6 @@ class TestPairGridPointRaster:
         assert np.percentile(diff, 99) <= 6
 
     def test_points_drawn_later_are_on_top(self) -> None:
-        from cryodrgn.dashboard.plots_pair_grid import _composite_points
-
         px = {
             "x0": 0.0, "x1": 10.0, "y0": 0.0, "y1": 10.0,
             "bx0": 0.0, "by0": 0.0, "bw": 10.0, "bh": 10.0,
@@ -446,151 +625,29 @@ class TestPairGridPointRaster:
         )
         assert np.allclose(indexed, img)
 
-    def test_marker_footprint_covers_the_marker_area(self) -> None:
-        from cryodrgn.dashboard.plots_pair_grid import _marker_footprint
+    @pytest.mark.parametrize("diameter", [0.8, 2.36, 2.64, 6.3])
+    def test_marker_footprint_covers_the_marker_area(self, diameter: float) -> None:
+        _, _, frac = _marker_footprint(diameter)
+        assert frac.sum() == pytest.approx(np.pi * diameter**2 / 4, rel=0.05)
 
-        for diameter in (0.8, 2.36, 2.64, 6.3):
-            _, _, frac = _marker_footprint(diameter)
-            assert frac.sum() == pytest.approx(np.pi * diameter**2 / 4, rel=0.05)
-
+    @pytest.mark.parametrize("colour, upper", [("labels", "scatter"), ("znorm", "hex")])
     def test_threads_do_not_change_the_image(
-        self, dashboard_experiment: DashboardExperiment
+        self, dashboard_experiment, colour: str, upper: str
     ) -> None:
-        kw = dict(lower_color_col="labels", diagonal_emb="pc", upper_style="scatter")
-        one, _ = pair_grid_png(dashboard_experiment, **kw, workers=1)
+        """Two renders of one request, on one thread and on four, are the same file,
+        and its panels are where the page draws the placeholders before it arrives."""
+        kw = dict(lower_color_col=colour, diagonal_emb="pc", upper_style=upper)
+        one, cells = pair_grid_png(dashboard_experiment, **kw, workers=1)
         four, _ = pair_grid_png(dashboard_experiment, **kw, workers=4)
+        placeholders = pair_grid_skeleton_placeholder_layout(
+            dashboard_experiment.z.shape[1]
+        )
+
+        def boxes(layout: list[dict]) -> np.ndarray:
+            return np.array(
+                [[cell[k] for k in ("x0", "y0", "x1", "y1")] for cell in layout]
+            )
+
+        assert one.startswith(PNG_SIGNATURE)
         assert one == four
-
-    def test_switching_back_and_saving_reuse_the_grid(
-        self, flask_client, monkeypatch: pytest.MonkeyPatch, tmp_path
-    ) -> None:
-        from cryodrgn.dashboard import plots_pair_grid
-
-        renders = []
-        real = plots_pair_grid.pair_grid_png
-        monkeypatch.setattr(
-            plots_pair_grid,
-            "pair_grid_png",
-            lambda *a, **k: renders.append(k.get("upper_style")) or real(*a, **k),
-        )
-        monkeypatch.setattr(
-            plots_pair_grid,
-            "_PAIR_GRID_CACHE",
-            type(plots_pair_grid._PAIR_GRID_CACHE)(),
-        )
-        body = {"color_col": "znorm", "diagonal_emb": "pc", "upper_style": "scatter"}
-        first = flask_client.post("/api/pairplot", json=body).get_json()
-        flask_client.post("/api/pairplot", json={**body, "upper_style": "hex"})
-        again = flask_client.post("/api/pairplot", json=body).get_json()
-        assert again["png_b64"] == first["png_b64"]
-        saved = flask_client.post(
-            "/api/save_pairplot_png", json={**body, "filename": "reused.png"}
-        )
-        assert saved.status_code == 200
-        assert renders == ["scatter", "hex"], "the scatter grid was rendered once"
-
-
-class TestPairplotStaleReplies:
-    """A reply for settings the user has left behind must not reach the screen.
-
-    Hex, then straight back to Scatter: the hex image used to land under the Scatter
-    button, because going back to the image on screen sent no request.
-    """
-
-    pytestmark = pytest.mark.browser
-
-    def test_going_back_to_the_image_on_screen_drops_the_request_in_flight(
-        self, playwright_page, dashboard_live_url
-    ) -> None:
-        from tests.conftest import _dashboard_smoke_wait_pairplot_image
-
-        page = playwright_page
-        held = []
-
-        def hold_hex(route) -> None:
-            body = json.loads(route.request.post_data or "{}")
-            if body.get("upper_style") == "hex":
-                held.append(route)
-            else:
-                route.continue_()
-
-        page.route("**/api/pairplot", hold_hex)
-        try:
-            page.goto(f"{dashboard_live_url.rstrip('/')}/pairplot")
-            src0 = _dashboard_smoke_wait_pairplot_image(page, timeout_ms=60_000)
-            page.click('input[name="upper_style"][value="hex"]')
-            page.wait_for_timeout(300)
-            assert len(held) == 1, "the hex request must be in flight"
-            page.click('input[name="upper_style"][value="scatter"]')
-            page.wait_for_timeout(300)
-            try:
-                held[0].continue_()  # the page has aborted it; let it through anyway
-            except Exception:
-                pass
-            page.wait_for_timeout(2500)
-            state = page.evaluate(
-                """() => ({
-                  src: document.getElementById('pairplot').src,
-                  busy: document.getElementById('pairplot-viewport')
-                    .getAttribute('aria-busy')
-                })"""
-            )
-            assert state["src"] == src0, "the hex image replaced the scatter grid"
-            assert state["busy"] == "false"
-        finally:
-            page.unroute("**/api/pairplot")
-
-
-class TestPairplotColourChoiceConsistency:
-    """Every entry in the pair-grid colour menu must render and describe itself.
-
-    ``pairplot_page`` builds ``color_choices`` by filtering ``color_covariate_columns``,
-    while ``/api/pairplot`` and the legend endpoint validate colours independently.
-    The existing coverage spot-checks three columns, which cannot detect a menu entry
-    that no longer renders.
-
-    The menu is read back from the rendered radio group rather than recomputed, so it
-    reflects whatever covariates the running server actually has loaded.
-    """
-
-    @staticmethod
-    def _menu(client) -> tuple[list[str], list[str]]:
-        body = client.get("/pairplot").get_data(as_text=True)
-        choices = [
-            c
-            for c in re.findall(r'name="color_cov" value="([^"]+)"', body)
-            if c != "none"
-        ]
-        assert choices, "pair grid offered no colour choices"
-        discrete = re.search(r"var discreteColorCols = (\[.*?\]);", body, re.S)
-        return choices, json.loads(discrete.group(1)) if discrete else []
-
-    def test_every_colour_choice_renders_a_grid(self, flask_client) -> None:
-        choices, _ = self._menu(flask_client)
-        for column in choices:
-            r = flask_client.post("/api/pairplot", json={"color_col": column})
-            assert r.status_code == 200, (
-                f"menu offers colour {column!r} but the grid will not render it: "
-                f"{r.get_data(as_text=True)[:200]}"
-            )
-            assert r.get_json().get("png_b64")
-
-    def test_menu_and_legend_agree_on_which_choices_are_discrete(
-        self, flask_client
-    ) -> None:
-        """The page picks swatches from one list; the legend answers from another."""
-        choices, discrete = self._menu(flask_client)
-        for column in choices:
-            payload = flask_client.post(
-                "/api/covariate_legend_context", json={"column": column}
-            ).get_json()
-            expected = "discrete" if column in discrete else "continuous"
-            assert payload.get("mode") == expected, (
-                f"pair grid treats {column!r} as {expected} but the legend endpoint "
-                f"reports {payload.get('mode')!r}"
-            )
-
-    def test_latent_axes_are_kept_out_of_the_colour_menu(self, flask_client) -> None:
-        """``z*`` are the grid's own axes, so offering them as colours is meaningless."""
-        choices, _ = self._menu(flask_client)
-        assert not [c for c in choices if re.fullmatch(r"z\d+", c)]
+        assert boxes(cells) == pytest.approx(boxes(placeholders), abs=1e-9)

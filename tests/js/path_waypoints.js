@@ -2,7 +2,8 @@
  * Waypoint selection and visit order: one anchor per selected volume, marker
  * coordinates, and tours that interleave catalogue and custom rows.
  *
- * Run by ``TestTrajectoryScenarioScripts`` in ``tests/test_dashboard_trajectory.py``.
+ * Run by ``TestTrajectoryScenarioScripts`` in
+ * ``tests/test_dashboard_trajectory_slots.py``.
  */
 "use strict";
 

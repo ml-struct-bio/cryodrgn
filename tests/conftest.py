@@ -7,7 +7,6 @@ import resource
 import shutil
 import tempfile
 import threading
-import time
 import numpy as np
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
@@ -19,6 +18,12 @@ from cryodrgn.commands import analyze, train_vae
 from cryodrgn.dashboard import app as dash_app
 from cryodrgn.dashboard.data import DashboardExperiment, load_experiment
 from cryodrgn.utils import run_command
+from tests.dashboard_browser_support import (
+    BrowserProblems,
+    WatchedBrowser,
+    fail_on_unexpected_problems,
+    mark_browser_tests,
+)
 
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
 DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "tests", "data")
@@ -660,15 +665,45 @@ def dashboard_experiment(dashboard_workdir: str) -> DashboardExperiment:
     return load_experiment(dashboard_workdir)
 
 
+def dashboard_linked_run(src: str, dst, *, own=(), without=()) -> str:
+    """The run folder ``src`` as a folder of links at ``dst``: made in a moment.
+
+    What a test adds to the folder stays out of ``src``. Entries named in ``own`` are
+    copied instead, for a test that changes them; entries in ``without`` are left out.
+    """
+    dst = str(dst)
+    os.makedirs(dst)
+    for name in os.listdir(src):
+        if name in without:
+            continue
+        there, here = os.path.join(src, name), os.path.join(dst, name)
+        if name not in own:
+            os.symlink(there, here)
+        elif os.path.isdir(there):
+            shutil.copytree(there, here)
+        else:
+            shutil.copy2(there, here)
+    return dst
+
+
 def _dashboard_copy_workdir(
     dashboard_workdir: str,
     tmp_path_factory: pytest.TempPathFactory,
     parent_name: str,
 ) -> str:
-    """Copy session workdir into ``parent_name/cryo_out`` (writable per xdist worker)."""
+    """Copy session workdir into ``parent_name/cryo_out`` (writable per xdist worker).
+
+    The model weights are most of the run's half gigabyte and nothing writes them:
+    they are linked, everything else is copied.
+    """
     parent = tmp_path_factory.mktemp(parent_name)
     dst = Path(parent) / "cryo_out"
-    shutil.copytree(dashboard_workdir, dst)
+    shutil.copytree(
+        dashboard_workdir, dst, ignore=shutil.ignore_patterns("weights*.pkl")
+    )
+    for name in os.listdir(dashboard_workdir):
+        if name.startswith("weights") and name.endswith(".pkl"):
+            os.symlink(os.path.join(dashboard_workdir, name), dst / name)
     return str(dst)
 
 
@@ -816,13 +851,6 @@ def dashboard_volumes_eligible_live_url(dashboard_workdir: str):
             yield url
 
 
-@pytest.fixture(scope="module")
-def dashboard_volumes_ineligible_live_url(dashboard_workdir: str):
-    with _patch_explorer_volumes_eligible(False):
-        with dashboard_live_server(dashboard_workdir) as url:
-            yield url
-
-
 @pytest.fixture
 def flask_client_landscape_full(dashboard_workdir_with_landscape_full: str):
     app = dash_app.create_app(workdir=dashboard_workdir_with_landscape_full)
@@ -904,20 +932,6 @@ def decode_plotly_figure(fig: dict[str, Any]) -> dict[str, Any]:
     return decode_plotly_value(fig)
 
 
-def plotly_trace_array(trace: dict[str, Any], key: str) -> Any:
-    return decode_plotly_value(trace[key])
-
-
-def explorer_scatter_rows(client, **params) -> list[int]:
-    """Plot rows behind ``/api/scatter``, read the way the explorer reads them."""
-    query = {"x": "UMAP1", "y": "UMAP2", "explorer_scatter": "1", **params}
-    r = client.get("/api/scatter", query_string=query)
-    assert r.status_code == 200, r.get_data(as_text=True)[:400]
-    fig = decode_plotly_figure(r.get_json())
-    customdata = fig["data"][0].get("customdata") or []
-    return [int(row[1]) for row in customdata if len(row) > 1]
-
-
 def dashboard_repo_root() -> "Path":
     from pathlib import Path
 
@@ -936,13 +950,6 @@ def png_b64_rgb(
     buf = BytesIO()
     Image.new("RGB", (w, h), rgb).save(buf, format="PNG")
     return base64.standard_b64encode(buf.getvalue()).decode("ascii")
-
-
-@lru_cache(maxsize=None)
-def read_dashboard_template(rel: str) -> str:
-    """Cached read of a Jinja template under ``cryodrgn/dashboard/templates/``."""
-    path = dashboard_repo_root() / "cryodrgn" / "dashboard" / "templates" / rel
-    return path.read_text(encoding="utf-8")
 
 
 def _read_dashboard_static(rel: str, subdir: str) -> str:
@@ -1133,28 +1140,6 @@ def run_dashboard_js_scenario_script(page, script_path: Path, module_names) -> d
 # Dashboard live servers, Playwright fixtures, volume-viewer route stubs
 # ---------------------------------------------------------------------------
 
-DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS = 120_000
-DASHBOARD_BROWSER_FAST_TIMEOUT_MS = 30_000
-DASHBOARD_BROWSER_SMOKE_CACHE_SIZE = 25
-
-
-def make_fake_trajectory_volume_pngs(cache_token: str = "cache-tok"):
-    """Return a ``generate_trajectory_volume_pngs`` stub accepting ``**kwargs``."""
-
-    def _fake(exp, z_values, **kwargs):
-        import io
-
-        from PIL import Image
-
-        blobs = []
-        for _ in range(len(z_values)):
-            buf = io.BytesIO()
-            Image.new("RGB", (4, 4)).save(buf, format="PNG")
-            blobs.append(buf.getvalue())
-        return blobs, cache_token
-
-    return _fake
-
 
 @lru_cache(maxsize=None)
 def volume_stub_b64(d: int = 16) -> str:
@@ -1297,11 +1282,15 @@ def playwright_route_volume_viewer_render_stub(page) -> None:
 
 @contextmanager
 def dashboard_live_server(workdir: str) -> Generator[str, None, None]:
-    """Threaded Werkzeug server for headless browser tests against a real workdir."""
+    """Werkzeug server for headless browser tests against a real workdir.
+
+    It handles requests in parallel threads, as ``cryodrgn dashboard`` does
+    (``app.run(threaded=True)``): pages issue several requests at once.
+    """
     from werkzeug.serving import make_server
 
     app = dash_app.create_app(workdir=workdir)
-    server = make_server("127.0.0.1", 0, app)
+    server = make_server("127.0.0.1", 0, app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -1323,6 +1312,30 @@ def dashboard_plain_live_url(dashboard_workdir_plain_copy: str):
         yield url
 
 
+# ---------------------------------------------------------------------------
+# Browser problems: a browser test fails on what a user would call broken
+# (the guard itself is in tests/dashboard_browser_support.py)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def browser_problems(request) -> BrowserProblems:
+    """The problems pages report during this test; ``.allow(pattern)`` marks expected ones."""
+    problems = BrowserProblems()
+    request.node._browser_problems = problems
+    return problems
+
+
+def pytest_collection_modifyitems(items) -> None:
+    mark_browser_tests(items)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    fail_on_unexpected_problems(item, outcome.get_result())
+
+
 @pytest.fixture(scope="module")
 def playwright_instance():
     """One Playwright driver per module; the sync API cannot be nested."""
@@ -1336,7 +1349,7 @@ def playwright_instance():
 @pytest.fixture(scope="module")
 def playwright_browser(playwright_instance):
     browser = _launch_playwright_chromium(playwright_instance)
-    yield browser
+    yield WatchedBrowser(browser)
     browser.close()
 
 
@@ -1345,6 +1358,16 @@ def playwright_page(playwright_browser):
     context = playwright_browser.new_context(viewport={"width": 1400, "height": 900})
     page = context.new_page()
     yield page
+    context.close()
+
+
+@pytest.fixture
+def browser_page(playwright_browser):
+    """A page of its own for one test, in a fresh context (nothing left by other tests)."""
+    from tests.dashboard_pages import VIEWPORT
+
+    context = playwright_browser.new_context(viewport=VIEWPORT)
+    yield context.new_page()
     context.close()
 
 
@@ -1357,7 +1380,7 @@ def playwright_isolated_browser(playwright_instance):
     that need genuine 3D interaction start from a clean process instead.
     """
     browser = _launch_playwright_chromium(playwright_instance)
-    yield browser
+    yield WatchedBrowser(browser)
     browser.close()
 
 
@@ -1376,15 +1399,22 @@ def dashboard_js(dashboard_js_page) -> DashboardJsSandbox:
     return DashboardJsSandbox(dashboard_js_page)
 
 
+# Chromium draws with its software renderer by default, which works everywhere but can
+# lose WebGL after a page or two. On a machine with a GPU, give Chromium the flags that put
+# it on the GPU, and the 3-D pages are tested with scenes that really redraw, e.g.
+#   CRYODRGN_TEST_BROWSER_ARGS="--use-angle=vulkan --enable-features=Vulkan
+#                               --ignore-gpu-blocklist --enable-gpu"
+BROWSER_ARGS_ENV = "CRYODRGN_TEST_BROWSER_ARGS"
+
+
 def _playwright_chromium_launch_kwargs() -> dict:
+    renderer = os.environ.get(BROWSER_ARGS_ENV, "").split() or [
+        "--enable-unsafe-swiftshader",
+        "--ignore-gpu-blocklist",
+    ]
     return {
         "headless": True,
-        "args": [
-            "--enable-unsafe-swiftshader",
-            "--ignore-gpu-blocklist",
-            "--enable-webgl",
-            "--max-active-webgl-contexts=32",
-        ],
+        "args": renderer + ["--enable-webgl", "--max-active-webgl-contexts=32"],
     }
 
 
@@ -1508,428 +1538,14 @@ def _launch_playwright_chromium(playwright):
         )
 
 
-def _dashboard_smoke_scene_camera(page, plot_id: str) -> dict | None:
-    return page.evaluate(
-        """(plotId) => {
-          var gd = document.getElementById(plotId);
-          var P3S = window.CryoPlotlyScatter3dScene;
-          var snap = gd && P3S && P3S.snapshot(gd);
-          if (!snap || !snap.camera) return null;
-          var cam = snap.camera;
-          function vec(v) { return v ? [v.x, v.y, v.z] : null; }
-          return { eye: vec(cam.eye), center: vec(cam.center), up: vec(cam.up) };
-        }""",
-        plot_id,
-    )
-
-
-def _dashboard_smoke_wait_scene_camera(page, plot_id: str, *, timeout_ms: int) -> dict:
-    page.wait_for_function(
-        """(plotId) => {
-          var gd = document.getElementById(plotId);
-          var P3S = window.CryoPlotlyScatter3dScene;
-          var snap = gd && P3S && P3S.snapshot(gd);
-          return !!(snap && snap.camera && snap.camera.eye);
-        }""",
-        arg=plot_id,
-        timeout=timeout_ms,
-    )
-    cam = _dashboard_smoke_scene_camera(page, plot_id)
-    if not cam or not cam.get("eye"):
-        raise RuntimeError(f"plot #{plot_id} camera missing after wait: {cam!r}")
-    return cam
-
-
-def _dashboard_smoke_cameras_match(
-    a: dict | None, b: dict | None, *, tol: float = 1e-4
-) -> bool:
-    if not a or not b:
-        return False
-    for key in ("eye", "center", "up"):
-        va, vb = a.get(key), b.get(key)
-        if not va or not vb or len(va) != 3 or len(vb) != 3:
-            return False
-        if any(abs(x - y) > tol for x, y in zip(va, vb)):
-            return False
-    return True
-
-
-def _dashboard_smoke_wait_latent3d_overlay_hidden(page, *, timeout_ms: int) -> None:
-    page.wait_for_function(
-        """() => {
-          var ov = document.getElementById('latent3d-rendering-overlay');
-          if (!ov) return true;
-          var st = window.getComputedStyle(ov);
-          return st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0';
-        }""",
-        timeout=timeout_ms,
-    )
-
-
-def _dashboard_smoke_set_select_value(page, select_id: str, value: str) -> None:
-    """Set a native ``<select>`` and fire ``change`` (works when options are CSS-hidden)."""
-    page.evaluate(
-        """([id, val]) => {
-          var el = document.getElementById(id);
-          if (!el) throw new Error('missing select #' + id);
-          el.value = val;
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        }""",
-        [select_id, value],
-    )
-
-
-def _dashboard_smoke_wait_plot_ready(page, plot_id: str, *, timeout_ms: int) -> dict:
-    page.wait_for_selector(
-        f"#{plot_id} .js-plotly-plot, #{plot_id} .main-svg, #{plot_id} .gl-canvas",
-        timeout=timeout_ms,
-    )
-    deadline = time.time() + timeout_ms / 1000.0
-    last: dict = {}
-    while time.time() < deadline:
-        last = page.evaluate(
-            """(plotId) => {
-              var gd = document.getElementById(plotId);
-              var P = window.CryoPlotlyArrays;
-              if (!gd || !P) return { ok: false, reason: 'missing gd or CryoPlotlyArrays' };
-              if (!gd.data || !gd.data[0]) return { ok: false, reason: 'no trace yet' };
-              var tr = gd.data[0];
-              var n = P.length(tr.x);
-              return { ok: n > 0, n: n, type: tr.type || '' };
-            }""",
-            plot_id,
-        )
-        if last.get("ok"):
-            return last
-        page.wait_for_timeout(250)
-    raise RuntimeError(f"plot #{plot_id} not ready: {last!r}")
-
-
-def _dashboard_smoke_preload_overlay_hidden(
-    page, *, timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS
-) -> None:
-    """Wait until the montage preload overlay is dismissed (class + aria-hidden)."""
-    page.wait_for_function(
-        """() => {
-          var ov = document.getElementById('montage-preload-overlay');
-          if (!ov) return true;
-          return ov.getAttribute('aria-hidden') === 'true'
-            && !ov.classList.contains('cryo-plot-rendering-overlay--show');
-        }""",
-        timeout=timeout_ms,
-    )
-
-
-def _dashboard_smoke_invalidate_server_preload_cache(page) -> None:
-    """Drop Flask ``PRELOAD_CACHE`` for this browser session (survives ``page.goto``)."""
-    page.evaluate(
-        """() => fetch('/api/preload_images', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({invalidate_cache: true})
-        }).then(function(r) { return r.json(); })"""
-    )
-
-
-def _dashboard_smoke_clear_explorer_cache_if_any(page, *, timeout_ms: int) -> None:
-    """Drop explorer preload state (server + any client UI cache)."""
-    _dashboard_smoke_invalidate_server_preload_cache(page)
-    _dashboard_smoke_ensure_panel_open(page, "cache-panel-toggle")
-    has_cache = page.evaluate(
-        """() => {
-          var st = document.getElementById('preload-status');
-          return !!(st && /\\bcached\\b/i.test(st.textContent || ''));
-        }"""
-    )
-    if not has_cache:
-        return
-    clear_btn = page.locator("#btn-clear-image-cache")
-    clear_btn.wait_for(state="visible", timeout=timeout_ms)
-    if clear_btn.is_disabled():
-        _dashboard_smoke_preload_overlay_hidden(page, timeout_ms=timeout_ms)
-        if clear_btn.is_disabled():
-            return
-    clear_btn.click()
-    page.wait_for_function(
-        """() => {
-          var st = document.getElementById('preload-status');
-          var txt = st ? st.textContent || '' : '';
-          return !/\\bcached\\b/i.test(txt);
-        }""",
-        timeout=timeout_ms,
-    )
-
-
-def _dashboard_smoke_ensure_panel_open(page, toggle_id: str) -> None:
-    expanded = page.evaluate(
-        """(id) => {
-          var b = document.getElementById(id);
-          return b && b.getAttribute('aria-expanded') === 'true';
-        }""",
-        toggle_id,
-    )
-    if not expanded:
-        page.click(f"#{toggle_id}")
-
-
 # ---------------------------------------------------------------------------
 # Explorer scatter region selection (multi-region lasso / box)
 # ---------------------------------------------------------------------------
-
-# Committing a region needs geometry in ``layout.selections`` *and* a
-# ``plotly_selected`` event, because the handler snapshots the shapes synchronously
-# and derives rows from ``ev.points``. Driving the mouse cannot target a chosen data
-# range reliably at an arbitrary viewport size, so the drag is emitted directly.
-# The geometry is assigned rather than pushed through ``Plotly.relayout``: relayout of
-# ``selections`` re-enters the scattergl reselect path, which the highlight trace
-# cannot service. The dashboard's own commit handler relayouts the shapes afterwards.
-_EXPLORER_COMMIT_REGION_JS = """
-(spec) => {
-  var gd = document.getElementById('scatter');
-  if (!gd || !gd._fullLayout) throw new Error('scatter not initialised');
-  var P = window.CryoPlotlyArrays;
-  if (!P) throw new Error('CryoPlotlyArrays missing');
-  var xr = gd._fullLayout.xaxis.range;
-  var yr = gd._fullLayout.yaxis.range;
-  function lerp(range, f) { return range[0] + (range[1] - range[0]) * f; }
-  var x0 = lerp(xr, spec.x0), x1 = lerp(xr, spec.x1);
-  var y0 = lerp(yr, spec.y0), y1 = lerp(yr, spec.y1);
-  var xlo = Math.min(x0, x1), xhi = Math.max(x0, x1);
-  var ylo = Math.min(y0, y1), yhi = Math.max(y0, y1);
-
-  gd.layout.dragmode = 'select';
-  if (!Array.isArray(gd.layout.selections)) gd.layout.selections = [];
-  gd.layout.selections.push({
-    type: 'rect', xref: 'x', yref: 'y', x0: x0, x1: x1, y0: y0, y1: y1
-  });
-
-  var tr = gd.data[0];
-  var n = P.length(tr.x);
-  var points = [];
-  for (var i = 0; i < n; i++) {
-    var x = P.valueAt(tr.x, i);
-    var y = P.valueAt(tr.y, i);
-    if (x >= xlo && x <= xhi && y >= ylo && y <= yhi) {
-      points.push({
-        curveNumber: 0,
-        pointIndex: i,
-        x: x,
-        y: y,
-        customdata: P.rowAt(tr.customdata, i)
-      });
-    }
-  }
-  gd.emit('plotly_selected', {
-    points: points,
-    range: { x: [xlo, xhi], y: [ylo, yhi] }
-  });
-  return { emitted: points.length, total: n };
-}
-"""
-
-_EXPLORER_REGION_STATE_JS = """
-() => {
-  var gd = document.getElementById('scatter');
-  var shapes = (gd && gd.layout && gd.layout.shapes) || [];
-  var regionShapes = shapes.filter(function (s) {
-    return String(s.name || '').indexOf('cdrgn_commit_shape') === 0;
-  });
-  var chips = Array.prototype.map.call(
-    document.querySelectorAll('.cryo-explorer-scatter-region-chip'),
-    function (chip) {
-      var count = chip.querySelector('.cryo-cc-discrete-switch-count');
-      return {
-        idx: chip.getAttribute('data-region-idx'),
-        count: count ? (count.textContent || '').trim() : '',
-        solo: !!chip.querySelector('.cryo-cc-discrete-solo-btn'),
-        wheel: !!chip.querySelector('.cryo-cc-discrete-colorwheel-btn'),
-        remove: !!chip.querySelector('.cryo-explorer-scatter-region-chip__remove')
-      };
-    }
-  );
-  var selCount = document.getElementById('sel-count');
-  var clearBtn = document.getElementById('clear-explorer-selection');
-  var fieldset = document.getElementById('particle-sel-fieldset');
-  var trace0 = gd && gd.data && gd.data[0];
-  var selectedPoints = trace0 && trace0.selectedpoints ? trace0.selectedpoints : null;
-  return {
-    regionShapes: regionShapes.length,
-    shapeNames: regionShapes.map(function (s) { return s.name; }),
-    shapeLayers: regionShapes.map(function (s) { return s.layer; }),
-    shapeLineColors: regionShapes.map(function (s) {
-      return (s.line && s.line.color) || null;
-    }),
-    pendingSelections: ((gd && gd.layout && gd.layout.selections) || []).length,
-    chips: chips,
-    selCountText: selCount ? (selCount.textContent || '').trim() : '',
-    clearDisabled: clearBtn ? !!clearBtn.disabled : null,
-    fieldsetDisabled: fieldset ? !!fieldset.disabled : null,
-    selectedPointCount: selectedPoints ? selectedPoints.length : null
-  };
-}
-"""
-
-
-def explorer_commit_scatter_region(
-    page,
-    *,
-    x0: float,
-    x1: float,
-    y0: float,
-    y1: float,
-    expect_regions: int,
-    timeout_ms: int = DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-) -> dict:
-    """Commit one box region on ``/explorer`` and wait out the selection debounce.
-
-    Bounds are fractions of the current axis ranges. ``expect_regions`` is the region
-    count the commit should settle on. The wait also requires
-    ``window.__cryodrgnSelectionEventsReady`` so a follow-up commit is not emitted
-    while ``suppressSelectionEvents`` is set or a lasso debounce is still armed.
-    """
-    emitted = page.evaluate(
-        _EXPLORER_COMMIT_REGION_JS, {"x0": x0, "x1": x1, "y0": y0, "y1": y1}
-    )
-    page.wait_for_function(
-        """(want) => {
-          var gd = document.getElementById('scatter');
-          var shapes = (gd && gd.layout && gd.layout.shapes) || [];
-          var n = shapes.filter(function (s) {
-            return String(s.name || '').indexOf('cdrgn_commit_shape') === 0;
-          }).length;
-          if (n !== want) return false;
-          if (typeof window.__cryodrgnSelectionEventsReady === 'boolean') {
-            return window.__cryodrgnSelectionEventsReady;
-          }
-          return !window.__cryodrgnSelectionEventsSuppressed;
-        }""",
-        arg=expect_regions,
-        timeout=timeout_ms,
-    )
-    return emitted
-
-
-def explorer_scatter_region_state(page) -> dict:
-    """Observable multi-region selection state: shapes, chips, counters, dimming."""
-    return page.evaluate(_EXPLORER_REGION_STATE_JS)
 
 
 # ---------------------------------------------------------------------------
 # 3D scene camera helpers
 # ---------------------------------------------------------------------------
-
-
-def dashboard_wait_scene_camera_settled(
-    page,
-    plot_id: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-    quiet_ms: int = 400,
-) -> dict:
-    """Wait until two consecutive camera reads agree.
-
-    A drawn plot is not yet an interactive one: the page applies its own scene layout
-    (including the up vector) after the first paint, and dragging before that lands on
-    a scene that is about to be replaced.
-    """
-    deadline = time.time() + timeout_ms / 1000.0
-    previous = _dashboard_smoke_wait_scene_camera(page, plot_id, timeout_ms=timeout_ms)
-    while time.time() < deadline:
-        page.wait_for_timeout(quiet_ms)
-        current = _dashboard_smoke_scene_camera(page, plot_id)
-        if current and _dashboard_smoke_cameras_match(previous, current, tol=1e-9):
-            return current
-        previous = current or previous
-    raise RuntimeError(f"scene camera for #{plot_id} never settled: {previous!r}")
-
-
-def dashboard_open_latent_3d(
-    page, base_url: str, *, timeout_ms: int = DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-) -> None:
-    """Load ``/latent-3d`` and wait for the scene and its render overlay to settle."""
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/latent-3d", wait_until="domcontentloaded", timeout=timeout_ms)
-    _dashboard_smoke_wait_plot_ready(page, "latent3d", timeout_ms=timeout_ms)
-    _dashboard_smoke_wait_latent3d_overlay_hidden(page, timeout_ms=timeout_ms)
-    dashboard_wait_scene_camera_settled(page, "latent3d", timeout_ms=timeout_ms)
-
-
-def dashboard_scene_camera(page, plot_id: str) -> dict | None:
-    """Current ``scene.camera`` for a 3D plot, as ``{eye, center, up}`` vectors."""
-    return _dashboard_smoke_scene_camera(page, plot_id)
-
-
-def dashboard_orbit_scene_camera(
-    page,
-    plot_id: str,
-    *,
-    dx: int = 140,
-    dy: int = 90,
-    settle_ms: int = 900,
-) -> dict:
-    """Orbit a 3D scene with a real drag and return the resulting camera.
-
-    ``Plotly.relayout`` on ``scene.camera`` is not a substitute: the live WebGL camera
-    is held outside ``_fullLayout``, and the page re-applies its pinned pose, so a
-    synthetic relayout silently leaves the scene where it was.
-    """
-    before = dashboard_scene_camera(page, plot_id)
-    box = page.locator(f"#{plot_id}").bounding_box()
-    if not box or box["width"] < 20 or box["height"] < 20:
-        raise RuntimeError(f"plot #{plot_id} has no usable box: {box!r}")
-    cx = box["x"] + box["width"] * 0.5
-    cy = box["y"] + box["height"] * 0.5
-
-    page.mouse.move(cx, cy)
-    page.mouse.down()
-    page.mouse.move(cx + dx, cy + dy, steps=18)
-    page.mouse.up()
-    page.wait_for_timeout(settle_ms)
-
-    after = dashboard_scene_camera(page, plot_id)
-    if _dashboard_smoke_cameras_match(before, after):
-        raise RuntimeError(
-            f"drag on #{plot_id} did not orbit the scene (camera still {after!r})"
-        )
-    return after
-
-
-def dashboard_cameras_match(a: dict | None, b: dict | None, *, tol: float = 1e-4):
-    return _dashboard_smoke_cameras_match(a, b, tol=tol)
-
-
-_TRAJECTORY_VOLUME_SLIDER_STATE_JS = """
-() => {
-  var btn = document.getElementById('btn-generate-volumes');
-  var slider = document.getElementById('traj-vol-volume-slider');
-  var host = document.getElementById('traj-vol-volume-slider-ticks');
-  var ticks = host ? Array.from(host.querySelectorAll('[data-vol-index]')) : [];
-  function inactive(t) {
-    return !!t.disabled
-      || t.classList.contains('cryo-vslice-volume-slider-tick--inactive');
-  }
-  return {
-    buttonLabel: btn ? btn.textContent.replace(/\\s+/g, ' ').trim() : null,
-    buttonDisabled: btn ? !!btn.disabled : null,
-    sliderMax: slider ? Number(slider.max) : null,
-    tickCount: ticks.length,
-    inactiveTicks: ticks.filter(inactive).length,
-    inactiveIndices: ticks
-      .map(function (t, i) { return inactive(t) ? i : -1; })
-      .filter(function (i) { return i >= 0; })
-  };
-}
-"""
-
-
-def trajectory_volume_slider_state(page) -> dict:
-    """Decode/Render button state alongside the volume slider's tick activity.
-
-    These are the two ends of the readiness accounting that ``TrajectoryVolumeState``
-    computes: the button offers outstanding work, and each inactive tick is a slot the
-    slider must not stop on. They are meant to agree exactly.
-    """
-    return page.evaluate(_TRAJECTORY_VOLUME_SLIDER_STATE_JS)
 
 
 def dashboard_page_webgl_alive(page) -> bool:
@@ -1946,943 +1562,6 @@ def dashboard_page_webgl_alive(page) -> bool:
     )
 
 
-def explorer_open_scatter_ready(
-    page, base_url: str, *, timeout_ms: int = DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-) -> dict:
-    """Load ``/explorer`` and wait until the scatter is drawn and its events wired."""
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/explorer", wait_until="domcontentloaded", timeout=timeout_ms)
-    info = _dashboard_smoke_wait_plot_ready(page, "scatter", timeout_ms=timeout_ms)
-    # ``wireUpPlotlyEvents`` runs with the highlight trace, so its presence means the
-    # ``plotly_selected`` handler is attached and a synthetic commit will be seen.
-    page.wait_for_function(
-        """() => {
-          var gd = document.getElementById('scatter');
-          return !!(gd && gd.data && gd.data.length >= 2);
-        }""",
-        timeout=timeout_ms,
-    )
-    return info
-
-
 # ---------------------------------------------------------------------------
 # Dashboard browser smoke orchestrators (thin wrappers used by *BrowserSmoke)
 # ---------------------------------------------------------------------------
-
-
-def dashboard_smoke_particle_explorer(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-    cache_size: int | None = DASHBOARD_BROWSER_SMOKE_CACHE_SIZE,
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/explorer", wait_until="domcontentloaded", timeout=timeout_ms)
-    info = _dashboard_smoke_wait_plot_ready(page, "scatter", timeout_ms=timeout_ms)
-
-    _dashboard_smoke_clear_explorer_cache_if_any(page, timeout_ms=timeout_ms)
-    _dashboard_smoke_ensure_panel_open(page, "cache-panel-toggle")
-    if cache_size is not None:
-        page.fill("#montage-cache-size-input", str(cache_size))
-    btn = page.locator("#btn-expand-cache")
-    btn.wait_for(state="visible", timeout=30_000)
-    if btn.is_disabled():
-        meta = page.evaluate(
-            """() => {
-              var b = document.getElementById('btn-expand-cache');
-              return { title: b && b.title, text: b && b.textContent };
-            }"""
-        )
-        raise RuntimeError(f"Build cache disabled: {meta!r}")
-
-    btn.click()
-    _dashboard_smoke_preload_overlay_hidden(page, timeout_ms=timeout_ms)
-    page.wait_for_function(
-        """() => {
-          var st = document.getElementById('preload-status');
-          return st && /\\bcached\\b/i.test(st.textContent || '');
-        }""",
-        timeout=timeout_ms,
-    )
-
-    preload = page.evaluate(
-        """() => {
-          var st = document.getElementById('preload-status');
-          var txt = st ? st.textContent.trim() : '';
-          var m = txt.match(/([\\d,]+)\\s+images\\s+cached/i);
-          return { status: txt, cached: m ? parseInt(m[1].replace(/,/g, ''), 10) : 0 };
-        }"""
-    )
-    if not preload.get("cached"):
-        raise RuntimeError(f"cache not populated: {preload!r}")
-
-    _dashboard_smoke_ensure_panel_open(page, "image-grid-menu-toggle")
-    view_btn = page.locator("#btn-view-images")
-    if view_btn.is_disabled():
-        raise RuntimeError("Load all images button still disabled after cache build")
-    view_btn.click()
-
-    page.wait_for_selector("#montage-grid img[src]:not([src=''])", timeout=timeout_ms)
-    img_count = page.locator("#montage-grid img[src]:not([src=''])").count()
-
-    resample = page.locator("#btn-montage-resample-cache")
-    if resample.count() and not resample.is_disabled():
-        resample.click()
-        page.wait_for_function(
-            """() => {
-              var gd = document.getElementById('scatter');
-              return gd && gd.data && gd.data.length > 1 && gd.data[1] && gd.data[1].x;
-            }""",
-            timeout=30_000,
-        )
-
-    letters = page.evaluate(
-        """() => {
-          var glyphs = document.querySelectorAll('.cryo-explorer-grid-letter-glyph');
-          var sample = Array.from(glyphs).slice(0, 5).map(function(el) { return el.textContent; });
-          return { count: glyphs.length, sample: sample.join('') };
-        }"""
-    )
-    return {
-        "scatter_points": info.get("n"),
-        "cached_images": preload.get("cached"),
-        "grid_images": img_count,
-        "scatter_letters": letters,
-    }
-
-
-def dashboard_smoke_landscape_volpca(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict | None:
-    base = base_url.rstrip("/")
-    page.goto(
-        f"{base}/landscape-volpca", wait_until="domcontentloaded", timeout=timeout_ms
-    )
-    if page.locator("#volsketch").count() == 0:
-        body = page.inner_text("body")
-        if "landscape" in body.lower() or "analyze_landscape" in body:
-            return None
-        raise RuntimeError("landscape-volpca page missing #volsketch")
-    info = _dashboard_smoke_wait_plot_ready(page, "volsketch", timeout_ms=timeout_ms)
-
-    page.wait_for_function(
-        """() => {
-          var b = document.getElementById('volsketch-random-sel');
-          return b && !b.disabled;
-        }""",
-        timeout=timeout_ms,
-    )
-    page.click("#volsketch-random-sel")
-    page.wait_for_function(
-        """() => {
-          var gd = document.getElementById('volsketch');
-          if (!gd || !gd.data) return false;
-          for (var i = 0; i < gd.data.length; i++) {
-            if (gd.data[i] && gd.data[i].name === 'cdrgnVolSelectionOverlay') return true;
-          }
-          return false;
-        }""",
-        timeout=30_000,
-    )
-
-    overlay = page.evaluate(
-        """() => {
-          var gd = document.getElementById('volsketch');
-          var P = window.CryoPlotlyArrays;
-          if (!gd || !P || !gd.data) return { traces: 0 };
-          var overlayIdx = -1;
-          for (var i = 0; i < gd.data.length; i++) {
-            if (gd.data[i] && gd.data[i].name === 'cdrgnVolSelectionOverlay') overlayIdx = i;
-          }
-          var tr = overlayIdx >= 0 ? gd.data[overlayIdx] : null;
-          var texts = tr && tr.text ? P.length(tr.text) : 0;
-          return { overlayIdx: overlayIdx, overlayTexts: texts };
-        }"""
-    )
-    if overlay.get("overlayIdx", -1) < 0 or overlay.get("overlayTexts", 0) < 1:
-        raise RuntimeError(f"vol selection overlay missing letters: {overlay!r}")
-    return {"scatter_points": info.get("n"), **overlay}
-
-
-def dashboard_smoke_landscape_full_3d(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict | None:
-    base = base_url.rstrip("/")
-    page.goto(
-        f"{base}/landscape-full-3d", wait_until="domcontentloaded", timeout=timeout_ms
-    )
-    if page.locator("#latent3d").count() == 0:
-        body = page.inner_text("body")
-        if "analyze_landscape_full" in body or "need" in body.lower():
-            return None
-        raise RuntimeError("unexpected landscape-full-3d page without #latent3d")
-
-    info = _dashboard_smoke_wait_plot_ready(page, "latent3d", timeout_ms=timeout_ms)
-    page.wait_for_function(
-        """() => {
-          var b = document.getElementById('l3dva-random-sel');
-          return b && !b.disabled;
-        }""",
-        timeout=timeout_ms,
-    )
-    page.click("#l3dva-random-sel")
-    page.wait_for_function(
-        """() => {
-          var gd = document.getElementById('latent3d');
-          var anns = gd && gd.layout && gd.layout.scene && gd.layout.scene.annotations;
-          return anns && anns.length > 0;
-        }""",
-        timeout=timeout_ms,
-    )
-    ann = page.evaluate(
-        """() => {
-          var gd = document.getElementById('latent3d');
-          var anns = (gd && gd.layout && gd.layout.scene && gd.layout.scene.annotations) || [];
-          return {
-            count: anns.length,
-            sample: anns.slice(0, 3).map(function(a) { return String(a.text || ''); }),
-          };
-        }"""
-    )
-    if ann.get("count", 0) < 1:
-        raise RuntimeError(f"no scene annotations after random vol selection: {ann!r}")
-    return {"scatter_points": info.get("n"), **ann}
-
-
-def _dashboard_smoke_eval_plot(page, plot_id: str) -> dict:
-    return page.evaluate(
-        """(plotId) => {
-          var gd = document.getElementById(plotId);
-          var P = window.CryoPlotlyArrays;
-          if (!gd || !P || !gd.data || !gd.data[0]) {
-            return { traces: 0, points: 0, trace0type: '' };
-          }
-          return {
-            traces: gd.data.length,
-            points: P.length(gd.data[0].x),
-            trace0type: String(gd.data[0].type || ''),
-          };
-        }""",
-        plot_id,
-    )
-
-
-def _dashboard_smoke_wait_pairplot_image(page, *, timeout_ms: int) -> str:
-    page.wait_for_function(
-        """() => {
-          var img = document.getElementById('pairplot');
-          var vp = document.getElementById('pairplot-viewport');
-          return img && img.src && img.src.length > 32
-            && vp && vp.getAttribute('aria-busy') === 'false';
-        }""",
-        timeout=timeout_ms,
-    )
-    src = page.evaluate(
-        """() => {
-      var img = document.getElementById('pairplot');
-      return img ? String(img.src || '') : '';
-    }"""
-    )
-    if not src:
-        raise RuntimeError("pairplot image missing src")
-    return src
-
-
-def dashboard_smoke_index(
-    page, base_url: str, *, timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/", wait_until="domcontentloaded", timeout=timeout_ms)
-    page.wait_for_selector(".landing-cards", timeout=timeout_ms)
-    links = page.evaluate(
-        """() => Array.from(document.querySelectorAll('a.landing-card-link'))
-          .map(function(a) { return a.getAttribute('href') || ''; })"""
-    )
-    required_cards = {"/explorer", "/pairplot", "/latent-3d", "/command-builder"}
-    missing_cards = sorted(required_cards - set(links))
-    if missing_cards:
-        raise RuntimeError(f"landing page missing card links: {missing_cards}")
-    body_text = page.inner_text("body")
-    for link in required_cards:
-        if link not in body_text and link not in links:
-            raise RuntimeError(f"landing page missing reference to {link!r}")
-    return {
-        "landing_links": len(links),
-        "card_links": links,
-        "has_trajectory": "/trajectory" in links,
-        "has_landscape_volpca": "/landscape-volpca" in links,
-        "mentions_volume_landscapes": "3D volume landscapes" in body_text,
-        "trajectory_ineligible_note": "CUDA-enabled machine" in body_text,
-    }
-
-
-def dashboard_smoke_latent_3d_camera_on_covariate_change(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict:
-    """Discrete colour-covariate reload must not reset the latent-3d orbit."""
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/latent-3d", wait_until="domcontentloaded", timeout=timeout_ms)
-    _dashboard_smoke_wait_plot_ready(page, "latent3d", timeout_ms=timeout_ms)
-    _dashboard_smoke_wait_latent3d_overlay_hidden(page, timeout_ms=timeout_ms)
-    cam_before = _dashboard_smoke_wait_scene_camera(
-        page, "latent3d", timeout_ms=timeout_ms
-    )
-
-    page.wait_for_function(
-        """() => {
-          var el = document.getElementById('sc');
-          return el && el.options && el.options.length > 1;
-        }""",
-        timeout=timeout_ms,
-    )
-    _dashboard_smoke_set_select_value(page, "sc", "labels")
-    page.wait_for_function(
-        """() => {
-          var switches = document.getElementById('latent3d-color-discrete-switches');
-          return switches && switches.querySelectorAll('button, label, input').length > 0;
-        }""",
-        timeout=timeout_ms,
-    )
-    _dashboard_smoke_wait_latent3d_overlay_hidden(page, timeout_ms=timeout_ms)
-    cam_after = _dashboard_smoke_wait_scene_camera(
-        page, "latent3d", timeout_ms=timeout_ms
-    )
-    stable = _dashboard_smoke_cameras_match(cam_before, cam_after)
-    if not stable:
-        raise RuntimeError(
-            f"latent3d camera changed after covariate switch: {cam_before!r} -> {cam_after!r}"
-        )
-    return {
-        "camera_stable": stable,
-        "eye_before": cam_before["eye"],
-        "eye_after": cam_after["eye"],
-    }
-
-
-def dashboard_smoke_latent_3d(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/latent-3d", wait_until="domcontentloaded", timeout=timeout_ms)
-    info = _dashboard_smoke_wait_plot_ready(page, "latent3d", timeout_ms=timeout_ms)
-    plot0 = _dashboard_smoke_eval_plot(page, "latent3d")
-    if plot0.get("trace0type") != "scatter3d":
-        raise RuntimeError(f"expected scatter3d trace, got {plot0!r}")
-
-    page.wait_for_function(
-        """() => {
-          var el = document.getElementById('sc');
-          return el && el.options && el.options.length > 1;
-        }""",
-        timeout=timeout_ms,
-    )
-    _dashboard_smoke_set_select_value(page, "sc", "labels")
-    page.wait_for_function(
-        """() => {
-          var switches = document.getElementById('latent3d-color-discrete-switches');
-          return switches && switches.querySelectorAll('button, label, input').length > 0;
-        }""",
-        timeout=timeout_ms,
-    )
-    discrete_n = page.locator(
-        "#latent3d-color-discrete-switches button, #latent3d-color-discrete-switches label"
-    ).count()
-    return {
-        "scatter_points": info.get("n"),
-        "discrete_legend_toggles": discrete_n,
-        **plot0,
-    }
-
-
-def dashboard_smoke_pairplot(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/pairplot", wait_until="domcontentloaded", timeout=timeout_ms)
-    src0 = _dashboard_smoke_wait_pairplot_image(page, timeout_ms=timeout_ms)
-    page.click('input[name="upper_style"][value="hex"]')
-    page.wait_for_function(
-        """(prev) => {
-          var img = document.getElementById('pairplot');
-          return img && img.src && img.src !== prev;
-        }""",
-        arg=src0,
-        timeout=timeout_ms,
-    )
-    src1 = page.evaluate("() => document.getElementById('pairplot').src")
-    return {
-        "initial_src_len": len(src0),
-        "hex_src_len": len(src1),
-        "src_changed": src1 != src0,
-    }
-
-
-def dashboard_smoke_trajectory(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict | None:
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/trajectory", wait_until="domcontentloaded", timeout=timeout_ms)
-    if page.locator("#scatter").count() == 0:
-        body = page.inner_text("body")
-        if "CUDA" in body or "GPU" in body or "weights" in body.lower():
-            return None
-        raise RuntimeError(
-            "trajectory page missing #scatter without known ineligible message"
-        )
-    info = _dashboard_smoke_wait_plot_ready(page, "scatter", timeout_ms=timeout_ms)
-    page.wait_for_function(
-        """() => {
-          var overlay = document.getElementById('traj-glyph-overlay');
-          var picker = document.getElementById('vslice-volume-picker-rows');
-          var hasGlyph = !!(overlay && overlay.querySelector('.cryo-traj-glyph-path'));
-          var pickerBtns = picker
-            ? picker.querySelectorAll('.cryo-vslice-vol-btn').length
-            : 0;
-          return hasGlyph && pickerBtns >= 2;
-        }""",
-        timeout=timeout_ms,
-    )
-    before = _dashboard_smoke_trajectory_state(page)
-    page.click("#btn-anchor-random")
-    page.wait_for_function(
-        """() => {
-          var st = document.getElementById('traj-status');
-          var txt = st ? st.textContent || '' : '';
-          if (/manual selection ready|anchor path|latent z ready|selection and volumes ready|added \\d+ random/i.test(txt)) {
-            return true;
-          }
-          var overlay = document.getElementById('traj-glyph-overlay');
-          return !!(overlay && overlay.querySelectorAll('.cryo-traj-glyph-marker').length >= 2);
-        }""",
-        timeout=timeout_ms,
-    )
-    after = _dashboard_smoke_trajectory_state(page)
-    return {
-        "scatter_points": info.get("n"),
-        "glyph_markers_before_anchor": before.get("glyph_markers"),
-        "glyph_markers_after_anchor": after.get("glyph_markers"),
-        "active_picker_before_anchor": before.get("active_picker_buttons"),
-        "active_picker_after_anchor": after.get("active_picker_buttons"),
-    }
-
-
-def _dashboard_smoke_trajectory_state(page) -> dict:
-    return page.evaluate(
-        """() => {
-          var overlay = document.getElementById('traj-glyph-overlay');
-          return {
-            glyph_markers: overlay
-              ? overlay.querySelectorAll('.cryo-traj-glyph-marker').length
-              : 0,
-            active_picker_buttons: document.querySelectorAll(
-              '.cryo-vslice-vol-btn--active'
-            ).length,
-          };
-        }"""
-    )
-
-
-def _dashboard_smoke_volume_viewer_ready(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict | None:
-    """Navigate to trajectory creator (integrated volume viewer) and wait for manual picker."""
-    base = base_url.rstrip("/")
-    page.goto(
-        f"{base}/trajectory",
-        wait_until="domcontentloaded",
-        timeout=timeout_ms,
-    )
-    if page.locator("#vslice-canvas").count() == 0:
-        body = page.inner_text("body")
-        if "CUDA" in body or "GPU" in body or "weights" in body.lower():
-            return None
-        raise RuntimeError(
-            "volume slice viewer missing #vslice-canvas without known ineligible message"
-        )
-    scatter_info = _dashboard_smoke_wait_plot_ready(
-        page, "scatter", timeout_ms=timeout_ms
-    )
-    page.wait_for_function(
-        """() => {
-          var manual = document.getElementById('traj-mode-manual');
-          var picker = document.getElementById('vslice-volume-picker-rows');
-          if (!manual || !manual.checked) return false;
-          if (!picker) return false;
-          return picker.querySelectorAll('.cryo-vslice-vol-btn').length > 0;
-        }""",
-        timeout=timeout_ms,
-    )
-    picker_count = page.evaluate(
-        """() => {
-          var picker = document.getElementById('vslice-volume-picker-rows');
-          return picker
-            ? picker.querySelectorAll('.cryo-vslice-vol-btn').length
-            : 0;
-        }"""
-    )
-    return {
-        "scatter_points": scatter_info.get("n"),
-        "volume_picker_buttons": int(picker_count),
-        "canvas_present": page.locator("#vslice-canvas").count() > 0,
-    }
-
-
-def dashboard_smoke_rerender_manual_volumes(
-    page,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> None:
-    """Trajectory creator: click Decode/render volumes and wait for ChimeraX load."""
-    page.wait_for_function(
-        """() => {
-          var btn = document.getElementById('btn-generate-volumes');
-          return !!(btn && !btn.hidden);
-        }""",
-        timeout=timeout_ms,
-    )
-    page.wait_for_function(
-        """() => {
-          var btn = document.getElementById('btn-generate-volumes');
-          return !!(btn && !btn.disabled);
-        }""",
-        timeout=timeout_ms,
-    )
-    page.click("#btn-generate-volumes")
-    page.wait_for_function(
-        """() => {
-          var btn = document.getElementById('btn-generate-volumes');
-          var txt = btn ? (btn.textContent || '') : '';
-          if (/decoding|rendering/i.test(txt)) return false;
-          var overlay = document.getElementById('vslice-rendering-overlay');
-          if (overlay && !overlay.hidden) return false;
-          var preview = document.getElementById('vslice-chimerax-preview');
-          if (preview && !preview.hidden && preview.src) return true;
-          var cx = document.getElementById('traj-vol-backend-chimerax');
-          if (cx && cx.checked && !cx.disabled) return true;
-          var title = btn ? (btn.title || '') : '';
-          return !!(btn && btn.disabled
-            && /already (available|match)|volumes and chimeraX images are already available/i.test(title));
-        }""",
-        timeout=timeout_ms,
-    )
-
-
-def dashboard_smoke_activate_vtk_backend(
-    page,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> None:
-    """Load slice volume data, then switch to VTK (needs ``volume_b64``)."""
-    page.wait_for_function(
-        """() => {
-          var slice = document.getElementById('traj-vol-backend-slice');
-          var vtk = document.getElementById('traj-vol-backend-vtk');
-          return !!(slice && !slice.disabled && vtk && !vtk.disabled);
-        }""",
-        timeout=timeout_ms,
-    )
-    page.click("label[for='traj-vol-backend-slice']")
-    page.wait_for_function(
-        """() => {
-          var slice = document.getElementById('traj-vol-backend-slice');
-          var canvas = document.getElementById('vslice-canvas');
-          return !!(slice && slice.checked && canvas && !canvas.hidden);
-        }""",
-        timeout=timeout_ms,
-    )
-    page.click("label[for='traj-vol-backend-vtk']")
-    page.wait_for_function(
-        """() => {
-          var vtk = document.getElementById('traj-vol-backend-vtk');
-          var vtkHost = document.getElementById('vslice-vtk-container');
-          return !!(vtk && vtk.checked && !vtk.disabled
-            && vtkHost && !vtkHost.hidden);
-        }""",
-        timeout=timeout_ms,
-    )
-
-
-def dashboard_smoke_select_volume_backend(
-    page,
-    backend: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> None:
-    """Select a volume render backend via the radio ``change`` handler."""
-    backend = backend.lower()
-    radio_id = f"traj-vol-backend-{backend}"
-    page.evaluate(
-        """(rid) => {
-          var el = document.getElementById(rid);
-          if (!el || el.disabled) throw new Error('backend unavailable: ' + rid);
-          el.checked = true;
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        }""",
-        radio_id,
-    )
-    page.wait_for_function(
-        f"""() => {{
-          var el = document.getElementById('{radio_id}');
-          return !!(el && el.checked && !el.disabled);
-        }}""",
-        timeout=timeout_ms,
-    )
-
-
-def dashboard_smoke_volume_viewer(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict | None:
-    """Trajectory creator: manual k-means/PC picker and slice canvas."""
-    return _dashboard_smoke_volume_viewer_ready(page, base_url, timeout_ms=timeout_ms)
-
-
-def dashboard_smoke_particle_explorer_panels(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict:
-    """Verify volume-explorer panel chrome is present (needs mocked eligibility)."""
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/explorer", wait_until="domcontentloaded", timeout=timeout_ms)
-    _dashboard_smoke_wait_plot_ready(page, "scatter", timeout_ms=timeout_ms)
-    panel_ids = [
-        "cache-panel-toggle",
-        "image-grid-menu-toggle",
-        "color-selection-panel-toggle",
-        "volumes-panel-toggle",
-        "btn-expand-cache",
-        "montage-cache-size-input",
-        "image-cache-progress",
-        "cryo-explorer-cache-panel-body",
-        "color-selection-panel-body",
-        "volumes-panel-body",
-        "color-discrete-switches",
-        "image-grid-panel-shell",
-    ]
-    for pid in panel_ids:
-        page.wait_for_selector(f"#{pid}", state="attached", timeout=timeout_ms)
-    checks = page.evaluate(
-        """() => ({
-          progressbar: !!document.querySelector('#image-cache-progress[role="progressbar"]'),
-          legendPrimitives: !!document.querySelector('script[src*="cryo_cc_legend_primitives"]'),
-          legendModule: !!document.querySelector('script[src*="color_covariate_legend"]'),
-        })"""
-    )
-    if not checks.get("progressbar"):
-        raise RuntimeError("image-cache-progress missing progressbar role")
-    if not checks.get("legendPrimitives") or not checks.get("legendModule"):
-        raise RuntimeError(f"explorer legend scripts missing: {checks!r}")
-    return {"panels": len(panel_ids), "volumes_panel": True, **checks}
-
-
-def dashboard_smoke_particle_explorer_no_volumes_panel(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/explorer", wait_until="domcontentloaded", timeout=timeout_ms)
-    _dashboard_smoke_wait_plot_ready(page, "scatter", timeout_ms=timeout_ms)
-    has_volumes = page.locator("#volumes-panel-toggle").count() > 0
-    if has_volumes:
-        raise RuntimeError("volumes panel present on ineligible explorer page")
-    return {"volumes_panel": False}
-
-
-def dashboard_smoke_command_builder(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(
-        f"{base}/command-builder", wait_until="domcontentloaded", timeout=timeout_ms
-    )
-    # ``#cmd-out`` lives in a max-height dock and is often clipped (not "visible").
-    page.wait_for_selector("#cmd-form", state="attached", timeout=timeout_ms)
-    page.wait_for_selector("#cmd-out", state="attached", timeout=timeout_ms)
-    out0 = page.evaluate(
-        """() => {
-          var el = document.getElementById('cmd-out');
-          return el ? (el.textContent || '') : '';
-        }"""
-    )
-    if "cryodrgn" not in out0:
-        raise RuntimeError(f"cmd-out missing cryodrgn prefix: {out0[:80]!r}")
-    out_height = page.evaluate(
-        """() => {
-          var el = document.getElementById('cmd-out');
-          return el ? el.getBoundingClientRect().height : 0;
-        }"""
-    )
-    if out_height < 8:
-        raise RuntimeError(f"cmd-out has no visible height: {out_height!r}")
-    initial_cmd_type = page.evaluate(
-        """() => {
-          var sel = document.getElementById('cmd-type');
-          return sel ? sel.value : '';
-        }"""
-    )
-    _dashboard_smoke_set_select_value(page, "cmd-type", "abinit")
-    page.wait_for_function(
-        """() => {
-          var out = document.getElementById('cmd-out');
-          return out && /\\babinit\\b/.test(out.textContent || '');
-        }""",
-        timeout=timeout_ms,
-    )
-    out1 = page.evaluate(
-        """() => {
-          var el = document.getElementById('cmd-out');
-          return el ? (el.textContent || '') : '';
-        }"""
-    )
-    return {
-        "initial_has_train_vae": "train_vae" in out0,
-        "initial_cmd_type": initial_cmd_type,
-        "initial_cmd_out_height": out_height,
-        "switched_to_abinit": "abinit" in out1,
-    }
-
-
-def dashboard_smoke_particle_explorer_color_covariate(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/explorer", wait_until="domcontentloaded", timeout=timeout_ms)
-    info = _dashboard_smoke_wait_plot_ready(page, "scatter", timeout_ms=timeout_ms)
-    page.wait_for_function(
-        """() => {
-          var el = document.getElementById('sc');
-          return el && el.options && el.options.length > 1;
-        }""",
-        timeout=timeout_ms,
-    )
-    _dashboard_smoke_set_select_value(page, "sc", "labels")
-    page.wait_for_function(
-        """() => {
-          var t = document.getElementById('color-selection-panel-toggle');
-          return t && t.getAttribute('aria-disabled') === 'false';
-        }""",
-        timeout=timeout_ms,
-    )
-    _dashboard_smoke_ensure_panel_open(page, "color-selection-panel-toggle")
-    page.wait_for_function(
-        """() => {
-          var switches = document.getElementById('color-discrete-switches');
-          return switches && switches.querySelectorAll('button, label, input').length > 0;
-        }""",
-        timeout=timeout_ms,
-    )
-    toggles = page.locator(
-        "#color-discrete-switches button, #color-discrete-switches label"
-    ).count()
-    plot = _dashboard_smoke_eval_plot(page, "scatter")
-    return {
-        "scatter_points": info.get("n"),
-        "discrete_toggles": toggles,
-        "points_after_color": plot.get("points"),
-    }
-
-
-def dashboard_smoke_particle_explorer_cache_expand(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-    initial_size: int = 10,
-    expanded_size: int = 20,
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(f"{base}/explorer", wait_until="domcontentloaded", timeout=timeout_ms)
-    _dashboard_smoke_wait_plot_ready(page, "scatter", timeout_ms=timeout_ms)
-    _dashboard_smoke_clear_explorer_cache_if_any(page, timeout_ms=timeout_ms)
-    _dashboard_smoke_ensure_panel_open(page, "cache-panel-toggle")
-    page.fill("#montage-cache-size-input", str(initial_size))
-    expand = page.locator("#btn-expand-cache")
-    expand.wait_for(state="visible", timeout=timeout_ms)
-    if expand.is_disabled():
-        raise RuntimeError(
-            f"expand cache disabled before initial build (size={initial_size})"
-        )
-    expand.click()
-    _dashboard_smoke_preload_overlay_hidden(page, timeout_ms=timeout_ms)
-    page.wait_for_function(
-        """(minN) => {
-          var st = document.getElementById('preload-status');
-          if (!st) return false;
-          var m = (st.textContent || '').match(/([\\d,]+)\\s+images\\s+cached/i);
-          return m && parseInt(m[1].replace(/,/g, ''), 10) >= minN;
-        }""",
-        arg=initial_size,
-        timeout=timeout_ms,
-    )
-    have0 = page.evaluate(
-        """() => {
-          var st = document.getElementById('preload-status');
-          var m = (st && st.textContent || '').match(/([\\d,]+)\\s+images\\s+cached/i);
-          return m ? parseInt(m[1].replace(/,/g, ''), 10) : 0;
-        }"""
-    )
-    page.fill("#montage-cache-size-input", str(expanded_size))
-    expand.click()
-    _dashboard_smoke_preload_overlay_hidden(page, timeout_ms=timeout_ms)
-    page.wait_for_function(
-        """(minN) => {
-          var st = document.getElementById('preload-status');
-          if (!st) return false;
-          var m = (st.textContent || '').match(/([\\d,]+)\\s+images\\s+cached/i);
-          return m && parseInt(m[1].replace(/,/g, ''), 10) >= minN;
-        }""",
-        arg=expanded_size,
-        timeout=timeout_ms,
-    )
-    have1 = page.evaluate(
-        """() => {
-          var st = document.getElementById('preload-status');
-          var m = (st && st.textContent || '').match(/([\\d,]+)\\s+images\\s+cached/i);
-          return m ? parseInt(m[1].replace(/,/g, ''), 10) : 0;
-        }"""
-    )
-    if have1 <= have0:
-        raise RuntimeError(f"cache did not expand: {have0} -> {have1}")
-    return {"initial_cached": have0, "expanded_cached": have1}
-
-
-def dashboard_smoke_landscape_volpca_clear_selection(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(
-        f"{base}/landscape-volpca", wait_until="domcontentloaded", timeout=timeout_ms
-    )
-    _dashboard_smoke_wait_plot_ready(page, "volsketch", timeout_ms=timeout_ms)
-    page.click("#volsketch-random-sel")
-    page.wait_for_function(
-        """() => {
-          var gd = document.getElementById('volsketch');
-          if (!gd || !gd.data) return false;
-          for (var i = 0; i < gd.data.length; i++) {
-            if (gd.data[i] && gd.data[i].name === 'cdrgnVolSelectionOverlay') return true;
-          }
-          return false;
-        }""",
-        timeout=30_000,
-    )
-    page.click("#volsketch-clear-sel")
-    page.wait_for_function(
-        """() => {
-          var summary = document.getElementById('volsketch-sel-summary');
-          var txt = summary ? summary.textContent || '' : '';
-          return /0\\/\\d+ sketched|No sketched volumes selected/i.test(txt);
-        }""",
-        timeout=timeout_ms,
-    )
-    return {"overlay_cleared": True}
-
-
-def dashboard_smoke_landscape_volpca_axis_reload(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict:
-    base = base_url.rstrip("/")
-    page.goto(
-        f"{base}/landscape-volpca", wait_until="domcontentloaded", timeout=timeout_ms
-    )
-    info = _dashboard_smoke_wait_plot_ready(page, "volsketch", timeout_ms=timeout_ms)
-    before = _dashboard_smoke_eval_plot(page, "volsketch")
-    options = page.evaluate(
-        """() => Array.from(document.querySelectorAll('#volsketch-pcx option'))
-          .map(function(o) { return o.value; })
-          .filter(Boolean)"""
-    )
-    if len(options) < 2:
-        raise RuntimeError(f"need >=2 vol PCA axis options, got {options!r}")
-    alt = options[1] if options[0] == page.input_value("#volsketch-pcx") else options[0]
-    page.select_option("#volsketch-pcx", alt)
-    page.wait_for_function(
-        """(prev) => {
-          var gd = document.getElementById('volsketch');
-          var P = window.CryoPlotlyArrays;
-          if (!gd || !P || !gd.data || !gd.data[0]) return false;
-          var pts = P.length(gd.data[0].x);
-          return pts > 0 && pts === prev;
-        }""",
-        arg=before.get("points"),
-        timeout=timeout_ms,
-    )
-    after = _dashboard_smoke_eval_plot(page, "volsketch")
-    return {"scatter_points": info.get("n"), "axis": alt, **after}
-
-
-def dashboard_smoke_landscape_full_3d_clear_selection(
-    page,
-    base_url: str,
-    *,
-    timeout_ms: int = DASHBOARD_BROWSER_SMOKE_TIMEOUT_MS,
-) -> dict | None:
-    base = base_url.rstrip("/")
-    page.goto(
-        f"{base}/landscape-full-3d", wait_until="domcontentloaded", timeout=timeout_ms
-    )
-    if page.locator("#latent3d").count() == 0:
-        body = page.inner_text("body")
-        if "analyze_landscape_full" in body or "need" in body.lower():
-            return None
-        raise RuntimeError("unexpected landscape-full-3d page without #latent3d")
-    _dashboard_smoke_wait_plot_ready(page, "latent3d", timeout_ms=timeout_ms)
-    page.click("#l3dva-random-sel")
-    page.wait_for_function(
-        """() => {
-          var gd = document.getElementById('latent3d');
-          var anns = gd && gd.layout && gd.layout.scene && gd.layout.scene.annotations;
-          return anns && anns.length > 0;
-        }""",
-        timeout=timeout_ms,
-    )
-    page.click("#l3dva-clear-sel")
-    page.wait_for_function(
-        """() => {
-          var gd = document.getElementById('latent3d');
-          var anns = gd && gd.layout && gd.layout.scene && gd.layout.scene.annotations;
-          return !anns || anns.length === 0;
-        }""",
-        timeout=timeout_ms,
-    )
-    return {"annotations_cleared": True}

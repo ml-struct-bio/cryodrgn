@@ -1,7 +1,13 @@
-"""Dashboard 3-D scatterplot (Plotly ``scatter3d``) API, plot JSON, and client contracts.
+"""The 3-D latent page and the 3-D landscape page.
 
-Covers ``scatter3d_z_json``, ``/api/scatter3d_z*``, latent-3D preview/GIF routes, and
-``plotly_scatter3d_scene.js`` / ``latent_3d.html`` orbit-preservation behaviour.
+Journeys come first: a user colours, filters, turns and animates the plot, and the page is
+compared with what the server holds. Each plot is a WebGL scene. What the page gives the
+plot (``points()``) is checked in any browser; the view on screen (camera, limits) is
+checked where the scene can redraw (``open_with_webgl()``), which the tests' software
+renderer cannot: run with a GPU-backed browser for those (see ``DASHBOARD_TESTS.md``).
+
+Then the replies of the routes behind the two pages, and last two tables: the rules of
+``plotly_scatter3d_scene.js`` for keeping a view, and two computations.
 """
 
 from __future__ import annotations
@@ -9,1073 +15,940 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shutil
+from collections import Counter
 from io import BytesIO
-from typing import Any
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
-
 from PIL import Image
 from plotly.colors import sample_colorscale
 
-from cryodrgn.dashboard import plots_scatter as plots_scatter_mod
-from cryodrgn.dashboard.column_names import (
-    VOL_LANDSCAPE_3D_PLOT_DF_ROW,
-    VOL_LANDSCAPE_IS_SKETCH_CENTROID,
-    VOL_LANDSCAPE_NEAREST_SKETCH_VOL,
-)
-from cryodrgn.dashboard.data import DashboardExperiment
+from cryodrgn import utils
+from cryodrgn.dashboard import app as dash_app
+from cryodrgn.dashboard.column_names import VOL_LANDSCAPE_IS_SKETCH_CENTROID
 from cryodrgn.dashboard.plots_color_covariate import (
-    covariate_row_filter_key,
     numeric_array_to_plotly_hex,
     plotly_color_to_hex,
-    _stable_discrete_covariate_hex_map,
 )
 from cryodrgn.dashboard.plots_figure_utils import (
     _subsample_preserving_sketch_centroids,
 )
-from cryodrgn.dashboard.plots_scatter import (
-    _SCATTER3D_FILTERED_MARKER_SIZE_ARRAY_BOOST,
-    _scatter3d_apply_filter_visibility_sizes,
-    _scatter3d_marker_sizes_with_legend_filter,
-    scatter3d_discrete_level_png_bytes,
-    scatter3d_z_json,
-)
-from cryodrgn.dashboard.plot_gif_utils import png_base64_frames_to_gif_bytes
 from tests.conftest import (
     DASHBOARD_ANALYZE_EPOCH,
     decode_plotly_figure,
-    decode_plotly_value,
-    plotly_trace_array,
     png_b64_rgb,
+)
+from tests.dashboard_browser_support import HeldReplies
+from tests.dashboard_pages.controls import LOAD_FROM_FILE
+from tests.dashboard_pages.landscape import circled, uncircled
+from tests.dashboard_pages.latent3d import (
+    Landscape3dPage,
+    Latent3dPage,
+    autorange_of,
+    same_view,
 )
 
 pytestmark = pytest.mark.dashboard
 
-LATENT_Z_AXES = frozenset({"z0", "z1", "z2"})
-DEFAULT_POINT_CAP = 120_000
+
+@pytest.fixture
+def latent(browser_page, dashboard_live_url) -> Latent3dPage:
+    """The 3-D latent page, open on the fixture run."""
+    return Latent3dPage(browser_page, dashboard_live_url).open()
 
 
-def _scatter3d_figure(
-    exp: DashboardExperiment,
-    x: str,
-    y: str,
-    z: str,
-    color: str | None,
-    **kwargs: Any,
-) -> dict[str, Any]:
-    return decode_plotly_figure(
-        json.loads(scatter3d_z_json(exp, x, y, z, color, **kwargs))
+@pytest.fixture
+def landscape(browser_page, dashboard_landscape_full_live_url) -> Landscape3dPage:
+    """The 3-D landscape page of a run with landscape outputs, open."""
+    return Landscape3dPage(browser_page, dashboard_landscape_full_live_url).open()
+
+
+def _matches(plotted: dict, sent: dict) -> None:
+    """The plot holds, point for point, what the server sent (numbers to rounding)."""
+    for key, values in sent.items():
+        if values and all(isinstance(v, float) for v in values):
+            assert plotted[key] == pytest.approx(values, rel=1e-6), key
+        else:
+            assert plotted[key] == values, key
+
+
+def _fits_the_data(scene: dict, when: str = "") -> None:
+    """Every axis shows, and is fixed to, the limits of the column plotted on it."""
+    for axis, limits in zip("xyz", scene["limits"]):
+        wanted = autorange_of(limits["data"])
+        tolerance = 1e-4 * (limits["data"][1] - limits["data"][0])
+        for kind in ("shown", "fixed"):
+            assert limits[kind] == pytest.approx(wanted, abs=tolerance), (
+                f"{when}: the {axis} axis has {kind} limits {limits[kind]} for data "
+                f"spanning {limits['data']}"
+            )
+
+
+def _shown_limits(scene: dict) -> list:
+    return [edge for limits in scene["limits"] for edge in limits["shown"]]
+
+
+def _plots_all_it_offers(page: Latent3dPage) -> None:
+    """Every axis and every colour of the menus is plotted by the page's scatter route.
+
+    The page fills the menus and the route checks them again; on the landscape page the
+    two lists had drifted apart, which left entries that only produced an error.
+    """
+    state = page.state()
+    axes = state["axes_offered"]
+    assert len(axes) >= 3
+    for axis in axes:
+        y, z = [other for other in axes if other != axis][:2]
+        page.server_points(x=axis, y=y, z=z, color="none")
+    colours = [c for c in state["colours_offered"] if c not in ("none", LOAD_FROM_FILE)]
+    assert colours
+    for colour in colours:
+        values = page.server_points(color=colour)["value"]
+        assert None not in values, f"{colour} was accepted and left the points grey"
+
+
+# ---------------------------------------------------------------------------
+# Journeys: the 3-D latent page
+# ---------------------------------------------------------------------------
+
+
+class TestLatent3dPlot:
+    """A user colours and filters the 3-D latent plot.
+
+    What the page gives the plot is compared with what the server holds; that is the same
+    whether or not the browser can redraw the scene.
+    """
+
+    def test_each_choice_of_colour_and_axis_plots_what_the_server_sends(self, latent):
+        page = latent
+        assert page.state()["legend"] is None
+        _matches(page.points(), page.server_points())
+        _plots_all_it_offers(page)
+
+        page.choose_colour("labels")
+        state, points = page.state(), page.points()
+        _matches(points, page.server_points())
+        counted = {c["key"]: int(c["count"].split()[0]) for c in state["categories"]}
+        assert (state["legend"], counted) == ("discrete", Counter(points["value"]))
+        assert len(set(zip(points["value"], points["colour"]))) == len(counted)
+
+        key = state["categories"][0]["key"]
+        page.recolour_category(key, "#123456")
+        points = page.points()
+        _matches(points, page.server_points(recoloured={key: "#123456"}))
+        colours = set(zip(points["value"], points["colour"]))
+        assert (key, "#123456") in colours and len(colours) == len(counted)
+
+        page.choose_colour("znorm")
+        state, viridis = page.state(), page.points()
+        _matches(viridis, page.server_points())
+        assert (state["legend"], state["histogram"], state["palette_offered"]) == (
+            "continuous",
+            True,
+            True,
+        )
+
+        page.choose_palette("Magma")
+        magma = page.points()
+        _matches(magma, page.server_points())
+        assert magma["colour"] != viridis["colour"]
+        assert magma["value"] == viridis["value"]
+
+        page.choose_axis("x", "z3")
+        moved = page.points()
+        _matches(moved, page.server_points())
+        assert page.state()["plot"]["titles"] == ["z3", "z1", "z2"]
+        assert moved["x"] != magma["x"] and moved["y"] == magma["y"]
+
+        page.choose_axis("y", "z3")
+        state = page.state()
+        assert state["status"] == "Choose three different latent axes."
+        assert page.points() == moved, "a refused choice must leave the plot as it was"
+        refusal = "Choose three different axes before exporting a GIF."
+        assert page.refused_orbit_animation() == refusal
+
+    def test_legend_filters_hide_particles_and_leave_the_rest_in_place(self, latent):
+        """The filters hide points instead of removing them, so that the axes of the
+        scene do not move while a user switches categories on and off."""
+        page = latent
+        page.choose_colour("labels")
+        everything = page.points()
+        keys = [c["key"] for c in page.state()["categories"]]
+        labels = everything["value"]
+
+        def shown_after(act, *args) -> list:
+            act(*args)
+            points = page.points()
+            on = [c["key"] for c in page.state()["categories"] if c["on"]]
+            sent = page.server_points(filter={"kind": "discrete", "keys": on})
+            _matches(points, sent if len(on) < len(keys) else page.server_points())
+            for kept in ("row", "x", "y", "z", "colour"):
+                assert points[kept] == everything[kept], kept
+            return points["shown"]
+
+        off = shown_after(page.toggle_category, keys[1])
+        assert off == [label != keys[1] for label in labels]
+        only = shown_after(page.keep_only_category, keys[0])
+        assert only == [label == keys[0] for label in labels]
+        inverted = shown_after(page.invert_categories)
+        assert inverted == [label != keys[0] for label in labels]
+        assert all(shown_after(page.toggle_category, keys[0]))
+
+        page.choose_colour("znorm")
+        unfiltered = page.points()
+        page.click_histogram(0.5)
+        says, at_least = page.state()["threshold"], page.points()
+        level = float(says.split()[-1])
+        kept = [v for v, shown in zip(at_least["value"], at_least["shown"]) if shown]
+        hidden = [
+            v for v, shown in zip(at_least["value"], at_least["shown"]) if not shown
+        ]
+        assert says.startswith("Threshold: ≥") and kept and hidden
+        assert max(hidden) < level + 6e-4 and min(kept) > level - 6e-4
+        assert max(hidden) < min(kept)
+        for kept_as_it_was in ("row", "x", "y", "z", "colour"):
+            assert at_least[kept_as_it_was] == unfiltered[kept_as_it_was]
+
+        page.tick_histogram_box()
+        at_most = page.points()
+        assert page.state()["threshold"] == says.replace("≥", "≤")
+        assert at_most["shown"] == [not shown for shown in at_least["shown"]]
+
+    def test_a_second_colour_choice_wins_over_a_late_first_reply(self, latent):
+        page = latent
+
+        def for_labels(request) -> bool:
+            return json.loads(request.post_data or "{}").get("color") == "labels"
+
+        with HeldReplies(page.page, "**" + page.scatter_api, for_labels) as held:
+            page.choose_colour("labels", wait=False)
+            held.wait_for(1)
+            page.choose_colour("znorm", wait=False)
+            page.wait_state("s.legend === 'continuous' && s.histogram && !s.drawing")
+            held.release()
+            page.settle()
+        state = page.state()
+        assert (state["colour"], state["legend"]) == ("znorm", "continuous")
+        _matches(page.points(), page.server_points())
+
+    def test_a_covariate_loaded_from_a_file_colours_the_plot(
+        self,
+        browser_page,
+        browser_problems,
+        dashboard_plain_live_url,
+        dashboard_workdir_plain_copy,
+        dashboard_experiment,
+    ):
+        """A run of its own: a loaded covariate stays with the run on the server."""
+        browser_problems.allow(r"HTTP 400 POST /api/load_covariate_pkl")
+        folder = (
+            Path(dashboard_workdir_plain_copy) / f"analyze.{DASHBOARD_ANALYZE_EPOCH}"
+        )
+        n = len(dashboard_experiment.plot_df)
+        dose = np.linspace(0.0, 1.0, n)
+        utils.save_pkl(dose, str(folder / "dose.pkl"))
+        grid = np.array(["a", "b"] * (n // 2), dtype=object)
+        utils.save_pkl(grid, str(folder / "grid.pkl"))
+        utils.save_pkl(np.arange(7.0), str(folder / "too_short.pkl"))
+        page = Latent3dPage(browser_page, dashboard_plain_live_url).open()
+
+        page.open_covariate_dialog()
+        dialog = page.state()["file_dialog"]
+        assert dialog["folder"] == str(folder)
+        assert {"dose.pkl", "grid.pkl", "too_short.pkl"} <= set(dialog["entries"])
+
+        page.pick_file("too_short.pkl")
+        state = page.state()
+        refusal = f"Covariate length 7 does not match particle count {n}"
+        assert refusal in state["file_dialog"]["says"] and refusal in state["status"]
+        assert state["colour"] == "none" and state["legend"] is None
+
+        page.pick_file("dose.pkl")
+        state, points = page.state(), page.points()
+        assert (state["file_dialog"], state["colour"], state["legend"]) == (
+            None,
+            "dose",
+            "continuous",
+        )
+        assert state["status"] == "" and "dose" in state["colours_offered"]
+        assert points["value"] == pytest.approx([dose[row] for row in points["row"]])
+        _matches(points, page.server_points())
+
+        page.open_covariate_dialog()
+        page.pick_file("grid.pkl")
+        state = page.state()
+        assert (state["colour"], state["legend"]) == ("grid", "discrete")
+        assert [(c["key"], c["count"]) for c in state["categories"]] == [
+            ("a", f"{n // 2} pts"),
+            ("b", f"{n // 2} pts"),
+        ]
+        _matches(page.points(), page.server_points())
+
+        page.open_covariate_dialog()
+        page.close_dialog()
+        state = page.state()
+        assert (state["file_dialog"], state["colour"]) == (None, "grid")
+
+
+class TestLatent3dView:
+    """The view of the 3-D latent plot: where the camera is, which limits the axes show.
+
+    Losing the view on a redraw has been fixed several times: a selection reset orbit and
+    zoom, the limits pinned on new axes were those of the columns just replaced, the scene
+    was rebuilt twenty times per change, and the page snapped a scene back that the user
+    had begun to turn. These need a scene that redraws.
+    """
+
+    def test_a_turned_scene_stays_turned_through_every_redraw(
+        self, browser_page, dashboard_live_url
+    ):
+        page = Latent3dPage(browser_page, dashboard_live_url).open_with_webgl()
+        opened = page.state()["scene"]
+        _fits_the_data(opened, "as the page opens")
+        turned = page.orbit()
+        assert not same_view(turned, opened["camera"]), "the drag turned nothing"
+
+        def still_turned(after: str) -> dict:
+            scene = page.state()["scene"]
+            assert same_view(scene["camera"], turned), f"the view moved after {after}"
+            assert scene["rebuilds"] == 1, f"scene rebuilds after {after}"
+            return scene
+
+        def same_limits(after: str) -> None:
+            scene = still_turned(after)
+            assert _shown_limits(scene) == pytest.approx(_shown_limits(opened)), after
+
+        page.choose_colour("labels")
+        same_limits("a discrete colour")
+        page.toggle_category(page.state()["categories"][0]["key"])
+        same_limits("a category switched off")
+        page.invert_categories()
+        same_limits("the categories inverted")
+        page.choose_colour("znorm")
+        same_limits("a continuous colour")
+        page.choose_palette("Magma")
+        same_limits("another palette")
+        page.click_histogram(0.5)
+        same_limits("a threshold")
+        page.choose_colour("none")
+        same_limits("no colour")
+
+        page.choose_axis("x", "z3")
+        scene = still_turned("another column on x")
+        _fits_the_data(scene, "with another column on x")
+        assert scene["limits"][0]["data"] != opened["limits"][0]["data"]
+        assert _shown_limits(scene)[2:] == pytest.approx(_shown_limits(opened)[2:])
+
+    def test_a_scene_turned_as_soon_as_it_appears_stays_turned(
+        self, browser_page, dashboard_live_url
+    ):
+        """The page is still settling the view then, and used to snap the scene back."""
+        page = Latent3dPage(browser_page, dashboard_live_url)
+        before = page.open_and_orbit_at_once()
+        page.settle()
+        turned = page.state()["scene"]["camera"]
+        assert not same_view(turned, before), "the view went back to where it was"
+        page.settle()
+        assert same_view(page.state()["scene"]["camera"], turned)
+
+
+# ---------------------------------------------------------------------------
+# Journeys: the 3-D landscape page
+# ---------------------------------------------------------------------------
+
+
+class TestLandscape3dVolumes:
+    """A user of the 3-D landscape picks sketched volumes by their particles."""
+
+    def test_volumes_chosen_at_random_letter_their_particles_until_cleared(
+        self, landscape
+    ):
+        page = landscape
+        panel, points = page.state()["volumes"], page.points()
+        _matches(points, page.server_points())
+        volumes = sorted(set(points["volume"]))
+        selected = "{}/{} k-means volumes selected".format
+        assert panel["summary"] == selected(0, len(volumes))
+        assert set(points["letter"]) == {None}
+        assert sum(points["centroid"]) == len(volumes), "one own particle per volume"
+        _plots_all_it_offers(page)
+
+        page.choose_random_volumes()
+        panel = page.state()["volumes"]
+        chosen = {v["volume"]: v["letter"] for v in panel["selected"]}
+        offered = int(re.search(r"\d+", panel["random"]["label"]).group())
+        assert len(chosen) == min(offered, len(volumes)) and set(chosen) <= set(volumes)
+        assert panel["summary"] == selected(len(chosen), len(volumes))
+        lettered = page.points()
+        assert lettered["letter"] == [
+            circled(chosen[volume]) if own and volume in chosen else chosen.get(volume)
+            for volume, own in zip(lettered["volume"], lettered["centroid"])
+        ], "every particle carries its volume's letter, circled on the volume's own"
+
+        page.choose_colour("labels")
+        coloured = page.points()
+        _matches(coloured, page.server_points())
+        assert coloured["letter"] == lettered["letter"]
+        assert coloured["letter_colour"] == [
+            colour if letter else None
+            for colour, letter in zip(coloured["colour"], coloured["letter"])
+        ], "each letter takes the colour of its particle"
+
+        page.clear_volumes()
+        panel = page.state()["volumes"]
+        assert (panel["selected"], set(page.points()["letter"])) == ([], {None})
+        assert panel["summary"] == selected(0, len(volumes))
+
+    def test_double_clicking_particles_adds_their_nearest_volumes(
+        self, browser_page, dashboard_landscape_full_live_url
+    ):
+        """Plotly answers a double click by resetting the camera; the page puts it back."""
+        page = Landscape3dPage(browser_page, dashboard_landscape_full_live_url)
+        view = page.open_with_webgl().orbit()
+        volumes = page.points()["volume"]
+
+        first = page.double_click_point(0)
+        state = page.state()
+        a = {"volume": first["volume"], "letter": "A"}
+        assert state["volumes"]["selected"] == [a]
+        assert same_view(state["scene"]["camera"], view)
+
+        other = next(
+            i
+            for i, volume in enumerate(volumes)
+            if volume != first["volume"]
+            and page.point_under_pointer(i)["volume"] != first["volume"]
+        )
+        second = page.double_click_point(other)
+        state = page.state()
+        b = {"volume": second["volume"], "letter": "B"}
+        assert sorted(state["volumes"]["selected"], key=lambda v: v["letter"]) == [a, b]
+        assert same_view(state["scene"]["camera"], view)
+        points = page.points()
+        letter_of = {first["volume"]: "A", second["volume"]: "B"}
+        assert [letter and uncircled(letter) for letter in points["letter"]] == [
+            letter_of.get(volume) for volume in points["volume"]
+        ]
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="The page tells its user to double-click a point 'to add or remove the "
+        "nearest k-means sketch volume'. A double click on a particle of a chosen "
+        "volume only moves the volume's bold letter there; Clear selection is the one "
+        "way to take a volume out.",
     )
+    def test_a_second_double_click_takes_the_volume_out_again(
+        self, browser_page, dashboard_landscape_full_live_url
+    ):
+        page = Landscape3dPage(browser_page, dashboard_landscape_full_live_url)
+        page.open_with_webgl().double_click_point(0)
+        page.double_click_point(0)
+        assert page.state()["volumes"]["selected"] == []
 
 
-def _expected_dashboard_scatter3d_glyph(
-    n_glyph: int,
-    *,
-    point_cap: int = DEFAULT_POINT_CAP,
-    volume_landscape_3d_style: bool = False,
-) -> tuple[float, float]:
-    from cryodrgn.dashboard.plots_figure_utils import _scatter3d_marker_size_opacity
-    from cryodrgn.dashboard.plots_scatter import _dashboard_scatter3d_glyph_visual_scale
+class TestLandscape3dView:
+    """The view of the 3-D landscape plot. Needs a scene that redraws."""
 
-    msize, mopacity = _scatter3d_marker_size_opacity(n_glyph, point_cap=point_cap)
-    if volume_landscape_3d_style:
-        msize *= (1.0 - 0.31) * (1.0 - 0.13) * (1.0 - 0.13) * 0.8
-    msize, mopacity = _dashboard_scatter3d_glyph_visual_scale(msize, mopacity)
-    if volume_landscape_3d_style:
-        msize *= 1.13 * 1.728 * 1.11
-        mopacity = float(max(0.0, min(1.0, mopacity * 0.81)))
-    return msize, mopacity
+    def test_the_scene_shows_all_its_data_on_every_visit(
+        self, browser_page, dashboard_landscape_full_live_url
+    ):
+        """The layout of this page resizes the plot before the page pins the view. The
+        pin was read from a layout that Plotly had by then reset to its placeholder
+        limits, so on every load but a server's first the scene opened zoomed into
+        ``[-1, 6]``."""
+        page = Landscape3dPage(browser_page, dashboard_landscape_full_live_url)
+        for visit in ("first visit", "second visit"):
+            _fits_the_data(page.open_with_webgl().state()["scene"], visit)
 
 
-def _trace_visible_glyph(trace: dict[str, Any]) -> tuple[float, float, int, int]:
-    n_total = len(plotly_trace_array(trace, "x"))
-    op = float(trace["marker"]["opacity"])
-    sz = decode_plotly_value(trace["marker"]["size"])
-    if isinstance(sz, list):
-        vis = [float(s) for s in sz if float(s) > 0.0]
-        assert vis, "expected at least one visible point"
-        assert all(s == vis[0] for s in vis), "visible points share one glyph size"
-        return vis[0], op, len(vis), n_total
-    return float(sz), op, n_total, n_total
+class TestPlotAnimations:
+    """The quick actions that save the plot as an animated GIF."""
 
+    def test_an_orbit_animation_is_captured_assembled_and_saved(
+        self, browser_page, dashboard_landscape_full_live_url
+    ):
+        """Forty-eight views of the scene, a full turn, each captured by the browser.
+        Plotly waits half a second per capture of a 3-D scene, so this takes a while."""
+        page = Landscape3dPage(browser_page, dashboard_landscape_full_live_url)
+        page.save_by_download()
+        view = page.open_with_webgl().orbit()
 
-def _assert_filter_preserves_plotly_xyz(unfiltered: dict, filtered: dict) -> None:
-    u = unfiltered["data"][0]
-    f = filtered["data"][0]
-    ux = plotly_trace_array(u, "x")
-    fx = plotly_trace_array(f, "x")
-    assert len(fx) == len(ux)
-    assert fx == ux
-    assert plotly_trace_array(f, "y") == plotly_trace_array(u, "y")
-    assert plotly_trace_array(f, "z") == plotly_trace_array(u, "z")
-    for axis_name in ("xaxis", "yaxis", "zaxis"):
-        scene = filtered["layout"]["scene"]
-        assert "range" not in (scene.get(axis_name) or {})
-    sizes = decode_plotly_value(f["marker"]["size"])
-    assert isinstance(sizes, list)
-    assert len(sizes) == len(fx)
-    assert any(float(s) == 0.0 for s in sizes)
-    assert any(float(s) > 0.0 for s in sizes)
-    colors = decode_plotly_value(f["marker"]["color"])
-    assert isinstance(colors, list)
-    assert not any(str(c).strip().lower().startswith("rgba") for c in colors[:50])
-    op = f["marker"]["opacity"]
-    assert isinstance(op, (int, float))
-    vis_sizes = [float(s) for s in sizes if float(s) > 0.0]
-    u_sz = decode_plotly_value(u["marker"]["size"])
-    u_base = float(u_sz) if not isinstance(u_sz, list) else float(max(u_sz))
-    if vis_sizes and len(vis_sizes) == len(sizes):
-        assert max(vis_sizes) == pytest.approx(u_base)
-    elif vis_sizes and len(vis_sizes) < len(sizes):
-        assert max(vis_sizes) > u_base
+        made = page.create_orbit_animation()
+        frames = [Image.open(BytesIO(base64.b64decode(f))) for f in made["frames"]]
+        assert (len(frames), made["durations_ms"]) == (48, [144] * 48)
+        assert len({frame.size for frame in frames}) == 1
+        assert len({frame.tobytes() for frame in frames}) == 48, "the scene must turn"
+        gif = Image.open(BytesIO(made["gif"]))
+        assert (gif.format, gif.n_frames, gif.size) == ("GIF", 48, frames[0].size)
 
+        state = page.state()
+        assert state["animations"]["preview_open"] and state["status"] == ""
+        assert page.preview_gif() == made["gif"]
+        assert page.save_preview() == ("cryodrgn_landscape_3d_orbit.gif", made["gif"])
 
-class TestScatter3dPlotGifUtils:
-    """``plot_gif_utils.png_base64_frames_to_gif_bytes`` (latent-3D GIF frame assembly)."""
+        page.close_preview(with_escape=True)
+        state = page.state()
+        assert not state["animations"]["preview_open"]
+        assert state["animations"]["orbit_offered"]
+        assert same_view(state["scene"]["camera"], view), "the scene ends as it began"
 
-    def test_png_base64_frames_to_gif_bytes_round_trip(self) -> None:
-        a = png_b64_rgb(rgb=(200, 30, 40))
-        b = png_b64_rgb(rgb=(30, 180, 60))
-        gif = png_base64_frames_to_gif_bytes([a, b], durations_ms=[50, 120])
-        assert gif[:6] in (b"GIF87a", b"GIF89a")
-        im = Image.open(BytesIO(gif))
-        assert im.n_frames >= 2
-        im.seek(1)
+    def test_an_animation_of_a_discrete_colour_shows_one_category_per_frame(
+        self, browser_page, dashboard_landscape_full_live_url
+    ):
+        """The server draws these frames, so no scene is needed. The axis is changed
+        after the colour because of the defect recorded in the test below."""
+        page = Landscape3dPage(browser_page, dashboard_landscape_full_live_url)
+        page.save_by_download()
+        page.open()
+        assert not page.state()["animations"]["by_colour_offered"]
+        page.choose_colour("labels")
+        page.choose_axis("z", "landscape_vol_PC4")
+        state = page.state()
+        keys = [c["key"] for c in state["categories"]]
+        offered = state["animations"]
+        assert offered["by_colour_offered"]
+        assert offered["by_colour_label"] == "Create k-means labels animation"
 
-    def test_png_base64_frames_requires_two_frames(self) -> None:
-        one = png_b64_rgb()
-        with pytest.raises(ValueError, match="At least two"):
-            png_base64_frames_to_gif_bytes([one])
+        made = page.create_colour_animation()
+        assert made["asked"] == {
+            "x": "landscape_vol_PC1",
+            "y": "landscape_vol_PC2",
+            "z": "landscape_vol_PC4",
+            "color": "labels",
+            "palette": "Viridis",
+            "color_filter": None,
+            "discrete_keys": keys,
+            "frame_duration_ms": 960,
+        }
+        gif = Image.open(BytesIO(made["gif"]))
+        assert (gif.format, gif.n_frames) == ("GIF", len(keys))
+        assert gif.info["duration"] == 960
 
-    def test_png_base64_accepts_data_url_prefix(self) -> None:
-        raw = png_b64_rgb()
-        framed = "data:image/png;base64," + raw
-        gif = png_base64_frames_to_gif_bytes([framed, raw], durations_ms=40)
-        assert len(gif) > 32
-
-
-class TestScatter3dApiEndpoints:
-    """``/api/scatter3d_z*`` and latent-3D GIF / preview routes."""
-
-    def test_api_scatter3d_z(self, flask_client) -> None:
-        r = flask_client.get("/api/scatter3d_z?x=z0&y=z1&z=z2&color=znorm")
-        assert r.status_code == 200
-        assert r.get_json()["data"]
-
-    def test_api_scatter3d_z_landscape_full_without_outputs_is_400(
-        self, flask_client
-    ) -> None:
-        r = flask_client.get(
-            "/api/scatter3d_z_landscape_full?x=z0&y=z1&z=z2&color=none"
+        state = page.state()["animations"]
+        assert state["preview_open"] and not state["building"]
+        assert page.preview_gif() == made["gif"]
+        assert page.save_preview() == (
+            "cryodrgn_landscape_3d_discrete_levels.gif",
+            made["gif"],
         )
-        assert r.status_code == 400
-        err = r.get_json().get("error", "")
-        assert (
-            "vol_pca" in err.lower()
-            or "landscape" in err.lower()
-            or "three" in err.lower()
+        page.close_preview()
+        assert not page.state()["animations"]["preview_open"]
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="Defect: a colour change on the same axes restyles the markers and leaves "
+        "layout.meta of the first draw in place, and latent3d_plot_gif.js reads the "
+        "colour mode from there. The colour covariate animation stays disabled until an "
+        "axis is changed (and stays enabled after the colour is set back to None).",
+    )
+    def test_the_colour_animation_is_offered_once_a_discrete_colour_is_chosen(
+        self, latent
+    ):
+        latent.choose_colour("labels")
+        assert latent.state()["animations"]["by_colour_offered"]
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="Defect: the 3-D landscape page plots from a table of sampled particles "
+        "that is cached without regard to the columns of the run, so a covariate "
+        "loaded from a file is refused by its scatter route ('bad color column'), and "
+        "the colour menu is refilled without the volume PC columns.",
+    )
+    def test_a_covariate_loaded_from_a_file_colours_the_3d_landscape(
+        self, landscape, dashboard_workdir_with_landscape_full, dashboard_experiment
+    ):
+        page = landscape
+        folder = Path(dashboard_workdir_with_landscape_full)
+        name = folder / f"analyze.{DASHBOARD_ANALYZE_EPOCH}" / "tilt.pkl"
+        utils.save_pkl(
+            np.linspace(0.0, 1.0, len(dashboard_experiment.plot_df)), str(name)
         )
+        offered = page.state()["colours_offered"]
+        page.open_covariate_dialog()
+        page.pick_file("tilt.pkl")
+        state = page.state()
+        assert (state["colour"], state["status"]) == ("tilt", "")
+        assert set(offered) <= set(state["colours_offered"])
+        _matches(page.points(), page.server_points())
 
-    def test_api_scatter3d_z_landscape_full_with_mock_outputs(
-        self,
-        flask_client_landscape_full,
-        dashboard_workdir_with_landscape_full: str,
-    ) -> None:
-        from cryodrgn.dashboard.landscape_full_3d import landscape_full_3d_ready
 
-        assert landscape_full_3d_ready(
-            dashboard_workdir_with_landscape_full, DASHBOARD_ANALYZE_EPOCH
-        )
-        r = flask_client_landscape_full.get(
-            "/api/scatter3d_z_landscape_full"
-            "?x=landscape_vol_PC1&y=landscape_vol_PC2&z=landscape_vol_PC3&color=none"
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)[:500]
-        assert r.get_json()["data"]
+# ---------------------------------------------------------------------------
+# Server replies: the routes behind the two pages
+# ---------------------------------------------------------------------------
 
-    def test_landscape_full_scatter_covariate_roundtrip(
-        self, flask_client_landscape_full
-    ) -> None:
-        """Colour by vol-PC uses display labels from ``covariate_labels``."""
-        from cryodrgn.dashboard import covariate_labels
 
-        r = flask_client_landscape_full.get(
-            "/api/scatter3d_z_landscape_full"
-            "?x=landscape_vol_PC1&y=landscape_vol_PC2&z=landscape_vol_PC3"
-            "&color=landscape_vol_PC1"
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)[:500]
-        fig = r.get_json()
-        assert fig["data"]
-        layout = fig.get("layout") or {}
-        # Axis / colourbar titles should use the pretty Vol PC label when available.
-        pretty = covariate_labels.covariate_display_name("landscape_vol_PC1")
-        text_blob = json.dumps(layout)
-        assert (
-            "Vol PC" in text_blob
-            or pretty in text_blob
-            or "landscape_vol_PC1" in text_blob
-        )
-        marker = fig["data"][0].get("marker") or {}
-        assert marker.get("color") is not None or marker.get("colorscale") is not None
+class _Scatter:
+    """The scatter route of one of the two pages, asked the way the page asks it."""
 
-    def test_landscape_full_3d_page_renders_with_mock_outputs(
-        self, flask_client_landscape_full
-    ) -> None:
-        r = flask_client_landscape_full.get("/landscape-full-3d")
-        assert r.status_code == 200
-        body = r.get_data(as_text=True)
-        assert 'id="latent3d"' in body
-        assert "/vendor/plotly.min.js" in body
-        assert "analyze_landscape_full" not in body.lower()
+    def __init__(self, client, route: str, row_at: int) -> None:
+        self.client, self.route, self.row_at = client, route, row_at
 
-    def test_api_latent3d_landscape_full_discrete_gif_without_outputs_is_400(
-        self, flask_client
-    ) -> None:
-        r = flask_client.post(
-            "/api/latent3d_landscape_full_discrete_gif",
-            json={
-                "x": "z0",
-                "y": "z1",
-                "z": "z2",
-                "color": "labels",
-                "discrete_keys": ["0", "1"],
+    def __call__(self, **asked) -> dict:
+        reply = self.client.post(self.route, json=asked)
+        assert reply.status_code == 200, reply.get_data(as_text=True)[:300]
+        return decode_plotly_figure(reply.get_json())
+
+    def rows(self, figure: dict) -> list[int]:
+        return [int(row[self.row_at]) for row in figure["data"][0]["customdata"]]
+
+
+@pytest.fixture(params=["3-D latent", "3-D landscape"])
+def scatter(request) -> _Scatter:
+    if request.param == "3-D latent":
+        return _Scatter(request.getfixturevalue("flask_client"), "/api/scatter3d_z", 1)
+    client = request.getfixturevalue("flask_client_landscape_full")
+    return _Scatter(client, "/api/scatter3d_z_landscape_full", 0)
+
+
+def _legend_filter(name: str, table: pd.DataFrame) -> tuple[str, dict]:
+    """A colour column and a filter of its legend, as the page sends it."""
+    low, middle, high = (float(q) for q in table["znorm"].quantile([0.25, 0.5, 0.75]))
+    return {
+        "a range": ("znorm", {"kind": "range", "range_min": low, "range_max": high}),
+        "outside a range": (
+            "znorm",
+            {
+                "kind": "range",
+                "range_min": low,
+                "range_max": high,
+                "invert_range": True,
             },
+        ),
+        "at least": ("znorm", {"kind": "threshold", "level": middle}),
+        "at most": ("znorm", {"kind": "threshold", "level": middle, "use_max": True}),
+    }[name]
+
+
+def _passes(values: np.ndarray, legend_filter: dict) -> list[bool]:
+    """Which values a legend filter keeps."""
+    if legend_filter["kind"] == "threshold":
+        level = legend_filter["level"]
+        return list(
+            values <= level if legend_filter.get("use_max") else values >= level
         )
-        assert r.status_code == 400
-        err = (r.get_json() or {}).get("error", "")
-        assert "landscape" in err.lower() or "vol_pca" in err.lower()
-
-    def test_api_latent3d_preview_png(self, flask_client) -> None:
-        r = flask_client.get("/api/latent3d_preview.png?x=z0&y=z1&z=z2&color=znorm")
-        assert r.status_code == 200
-        assert r.data[:8] == b"\x89PNG\r\n\x1a\n"
-
-    def test_api_latent3d_plot_gif_from_png_frames(self, flask_client) -> None:
-        a = png_b64_rgb(rgb=(10, 20, 30))
-        b = png_b64_rgb(rgb=(200, 180, 40))
-        r = flask_client.post(
-            "/api/latent3d_plot_gif_from_png_frames",
-            json={"frames": [a, b], "durations_ms": [40, 80]},
-        )
-        assert r.status_code == 200, r.get_data(as_text=True)
-        js = r.get_json()
-        assert "gif_b64" in js
-        raw = base64.standard_b64decode(js["gif_b64"])
-        assert raw[:6] in (b"GIF87a", b"GIF89a")
-
-    def test_api_latent3d_discrete_gif_requires_discrete_keys(
-        self, flask_client
-    ) -> None:
-        r = flask_client.post(
-            "/api/latent3d_discrete_gif",
-            json={"x": "z0", "y": "z1", "z": "z2", "color": "labels"},
-        )
-        assert r.status_code == 400
-        err = (r.get_json() or {}).get("error", "")
-        assert "discrete_keys" in err.lower()
+    inside = (values >= legend_filter["range_min"]) & (
+        values <= legend_filter["range_max"]
+    )
+    return list(~inside if legend_filter.get("invert_range") else inside)
 
 
-class TestScatter3dApiErrorPaths:
-    def test_scatter3d_bad_color(self, flask_client) -> None:
-        r = flask_client.get("/api/scatter3d_z?x=z0&y=z1&z=z2&color=does_not_exist")
-        assert r.status_code == 400
+_LATENT, _LANDSCAPE = "flask_client", "flask_client_landscape_full"
+_DATA_URL = "data:image/png;base64,"
 
-    def test_latent3d_non_numeric_elev(self, flask_client) -> None:
-        r = flask_client.get("/api/latent3d_preview.png?x=z0&y=z1&z=z2&elev=nope")
-        assert r.status_code == 400
+# Who is asked: the client of a run, a method and a route.
+_ROUTES = {
+    "points": (_LATENT, "POST", "/api/scatter3d_z"),
+    "points by link": (_LATENT, "GET", "/api/scatter3d_z"),
+    "landscape points": (_LANDSCAPE, "POST", "/api/scatter3d_z_landscape_full"),
+    "landscape points by link": (_LANDSCAPE, "GET", "/api/scatter3d_z_landscape_full"),
+    "landscape points, no outputs": (_LATENT, "GET", "/api/scatter3d_z_landscape_full"),
+    "picture": (_LATENT, "GET", "/api/latent3d_preview.png"),
+    "frames": (_LATENT, "POST", "/api/latent3d_plot_gif_from_png_frames"),
+    "categories": (_LATENT, "POST", "/api/latent3d_discrete_gif"),
+    "landscape categories": (
+        _LANDSCAPE,
+        "POST",
+        "/api/latent3d_landscape_full_discrete_gif",
+    ),
+    "landscape categories, no outputs": (
+        _LATENT,
+        "POST",
+        "/api/latent3d_landscape_full_discrete_gif",
+    ),
+}
 
-
-class TestScatter3dPlotJson:
-    """``scatter3d_z_json`` figure contracts (server-side Plotly)."""
-
-    def test_scatter3d_volume_landscape_style_scales_marker_size(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Regression: 3D volume-landscape UI keeps glyphs smaller than the default n-curve (relative factor unchanged after dashboard glyph scale)."""
-
-        base = _scatter3d_figure(
-            dashboard_experiment,
-            "z0",
-            "z1",
-            "z2",
-            None,
-            volume_landscape_3d_style=False,
-        )
-        vol = _scatter3d_figure(
-            dashboard_experiment,
-            "z0",
-            "z1",
-            "z2",
-            None,
-            volume_landscape_3d_style=True,
-        )
-        sz_b = base["data"][0]["marker"]["size"]
-        sz_v = vol["data"][0]["marker"]["size"]
-        assert isinstance(sz_b, (int, float))
-        assert isinstance(sz_v, (int, float))
-        factor = (1.0 - 0.31) * (1.0 - 0.13) ** 2 * 0.8 * 1.13 * 1.728 * 1.11
-        assert float(sz_v) == pytest.approx(float(sz_b) * factor, rel=1e-6, abs=1e-9)
-        assert float(sz_v) < float(sz_b)
-
-    def test_numeric_array_to_plotly_hex_batched_matches_per_point(
-        self,
-    ) -> None:
-        """Batched ``sample_colorscale`` must match legacy per-point mapping."""
-        vals = np.array([0.0, 0.5, 1.0, np.nan, -0.2, 1.2], dtype=np.float64)
-        batched = numeric_array_to_plotly_hex(vals, "Viridis", vmin=0.0, vmax=1.0)
-        legacy: list[str] = []
-        for i in range(len(vals)):
-            v = vals[i]
-            if not np.isfinite(v):
-                legacy.append("#9ca3af")
-                continue
-            t = max(0.0, min(1.0, float(v)))
-            legacy.append(plotly_color_to_hex(sample_colorscale("Viridis", [t])[0]))
-        assert batched == legacy
-        assert all(str(c).startswith("#") for c in batched)
-
-    def test_scatter3d_continuous_covariate_uses_per_point_hex_marker_colors(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Continuous scatter3d markers must be per-point hex so letter overlays match WebGL."""
-
-        e = dashboard_experiment
-        allow = frozenset({"z0", "z1", "z2"})
-        fig = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "z0",
-            plot_df=e.plot_df.iloc[:80],
-            xyz_axes_allowed=allow,
-            volume_landscape_3d_style=True,
-            continuous_palette="Viridis",
-        )
-        mk = fig["data"][0]["marker"]
-        colors = mk["color"]
-        assert isinstance(colors, list)
-        assert len(colors) == 80
-        assert all(
-            isinstance(c, str) and (c.startswith("#") or c.startswith("rgb"))
-            for c in colors
-        )
-        assert "colorscale" not in mk
-        meta = (fig.get("layout") or {}).get("meta") or {}
-        assert meta.get("cdrgn_color_mode") == "continuous"
-        assert meta.get("cdrgn_continuous_palette") == "Viridis"
-
-    def test_scatter3d_vol_landscape_overlay_trace_uses_markers_plus_text(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """3D volume-landscape GIF UI: trace starts as markers+text so selection restyle skips mode flip."""
-        e = dashboard_experiment
-        sub = e.plot_df.iloc[:40].copy()
-        sub[VOL_LANDSCAPE_NEAREST_SKETCH_VOL] = (
-            np.arange(len(sub), dtype=np.int64) % 3 + 1
-        )
-        fig = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "none",
-            plot_df=sub,
-            xyz_axes_allowed=LATENT_Z_AXES,
-            volume_landscape_3d_style=True,
-        )
-        tr = fig["data"][0]
-        assert tr["mode"] == "markers+text"
-        assert tr["text"] == [""] * len(sub)
-        assert tr.get("textposition") == "middle center"
-        tf = tr.get("textfont") or {}
-        assert tf.get("size") == pytest.approx(
-            36 * 0.8 * 0.75 * 1.5 * 0.8 * 0.8 * 0.8 * 0.8
-        )
-        assert tf.get("color") == "#1a1a1a"
-        meta = (fig.get("layout") or {}).get("meta") or {}
-        assert meta.get("cdrgn_landscape_vol_animation") is True
-        assert meta.get("cdrgn_landscape_sketch_centroid_cd") is not True
-
-    def test_scatter3d_vol_landscape_sketch_centroid_customdata(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        e = dashboard_experiment
-        sub = e.plot_df.iloc[:40].copy()
-        sub[VOL_LANDSCAPE_3D_PLOT_DF_ROW] = np.arange(40, dtype=np.int64)
-        sub[VOL_LANDSCAPE_NEAREST_SKETCH_VOL] = (
-            np.arange(len(sub), dtype=np.int64) % 3 + 1
-        )
-        sub[VOL_LANDSCAPE_IS_SKETCH_CENTROID] = (
-            (np.arange(len(sub), dtype=np.int64) % 5 == 0)
-        ).astype(np.int64)
-        allow = LATENT_Z_AXES
-        fig = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "none",
-            plot_df=sub,
-            xyz_axes_allowed=allow,
-            volume_landscape_3d_style=True,
-        )
-        meta = (fig.get("layout") or {}).get("meta") or {}
-        assert meta.get("cdrgn_landscape_sketch_centroid_cd") is True
-        row0 = fig["data"][0]["customdata"][0]
-        assert int(row0[-1]) in (1, 2, 3)
-        assert int(row0[-2]) in (0, 1)
-
-    def test_scatter3d_vol_landscape_centroid_cd_before_nearest_with_color(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Colour covariates must not displace the centroid flag from length-2.
-
-        ``latent3d_landscape_vol_animations.js`` circles montage letters using
-        ``customdata[length-2] === 1``. Packing the colour column after the
-        centroid flag made circling depend on colour values.
-        """
-        e = dashboard_experiment
-        sub = e.plot_df.iloc[:40].copy()
-        sub[VOL_LANDSCAPE_3D_PLOT_DF_ROW] = np.arange(40, dtype=np.int64)
-        sub[VOL_LANDSCAPE_NEAREST_SKETCH_VOL] = (
-            np.arange(len(sub), dtype=np.int64) % 3 + 1
-        )
-        cent = (np.arange(len(sub), dtype=np.int64) % 5 == 0).astype(np.int64)
-        sub[VOL_LANDSCAPE_IS_SKETCH_CENTROID] = cent
-        # Distinct from 0/1 so a misplaced colour column cannot look like a flag.
-        sub["umap1"] = np.linspace(10.0, 20.0, len(sub), dtype=np.float64)
-        allow = frozenset(list(LATENT_Z_AXES) + ["umap1"])
-        fig = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "umap1",
-            plot_df=sub,
-            xyz_axes_allowed=allow,
-            volume_landscape_3d_style=True,
-        )
-        cd = np.asarray(fig["data"][0]["customdata"])
-        assert cd.shape[1] == 4
-        # [plot_row, colour, centroid_flag, nearest_vol] — colour must not sit at length-2.
-        assert np.all((cd[:, 1] >= 10.0) & (cd[:, 1] <= 20.0))
-        assert set(cd[:, -2].astype(np.int64).tolist()) <= {0, 1}
-        assert int(cd[:, -2].sum()) == int(cent.sum())
-        assert set(cd[:, -1].astype(np.int64).tolist()) <= {1, 2, 3}
-        assert not np.allclose(cd[:, -2], cd[:, 1])
-
-    def test_subsample_preserving_sketch_centroids_keeps_centroid_rows(self) -> None:
-        n = 200
-        cent = np.zeros(n, dtype=np.int64)
-        cent[[5, 42]] = 1
-        df = pd.DataFrame({VOL_LANDSCAPE_IS_SKETCH_CENTROID: cent})
-        sub, idx = _subsample_preserving_sketch_centroids(df, 20, seed=1)
-        assert len(sub) == 20
-        assert int(sub[VOL_LANDSCAPE_IS_SKETCH_CENTROID].sum()) == 2
-        assert 5 in idx and 42 in idx
-
-    def test_scatter3d_without_vol_overlay_trace_stays_markers_only(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        e = dashboard_experiment
-        sub = e.plot_df.iloc[:40].copy()
-        fig = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "none",
-            plot_df=sub,
-            xyz_axes_allowed=LATENT_Z_AXES,
-            volume_landscape_3d_style=True,
-        )
-        tr = fig["data"][0]
-        assert tr["mode"] == "markers"
-        assert "text" not in tr
-        meta = (fig.get("layout") or {}).get("meta") or {}
-        assert meta.get("cdrgn_landscape_vol_animation") is not True
+# Who is asked, what for, and the reason the reply gives for refusing.
+_REFUSED = [
+    ("points", {"color": "nope"}, "bad color"),
+    ("points", {"x": "z0", "y": "z0"}, "three distinct"),
+    ("points", {"color": "labels", "color_filter": [1]}, "must be an object"),
+    ("points", {"color": "labels", "color_filter": {"kind": "some"}}, "or discrete"),
+    ("points", {"color": "znorm", "color_filter": {"kind": "threshold"}}, "level"),
+    ("points", {"color": "znorm", "color_filter": {"kind": "range"}}, "range bounds"),
+    ("points", {"color": "labels", "color_filter": {"kind": "discrete"}}, "keys array"),
+    (
+        "points",
+        {"color": "labels", "color_filter": {"kind": "discrete", "keys": ["x"]}},
+        "No particles match",
+    ),
+    ("points", {"color": "labels", "discrete_label_colors": {"1": "red"}}, "Bad hex"),
+    ("points by link", {"color": "nope"}, "bad color"),
+    ("points by link", {"x": "UMAP1"}, "not a latent dimension"),
+    ("landscape points", {"color": "nope"}, "bad color"),
+    ("landscape points", {"x": "z0"}, "not allowed"),
+    ("landscape points by link", {"color": "nope"}, "bad color"),
+    ("landscape points by link", {"x": "landscape_vol_PC2"}, "three distinct"),
+    ("landscape points, no outputs", {}, "landscape_full"),
+    ("picture", {"elev": "up"}, "elev/azim"),
+    ("picture", {"color": "nope"}, "bad color"),
+    ("picture", {"x": "UMAP1"}, "not a latent dimension"),
+    ("frames", {"frames": "one"}, "must be a list"),
+    ("frames", {"frames": [1, 2]}, "must be a string"),
+    ("frames", {"frames": [png_b64_rgb()]}, "At least two"),
+    ("frames", {"frames": [png_b64_rgb()] * 2, "durations_ms": [40]}, "must match"),
+    ("frames", {"frames": [png_b64_rgb()] * 121}, "Too many frames"),
+    ("categories", {"color": "labels"}, "discrete_keys"),
+    ("categories", {"color": "labels", "discrete_keys": ["1"] * 121}, "Too many"),
+    ("categories", {"color": "znorm", "discrete_keys": ["1"]}, "must be discrete"),
+    ("categories", {"discrete_keys": ["1"]}, "colour covariate is required"),
+    (
+        "categories",
+        {"x": "nope", "color": "labels", "discrete_keys": ["1"]},
+        "bad axis",
+    ),
+    ("categories", {"color": "labels", "discrete_keys": ["no"]}, "No particles match"),
+    ("landscape categories", {"color": "labels"}, "discrete_keys"),
+    ("landscape categories", {"color": "labels", "discrete_keys": ["1"] * 121}, "Too"),
+    ("landscape categories", {"color": "znorm", "discrete_keys": ["1"]}, "be discrete"),
+    ("landscape categories", {"discrete_keys": ["1"]}, "colour covariate is required"),
+    ("landscape categories, no outputs", {"discrete_keys": ["1"]}, "landscape_full"),
+]
 
 
-class TestScatter3dLegendFilterAxisStability:
-    """All interactive Plotly 3-D views use ``scatter3d_z_json`` (fixed subsample + size mask)."""
-
-    def test_scatter3d_filter_helpers_exported(self) -> None:
-        assert hasattr(plots_scatter_mod, "_scatter3d_subsample_full_table")
-        assert hasattr(plots_scatter_mod, "_scatter3d_filter_visibility_on_subsample")
-        assert hasattr(plots_scatter_mod, "_scatter3d_apply_filter_visibility_sizes")
-        assert hasattr(plots_scatter_mod, "_scatter3d_marker_sizes_with_legend_filter")
-
-    def test_scatter3d_apply_filter_visibility_sizes_keeps_scalar_when_all_visible(
-        self,
-    ) -> None:
-        import numpy as np
-
-        marker = {"size": 2.5, "opacity": 0.4}
-        all_vis = np.ones(8, dtype=bool)
-        _scatter3d_apply_filter_visibility_sizes(marker, all_vis, 2.5)
-        assert marker["size"] == 2.5
-        part = all_vis.copy()
-        part[0] = False
-        _scatter3d_apply_filter_visibility_sizes(marker, part, 2.5, 4.0)
-        assert isinstance(marker["size"], list)
-        assert marker["size"][0] == 0.0
-        assert marker["size"][1:] == [4.0] * 7
-        assert marker.get("sizemode") == "diameter"
-        assert marker.get("sizeref") == 1.0
-
-    def test_scatter3d_filtered_visible_size_scales_from_subsample_baseline(
-        self,
-    ) -> None:
-        import numpy as np
-
-        n_sub = 10_000
-        part = np.ones(n_sub, dtype=bool)
-        part[:1000] = False
-        base, _, vis = _scatter3d_marker_sizes_with_legend_filter(
-            n_sub,
-            part,
-            point_cap=120_000,
-            volume_landscape_3d_style=False,
-        )
-        assert vis > base
-        assert vis >= base * _SCATTER3D_FILTERED_MARKER_SIZE_ARRAY_BOOST
-        all_on = np.ones(n_sub, dtype=bool)
-        base2, _, vis2 = _scatter3d_marker_sizes_with_legend_filter(
-            n_sub,
-            all_on,
-            point_cap=120_000,
-            volume_landscape_3d_style=False,
-        )
-        assert vis2 == base2
-
-    def test_scatter3d_ignores_discrete_filter_on_continuous_column(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Stale discrete keys after a covariate switch must not empty the plot."""
-
-        e = dashboard_experiment
-        fk = covariate_row_filter_key("labels", e.plot_df["labels"].dropna().iloc[0])
-        stale = {"kind": "discrete", "keys": [fk]}
-        unfiltered = _scatter3d_figure(e, "z0", "z1", "z2", "znorm", color_filter=None)
-        mismatched = _scatter3d_figure(e, "z0", "z1", "z2", "znorm", color_filter=stale)
-        u = unfiltered["data"][0]
-        m = mismatched["data"][0]
-        assert plotly_trace_array(m, "x") == plotly_trace_array(u, "x")
-        assert m["marker"]["size"] == u["marker"]["size"]
-        assert m["marker"]["opacity"] == u["marker"]["opacity"]
-
-    def test_scatter3d_full_subsample_filter_matches_no_colour_glyph(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """All legend toggles on (every subsample row visible) → same glyph size as colour=none."""
-
-        e = dashboard_experiment
-        sub = e.plot_df.iloc[:500].copy()
-        allow = frozenset({"z0", "z1", "z2"})
-        base_kw = dict(plot_df=sub, xyz_axes_allowed=allow)
-        no_colour = _scatter3d_figure(
-            e, "z0", "z1", "z2", "none", color_filter=None, **base_kw
-        )
-        lookup = _stable_discrete_covariate_hex_map(e.plot_df, "labels", None)
-        all_keys = sorted(lookup.keys())
-        all_on = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "labels",
-            color_filter={"kind": "discrete", "keys": all_keys},
-            **base_kw,
-        )
-        u_sz, u_op, _, _ = _trace_visible_glyph(no_colour["data"][0])
-        f_tr = all_on["data"][0]
-        f_sz, f_op, n_vis, n_total = _trace_visible_glyph(f_tr)
-        assert n_vis == n_total
-        assert f_sz == pytest.approx(u_sz)
-        assert f_op == pytest.approx(u_op)
-        assert not isinstance(f_tr["marker"]["size"], list)
-
-    def test_scatter3d_unfiltered_glyph_uses_full_subsample_count(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-
-        e = dashboard_experiment
-        point_cap = 120_000
-        fig = _scatter3d_figure(e, "z0", "z1", "z2", "znorm", color_filter=None)
-        tr = fig["data"][0]
-        vis_sz, vis_op, n_vis, n_total = _trace_visible_glyph(tr)
-        assert n_vis == n_total
-        assert not isinstance(tr["marker"]["size"], list)
-        exp_sz, exp_op = _expected_dashboard_scatter3d_glyph(
-            n_total, point_cap=point_cap
-        )
-        assert vis_sz == pytest.approx(exp_sz)
-        assert vis_op == pytest.approx(exp_op)
-
-    def test_scatter3d_partial_filter_enlarges_glyph_size(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Fewer visible particles → larger glyphs; full subsample unchanged."""
-
-        import pandas as pd
-
-        e = dashboard_experiment
-        point_cap = 120_000
-        unfiltered = _scatter3d_figure(e, "z0", "z1", "z2", "znorm", color_filter=None)
-        u_tr = unfiltered["data"][0]
-        u_sz, u_op, _, n_sub = _trace_visible_glyph(u_tr)
-        exp_sz, exp_op = _expected_dashboard_scatter3d_glyph(n_sub, point_cap=point_cap)
-        assert u_sz == pytest.approx(exp_sz)
-        assert u_op == pytest.approx(exp_op)
-
-        znorm = pd.to_numeric(e.plot_df["znorm"], errors="coerce")
-        range_cf = {
-            "kind": "range",
-            "range_min": float(znorm.quantile(0.25)),
-            "range_max": float(znorm.quantile(0.75)),
-        }
-        ranged = _scatter3d_figure(e, "z0", "z1", "z2", "znorm", color_filter=range_cf)
-        r_sz, r_op, n_vis_range, _ = _trace_visible_glyph(ranged["data"][0])
-        assert n_vis_range < n_sub
-        assert r_sz > u_sz
-        assert r_op > u_op
-        assert isinstance(ranged["data"][0]["marker"]["size"], list)
-
-        labels = e.plot_df["labels"].dropna()
-        fk = covariate_row_filter_key("labels", labels.iloc[0])
-        disc_cf = {"kind": "discrete", "keys": [fk]}
-        discrete = _scatter3d_figure(
-            e, "z0", "z1", "z2", "labels", color_filter=disc_cf
-        )
-        d_sz, d_op, n_vis_disc, _ = _trace_visible_glyph(discrete["data"][0])
-        assert n_vis_disc < n_vis_range
-        assert d_sz > r_sz
-        assert d_sz > u_sz
-
-    def test_scatter3d_filter_glyph_scaling_volume_landscape_style(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-
-        e = dashboard_experiment
-        sub = e.plot_df.iloc[:200].copy()
-        allow = frozenset({"z0", "z1", "z2"})
-        point_cap = 120_000
-        kwargs = dict(
-            plot_df=sub,
-            xyz_axes_allowed=allow,
-            volume_landscape_3d_style=True,
-        )
-        unfiltered = _scatter3d_figure(
-            e, "z0", "z1", "z2", "labels", color_filter=None, **kwargs
-        )
-        u_sz, u_op, _, n_sub = _trace_visible_glyph(unfiltered["data"][0])
-        fk = covariate_row_filter_key("labels", sub["labels"].dropna().iloc[0])
-        filtered = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "labels",
-            color_filter={"kind": "discrete", "keys": [fk]},
-            **kwargs,
-        )
-        f_sz, f_op, n_vis, _ = _trace_visible_glyph(filtered["data"][0])
-        exp_u_sz, exp_u_op = _expected_dashboard_scatter3d_glyph(
-            n_sub,
-            point_cap=point_cap,
-            volume_landscape_3d_style=True,
-        )
-        assert n_vis < n_sub
-        assert u_sz == pytest.approx(exp_u_sz)
-        assert u_op == pytest.approx(exp_u_op)
-        assert f_sz > u_sz
-        assert f_op > u_op
-
-    def test_latent_3d_scatter_filter_preserves_xyz(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-
-        import pandas as pd
-
-        e = dashboard_experiment
-        znorm = pd.to_numeric(e.plot_df["znorm"], errors="coerce")
-        cf = {
-            "kind": "range",
-            "range_min": float(znorm.quantile(0.25)),
-            "range_max": float(znorm.quantile(0.75)),
-        }
-        unfiltered = _scatter3d_figure(e, "z0", "z1", "z2", "znorm", color_filter=None)
-        filtered = _scatter3d_figure(e, "z0", "z1", "z2", "znorm", color_filter=cf)
-        _assert_filter_preserves_plotly_xyz(unfiltered, filtered)
-
-        labels = e.plot_df["labels"].dropna()
-        fk = covariate_row_filter_key("labels", labels.iloc[0])
-        disc_cf = {"kind": "discrete", "keys": [fk]}
-        disc = _scatter3d_figure(e, "z0", "z1", "z2", "labels", color_filter=disc_cf)
-        _assert_filter_preserves_plotly_xyz(unfiltered, disc)
-
-    def test_volume_landscape_3d_scatter_filter_preserves_xyz(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """``/api/scatter3d_z_landscape_full`` → same ``scatter3d_z_json`` contract."""
-
-        e = dashboard_experiment
-        sub = e.plot_df.iloc[:120].copy()
-        allow = frozenset({"z0", "z1", "z2"})
-        unfiltered = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "labels",
-            plot_df=sub,
-            xyz_axes_allowed=allow,
-            volume_landscape_3d_style=True,
-            color_filter=None,
-        )
-        fk = covariate_row_filter_key("labels", sub["labels"].dropna().iloc[0])
-        filtered = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "labels",
-            plot_df=sub,
-            xyz_axes_allowed=allow,
-            volume_landscape_3d_style=True,
-            color_filter={"kind": "discrete", "keys": [fk]},
-        )
-        _assert_filter_preserves_plotly_xyz(unfiltered, filtered)
-
-    def test_no_subsample_discrete_gif_frame_preserves_xyz(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Discrete GIF frame capture (``no_subsample``) uses opacity, not row drop."""
-
-        e = dashboard_experiment
-        sub = e.plot_df.iloc[:80]
-        fk = covariate_row_filter_key("labels", sub["labels"].dropna().iloc[0])
-        unfiltered = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "labels",
-            plot_df=sub,
-            no_subsample=True,
-            color_filter=None,
-        )
-        filtered = _scatter3d_figure(
-            e,
-            "z0",
-            "z1",
-            "z2",
-            "labels",
-            plot_df=sub,
-            no_subsample=True,
-            color_filter={"kind": "discrete", "keys": [fk]},
-        )
-        assert len(plotly_trace_array(unfiltered["data"][0], "x")) == len(sub)
-        _assert_filter_preserves_plotly_xyz(unfiltered, filtered)
-        point_cap = max(len(sub), 1)
-        u_sz, _, _, n_all = _trace_visible_glyph(unfiltered["data"][0])
-        f_sz, _, n_vis, _ = _trace_visible_glyph(filtered["data"][0])
-        exp_u, _ = _expected_dashboard_scatter3d_glyph(n_all, point_cap=point_cap)
-        assert n_vis < n_all
-        assert u_sz == pytest.approx(exp_u)
-        assert f_sz > u_sz
-
-    def test_discrete_level_matplotlib_export_subsets_rows_by_design(
-        self, dashboard_experiment: DashboardExperiment
-    ) -> None:
-        """Static GIF frames are not interactive legend toggles — subset is intentional."""
-        e = dashboard_experiment
-        sub = e.plot_df.iloc[:200]
-        fk = covariate_row_filter_key("labels", sub["labels"].dropna().iloc[0])
-        png = scatter3d_discrete_level_png_bytes(
-            sub,
-            "z0",
-            "z1",
-            "z2",
-            "labels",
-            fk,
-            discrete_label_colors=None,
-            scene_axis_titles=("z0", "z1", "z2"),
-            exp=e,
-            xyz_axes_allowed=None,
-        )
-        assert isinstance(png, bytes) and len(png) > 100
+def _ask(request, who: str, sent: dict):
+    """Ask one of ``_ROUTES``, with ``sent`` as its query or its JSON body."""
+    client, method, route = _ROUTES[who]
+    client = request.getfixturevalue(client)
+    if method == "GET":
+        return client.get(route, query_string=sent)
+    return client.post(route, json=sent)
 
 
-class TestScatter3dBrowserSmoke:
-    """Headless Chromium: latent-3D and landscape-full-3D Plotly flows."""
-
-    pytestmark = pytest.mark.browser
-
-    def test_scatter3d_and_discrete_legend(
-        self, playwright_page, dashboard_live_url
-    ) -> None:
-        from tests.conftest import dashboard_smoke_latent_3d
-
-        out = dashboard_smoke_latent_3d(playwright_page, dashboard_live_url)
-        assert out["trace0type"] == "scatter3d"
-        assert out["discrete_legend_toggles"] >= 1
-
-    def test_camera_stable_on_discrete_covariate_change(
-        self, playwright_page, dashboard_live_url
-    ) -> None:
-        from tests.conftest import dashboard_smoke_latent_3d_camera_on_covariate_change
-
-        out = dashboard_smoke_latent_3d_camera_on_covariate_change(
-            playwright_page, dashboard_live_url
-        )
-        assert out["camera_stable"]
+class TestScatter3dReplies:
+    """What the routes behind the 3-D pages return for the requests the pages make."""
 
     @pytest.mark.parametrize(
-        "smoke_name,fixture_url,key,min_val",
+        "name", ["a range", "outside a range", "at least", "at most"]
+    )
+    def test_a_filter_on_values_hides_points_without_moving_them(
+        self, scatter, name, dashboard_experiment
+    ):
+        """Hidden points keep their place with a marker of size 0, the others grow."""
+        table = dashboard_experiment.plot_df
+        colour, legend_filter = _legend_filter(name, table)
+        plain = scatter(color=colour)["data"][0]
+        filtered = scatter(color=colour, color_filter=legend_filter)["data"][0]
+        rows = scatter.rows({"data": [filtered]})
+        keeps = _passes(table[colour].to_numpy(dtype=float)[rows], legend_filter)
+        sizes = filtered["marker"].pop("size")
+        assert (
+            [size > 0 for size in sizes] == keeps and True in keeps and False in keeps
+        )
+        assert {size for size in sizes if size > 0} == {max(sizes)}
+        assert max(sizes) > plain["marker"]["size"]
+        assert filtered["marker"]["opacity"] >= plain["marker"]["opacity"]
+        for moved in ("x", "y", "z", "customdata"):
+            assert filtered[moved] == plain[moved], moved
+        assert filtered["marker"]["color"] == plain["marker"]["color"]
+
+    @pytest.mark.parametrize("as_animation_frame", [False, True])
+    def test_a_filter_on_categories_hides_the_others(self, scatter, as_animation_frame):
+        plain = scatter(color="labels")["data"][0]
+        category = [row[scatter.row_at + 1] for row in plain["customdata"]]
+        filtered = scatter(
+            color="labels",
+            color_filter={"kind": "discrete", "keys": [category[0]]},
+            discrete_level_gif_frame=as_animation_frame,
+        )["data"][0]
+        sizes = filtered["marker"]["size"]
+        assert [size > 0 for size in sizes] == [c == category[0] for c in category]
+        for moved in ("x", "y", "z", "customdata"):
+            assert filtered[moved] == plain[moved], moved
+
+    @pytest.mark.parametrize(
+        "colour, legend_filter",
         [
-            (
-                "dashboard_smoke_landscape_full_3d",
-                "dashboard_landscape_full_live_url",
-                "count",
-                1,
-            ),
-            (
-                "dashboard_smoke_landscape_full_3d_clear_selection",
-                "dashboard_landscape_full_live_url",
-                "annotations_cleared",
-                True,
-            ),
+            ("labels", "every category"),
+            ("znorm", {"kind": "discrete", "keys": ["1"]}),
         ],
-        ids=["random_selection", "clear_selection"],
+        ids=[
+            "every category switched on",
+            "category switches left from another colour",
+        ],
     )
-    def test_landscape_full_3d_smokes(
-        self,
-        smoke_name: str,
-        fixture_url: str,
-        key: str,
-        min_val,
-        request,
-        playwright_page,
-    ) -> None:
-        import tests.conftest as cf
+    def test_a_filter_that_hides_nothing_changes_nothing(
+        self, scatter, colour, legend_filter
+    ):
+        plain = scatter(color=colour)
+        if legend_filter == "every category":
+            keys = {row[scatter.row_at + 1] for row in plain["data"][0]["customdata"]}
+            legend_filter = {"kind": "discrete", "keys": sorted(keys)}
+        assert scatter(color=colour, color_filter=legend_filter) == plain
 
-        smoke_fn = getattr(cf, smoke_name)
-        url = request.getfixturevalue(fixture_url)
-        out = smoke_fn(playwright_page, url)
-        assert out is not None
-        if isinstance(min_val, bool):
-            assert out[key] is min_val
-        else:
-            assert out[key] >= min_val
+    @pytest.mark.parametrize("colour", ["none", "znorm", "labels"])
+    def test_points_carry_what_the_pages_read_from_them(
+        self, scatter, colour, dashboard_experiment
+    ):
+        """A point's ``customdata`` ends with its volume and, before that, whether it is
+        the volume's own particle; the colour covariate once sat in between, and which
+        letters the page circled then depended on the colour."""
+        table = dashboard_experiment.plot_df
+        figure = scatter(color=colour, palette="Magma")
+        trace, meta = figure["data"][0], figure["layout"]["meta"]
+        rows = scatter.rows(figure)
+        coloured = isinstance(trace["marker"]["color"], list)
+        assert coloured == (colour != "none") and "colorscale" not in trace["marker"]
+        if colour == "znorm":
+            carried = [row[scatter.row_at + 1] for row in trace["customdata"]]
+            assert carried == pytest.approx(list(table[colour].to_numpy()[rows]))
+            assert all(c.startswith("#") for c in trace["marker"]["color"])
+            assert meta["cdrgn_color_legend"]["type"] == "continuous"
+            assert meta["cdrgn_continuous_palette"] == "Magma"
+        if colour == "labels":
+            counted = Counter(row[scatter.row_at + 1] for row in trace["customdata"])
+            legend = meta["cdrgn_color_legend"]
+            assert legend["type"] == "discrete"
+            assert {item["label"] for item in legend["items"]} >= set(counted)
+        if scatter.row_at == 1:
+            assert (trace["mode"], "text" in trace) == ("markers", False)
+            assert "cdrgn_landscape_vol_animation" not in meta
+            return
+        plain = scatter(color="none")["data"][0]
+        assert trace["mode"] == "markers+text" and set(trace["text"]) == {""}
+        assert meta["cdrgn_landscape_vol_animation"] is True
+        assert meta["cdrgn_landscape_sketch_centroid_cd"] is True
+        tails = [row[-2:] for row in trace["customdata"]]
+        assert tails == [row[-2:] for row in plain["customdata"]]
+        assert sorted(flag for flag, _ in tails)[-4:] == [0, 1, 1, 1], "three volumes"
+        assert {volume for _, volume in tails} <= {1, 2, 3}
 
-
-@pytest.fixture(scope="class")
-def oriented_page(playwright_isolated_browser, dashboard_live_url):
-    """One orbited latent-3D page shared by ``TestLatent3dCameraPreservation``."""
-    from tests.conftest import (
-        dashboard_open_latent_3d,
-        dashboard_orbit_scene_camera,
-        dashboard_scene_camera,
+    @pytest.mark.parametrize(
+        "by_link, by_page",
+        [
+            ("points by link", "points"),
+            ("landscape points by link", "landscape points"),
+        ],
     )
+    def test_a_plot_asked_for_by_link_is_the_plot_the_page_gets(
+        self, by_link, by_page, request
+    ):
+        asked = {"color": "znorm", "palette": "Magma"}
+        linked = _ask(request, by_link, asked)
+        assert linked.status_code == 200
+        assert linked.get_json() == _ask(request, by_page, asked).get_json()
 
-    context = playwright_isolated_browser.new_context(
-        viewport={"width": 1400, "height": 900}
+    def test_a_landscape_without_sketched_volumes_is_plotted_without_them(
+        self, dashboard_workdir_plain_copy, dashboard_experiment
+    ):
+        """``analyze_landscape_full`` outputs alone: the same plot, with no volumes to
+        choose and so nothing for the letters of volumes."""
+        run = Path(dashboard_workdir_plain_copy)
+        folder = run / f"landscape.{DASHBOARD_ANALYZE_EPOCH}" / "landscape_full"
+        folder.mkdir(parents=True)
+        n = len(dashboard_experiment.plot_df)
+        rows = np.arange(0, n, 4)
+        utils.save_pkl(rows, str(folder / "ind.sampled.pkl"))
+        utils.save_pkl(dashboard_experiment.z[rows], str(folder / "z.sampled.pkl"))
+        columns = np.random.default_rng(0).standard_normal((n, 3))
+        utils.save_pkl(columns, str(folder / "vol_pca_all.pkl"))
+        try:
+            client = dash_app.create_app(workdir=str(run)).test_client()
+            reply = client.get("/api/scatter3d_z_landscape_full")
+            trace = decode_plotly_figure(reply.get_json())["data"][0]
+            assert client.get("/landscape-full-3d").status_code == 200
+        finally:
+            shutil.rmtree(folder.parent)
+        assert (trace["mode"], "text" in trace) == ("markers", False)
+        assert [row[0] for row in trace["customdata"]] == list(rows)
+        assert trace["x"] == pytest.approx(list(columns[rows, 0]))
+
+    @pytest.mark.parametrize(
+        "who, sent, refusal",
+        [pytest.param(*row, id=f"{row[0]}: {row[2]}") for row in _REFUSED],
     )
-    page = context.new_page()
-    dashboard_open_latent_3d(page, dashboard_live_url)
-    default_camera = dashboard_scene_camera(page, "latent3d")
-    orbited = dashboard_orbit_scene_camera(page, "latent3d")
-    yield page, default_camera, orbited
-    context.close()
+    def test_a_request_the_pages_do_not_make_is_refused_with_its_reason(
+        self, who, sent, refusal, request
+    ):
+        reply = _ask(request, who, sent)
+        assert reply.status_code == 400, reply.get_data(as_text=True)[:300]
+        assert refusal in reply.get_json()["error"]
+
+    @pytest.mark.parametrize("colour", ["none", "znorm", "labels"])
+    def test_the_picture_route_draws_the_plot_for_each_kind_of_colour(
+        self, colour, request
+    ):
+        reply = _ask(request, "picture", {"color": colour})
+        assert reply.status_code == 200 and reply.mimetype == "image/png"
+        assert Image.open(BytesIO(reply.data)).format == "PNG"
+
+    @pytest.mark.parametrize(
+        "timing, shown_for",
+        [
+            ({"durations_ms": [40, 80]}, [40, 80]),
+            ({"duration_ms": 50}, [50, 50]),
+            ({}, [100, 100]),
+        ],
+        ids=["a time per frame", "one time for all", "no time given"],
+    )
+    def test_captured_frames_are_assembled_into_an_animation(
+        self, timing, shown_for, request
+    ):
+        """Frames arrive as base64 PNG, with or without the prefix of a data URL."""
+        frames = [png_b64_rgb(rgb=(10, 20, 30)), _DATA_URL + png_b64_rgb(rgb=(9, 9, 9))]
+        reply = _ask(request, "frames", {"frames": frames, **timing})
+        assert reply.status_code == 200, reply.get_data(as_text=True)
+        gif = Image.open(BytesIO(base64.b64decode(reply.get_json()["gif_b64"])))
+        played = []
+        for frame in range(gif.n_frames):
+            gif.seek(frame)
+            played.append(gif.info["duration"])
+        assert (gif.format, gif.size, played) == ("GIF", (8, 8), shown_for)
+
+    @pytest.mark.parametrize(
+        "who, categories",
+        [
+            ("categories", ["1", "2", "3"]),
+            ("categories", ["2"]),
+            ("landscape categories", ["1", "2"]),
+        ],
+    )
+    def test_an_animation_of_categories_has_one_picture_for_each(
+        self, who, categories, request
+    ):
+        sent = {
+            "color": "labels",
+            "discrete_keys": categories,
+            "discrete_label_colors": {categories[0]: "#123456"},
+            "frame_duration_ms": 500,
+        }
+        reply = _ask(request, who, sent)
+        assert reply.status_code == 200, reply.get_data(as_text=True)[:300]
+        gif = Image.open(BytesIO(base64.b64decode(reply.get_json()["gif_b64"])))
+        assert (gif.format, gif.n_frames) == ("GIF", len(categories))
 
 
-class TestLatent3dCameraPreservation:
-    """A user's orbit must survive every control that redraws the 3D scene.
-
-    Losing the camera on redraw has been fixed repeatedly: a selection restyled the
-    trace ``mode`` and reset orbit and zoom, axis ranges read back as ``undefined``,
-    and Plotly's own reset fired before the pose could be captured. Comparing cameras
-    from the default pose cannot detect a reset *back* to that default, so the scene
-    is dragged somewhere distinctive first and every check also asserts the pose has
-    not fallen back.
-
-    One page serves the whole class: each 3D scene holds WebGL resources that are not
-    released between contexts, and after a few of them a drag no longer orbits at all
-    under SwiftShader.
-    """
-
-    pytestmark = pytest.mark.browser
-
-    @staticmethod
-    def _settled_camera(page):
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            _dashboard_smoke_wait_latent3d_overlay_hidden,
-            dashboard_scene_camera,
-        )
-
-        _dashboard_smoke_wait_latent3d_overlay_hidden(
-            page, timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        return dashboard_scene_camera(page, "latent3d")
-
-    def _assert_camera_held(self, oriented_page, before, after):
-        """The pose must be unchanged, and must not have fallen back to the default."""
-        from tests.conftest import dashboard_cameras_match
-
-        _, default_camera, _ = oriented_page
-        assert dashboard_cameras_match(before, after), f"{before!r} -> {after!r}"
-        assert not dashboard_cameras_match(
-            default_camera, after
-        ), "camera reset to the default pose"
-
-    def _to_discrete_colour(self, page):
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            _dashboard_smoke_set_select_value,
-        )
-
-        _dashboard_smoke_set_select_value(page, "sc", "labels")
-        page.wait_for_function(
-            """() => {
-              var s = document.getElementById('latent3d-color-discrete-switches');
-              return s && s.querySelectorAll('button, label, input').length > 0;
-            }""",
-            timeout=DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-        )
-        return self._settled_camera(page)
-
-    def test_dragging_the_scene_orbits_the_camera(self, oriented_page):
-        """Guards the rest of the class: a no-op orbit would make it vacuous."""
-        from tests.conftest import dashboard_cameras_match
-
-        _, default_camera, orbited = oriented_page
-        assert orbited["eye"] and orbited["up"]
-        assert not dashboard_cameras_match(default_camera, orbited)
-
-    def test_orbit_survives_a_discrete_covariate_change(self, oriented_page):
-        page, _, _ = oriented_page
-        before = self._settled_camera(page)
-        after = self._to_discrete_colour(page)
-        self._assert_camera_held(oriented_page, before, after)
-
-    def test_orbit_survives_toggling_a_discrete_level(self, oriented_page):
-        page, _, _ = oriented_page
-        before = self._to_discrete_colour(page)
-
-        page.locator("#latent3d-color-discrete-switches input").first.click()
-        page.wait_for_timeout(600)
-        self._assert_camera_held(oriented_page, before, self._settled_camera(page))
-
-    def test_orbit_survives_inverting_the_discrete_selection(self, oriented_page):
-        page, _, _ = oriented_page
-        before = self._to_discrete_colour(page)
-
-        invert = page.locator("#latent3d-btn-discrete-invert")
-        if invert.count() == 0 or not invert.is_visible():
-            pytest.skip("discrete invert control not offered on this dataset")
-        invert.click()
-        page.wait_for_timeout(600)
-        self._assert_camera_held(oriented_page, before, self._settled_camera(page))
-
-    def test_orbit_survives_clearing_the_colour_column(self, oriented_page):
-        from tests.conftest import _dashboard_smoke_set_select_value
-
-        page, _, _ = oriented_page
-        before = self._to_discrete_colour(page)
-
-        _dashboard_smoke_set_select_value(page, "sc", "none")
-        page.wait_for_timeout(600)
-        self._assert_camera_held(oriented_page, before, self._settled_camera(page))
-
-    def test_scene_still_holds_points_after_the_redraws(self, oriented_page):
-        """A preserved camera pointing at an empty scene would still be a regression."""
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            _dashboard_smoke_wait_plot_ready,
-        )
-
-        page, _, _ = oriented_page
-        self._to_discrete_colour(page)
-        info = _dashboard_smoke_wait_plot_ready(
-            page, "latent3d", timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        assert info["n"] > 0
-        assert info["type"] == "scatter3d"
+# ---------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------
 
 
-class TestLandscapeFull3dColumnConsistency:
-    """The 3D volume-landscape page must not offer columns its API rejects.
+@pytest.mark.parametrize("palette", ["Viridis", "Magma"])
+def test_each_value_gets_the_colour_plotly_gives_it(palette):
+    """Markers are coloured point by point on the server, so that the letters the page
+    lays over the plot can match them. A value beyond the limits takes the colour of
+    the limit; a missing one is grey."""
+    values = np.array([0.0, 0.5, 1.0, np.nan, -0.2, 1.2])
+    at = [0.0, 0.5, 1.0, None, 0.0, 1.0]
+    assert numeric_array_to_plotly_hex(values, palette, vmin=0.0, vmax=1.0) == [
+        "#9ca3af"
+        if t is None
+        else plotly_color_to_hex(sample_colorscale(palette, [t])[0])
+        for t in at
+    ]
 
-    The page injects ``axis_cols`` and ``numeric_cols`` into the same
-    ``latent_3d.html`` menus that ``/api/scatter3d_z_landscape_full`` validates
-    separately. This is the sibling of the landscape vol-PCA colour menu, where the
-    two lists had drifted apart and every mixed-case column was refused.
-    """
 
-    @staticmethod
-    def _page_columns(client):
-        """The axis and colour lists the page actually hands to its menus."""
-        body = client.get("/landscape-full-3d").get_data(as_text=True)
-        axes = re.search(r"var axisCols = (\[.*?\]);", body, re.S)
-        colours = re.search(r"var cols = (\[.*?\]);", body, re.S)
-        assert axes and colours, "landscape-full-3D page did not embed its menus"
-        return json.loads(axes.group(1)), json.loads(colours.group(1))
-
-    @staticmethod
-    def _scatter(client, axes, color):
-        return client.get(
-            "/api/scatter3d_z_landscape_full",
-            query_string={"x": axes[0], "y": axes[1], "z": axes[2], "color": color},
-        )
-
-    def test_every_advertised_axis_can_be_plotted(
-        self, flask_client_landscape_full
-    ) -> None:
-        axes, _ = self._page_columns(flask_client_landscape_full)
-        assert len(axes) >= 3, "the 3D landscape page needs three axes"
-
-        for axis in axes:
-            others = [a for a in axes if a != axis][:2]
-            r = self._scatter(flask_client_landscape_full, [axis, *others], "none")
-            assert r.status_code == 200, (
-                f"page offers axis {axis!r} but the scatter rejects it: "
-                f"{r.get_data(as_text=True)[:200]}"
-            )
-
-    def test_every_advertised_colour_column_is_accepted(
-        self, flask_client_landscape_full
-    ) -> None:
-        axes, colours = self._page_columns(flask_client_landscape_full)
-        assert colours, "the 3D landscape page offered no colour columns"
-
-        for column in ["none", *colours]:
-            r = self._scatter(flask_client_landscape_full, axes, column)
-            assert r.status_code == 200, (
-                f"page offers colour {column!r} but the scatter rejects it: "
-                f"{r.get_data(as_text=True)[:200]}"
-            )
-
-    def test_advertised_colours_actually_colour_the_points(
-        self, flask_client_landscape_full
-    ) -> None:
-        """Accepting a colour and then ignoring it is the quieter half of this bug."""
-        from tests.conftest import decode_plotly_figure
-
-        axes, colours = self._page_columns(flask_client_landscape_full)
-        for column in colours:
-            fig = decode_plotly_figure(
-                self._scatter(flask_client_landscape_full, axes, column).get_json()
-            )
-            marker = fig["data"][0].get("marker") or {}
-            assert isinstance(
-                marker.get("color"), list
-            ), f"colour {column!r} was accepted but left a single flat marker colour"
+def test_a_thinned_landscape_keeps_the_own_particle_of_every_volume():
+    """A table beyond the point limit is thinned at random; a volume's letter is drawn
+    on its own particle, which must therefore stay."""
+    own = np.zeros(200, dtype=np.int64)
+    own[[5, 42]] = 1
+    table = pd.DataFrame({VOL_LANDSCAPE_IS_SKETCH_CENTROID: own})
+    thinned, rows = _subsample_preserving_sketch_centroids(table, 20, seed=1)
+    assert len(thinned) == 20 and {5, 42} <= set(rows)
+    assert int(thinned[VOL_LANDSCAPE_IS_SKETCH_CENTROID].sum()) == 2
 
 
 # A stand-in for a Plotly graph div holding one scatter3d scene, and a ``Plotly`` whose
@@ -1151,479 +1024,177 @@ window.Plotly = {
 };
 window.press = function (gd) { gd.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); };
 window.release = function (gd) { gd.dispatchEvent(new PointerEvent("pointerup", { bubbles: true })); };
+window.eyeOnScreen = function (gd) { return gd._fullLayout.scene._scene.getCamera().eye.x; };
 """
+
+_CAMERA_ONLY = [{"fn": "relayout", "keys": ["scene.camera"]}]
+_ALL_LIMITS = [
+    {
+        "fn": "relayout",
+        "keys": sorted(
+            f"scene.{axis}axis.{part}"
+            for axis in "xyz"
+            for part in ("autorange", "range")
+        ),
+    }
+]
+
+# One row per rule: what happens in the scene, and what the module must then do. ``P`` is
+# ``CryoPlotlyScatter3dScene``; the Plotly calls it made are in ``plotlyCalls``.
+_VIEW_PINNING_RULES = [
+    pytest.param(
+        """async () => {
+          var gd = makeFakeScene(), snap = P.snapshot(gd);
+          await P.restore(gd, snap);
+          await P.restoreCameraOnly(gd, snap);
+          await P.relayoutSceneIfNeeded(gd, P.disableSceneSelectionRelayoutPatch());
+          return plotlyCalls;
+        }""",
+        [],
+        id="restoring the view that is on screen asks nothing of Plotly",
+    ),
+    pytest.param(
+        """async () => {
+          var gd = makeFakeScene(), snap = P.snapshot(gd);
+          gd.setCameraEverywhere(fakeCamera(2.5));
+          await P.restore(gd, snap);
+          return { calls: plotlyCalls, eye: eyeOnScreen(gd) };
+        }""",
+        {"calls": _CAMERA_ONLY, "eye": 1.25},
+        id="a camera Plotly reset is put back without touching the limits",
+    ),
+    pytest.param(
+        """async () => {
+          var gd = makeFakeScene();
+          gd._fullLayout.scene.dragmode = "turntable";
+          await P.relayoutSceneIfNeeded(gd, P.disableSceneSelectionRelayoutPatch());
+          return plotlyCalls;
+        }""",
+        [{"fn": "relayout", "keys": ["scene.dragmode", "selections"]}],
+        id="a drag mode other than orbit is reset",
+    ),
+    pytest.param(
+        """() => {
+          var s = P.snapshot(makeFakeScene({ autoranged: true }));
+          return { x: s.xrange, y: s.yrange, z: s.zrange };
+        }""",
+        {"x": [-2, 2], "y": [-3, 3], "z": [-4, 4]},
+        id="a snapshot reads autoranged limits from the scene, not the placeholder",
+    ),
+    pytest.param(
+        """() => {
+          var gd = makeFakeScene({ autoranged: true });
+          var first = P.pinAutorangedSceneAxes(gd), again = P.pinAutorangedSceneAxes(gd);
+          return { first: first, again: again, calls: plotlyCalls.length,
+                   page: gd.layout.scene.yaxis, computed: gd._fullLayout.scene.yaxis };
+        }""",
+        {
+            "first": ["xaxis", "yaxis", "zaxis"],
+            "again": [],
+            "calls": 0,
+            "page": {"range": [-3, 3], "autorange": False},
+            "computed": {"range": [-3, 3], "autorange": False},
+        },
+        id="autoranged axes are fixed to the shown limits once, without a Plotly call",
+    ),
+    pytest.param(
+        """async () => {
+          var gd = makeFakeScene({ autoranged: true });
+          await P.restore(gd, P.snapshot(gd));
+          return plotlyCalls;
+        }""",
+        _ALL_LIMITS,
+        id="a restore still fixes axes that only autoranged to the pinned limits",
+    ),
+    pytest.param(
+        """async () => {
+          var gd = makeFakeScene();
+          P.trackUserInput(gd);
+          var snap = P.snapshot(gd);
+          press(gd);
+          gd.moveCameraOnScreen(2.0);
+          await P.restore(gd, snap);
+          await P.restoreCameraOnly(gd, snap);
+          return { calls: plotlyCalls, dragging: P.userIsDragging(gd) };
+        }""",
+        {"calls": [], "dragging": True},
+        id="nothing is restored while the user is dragging",
+    ),
+    pytest.param(
+        """async () => {
+          var gd = makeFakeScene();
+          P.trackUserInput(gd);
+          var before = P.snapshot(gd);
+          press(gd);
+          gd.moveCameraOnScreen(2.0);
+          release(gd);
+          await P.restore(gd, before);
+          await P.restoreCameraOnly(gd, before);
+          var after = P.snapshot(gd);
+          return { calls: plotlyCalls, stale_before: P.snapIsStale(gd, before),
+                   stale_after: P.snapIsStale(gd, after), eye: after.camera.eye.x };
+        }""",
+        {"calls": [], "stale_before": True, "stale_after": False, "eye": 2.0},
+        id="a view pinned before an orbit is not applied after it",
+    ),
+    pytest.param(
+        """async () => {
+          var gd = makeFakeScene();
+          P.trackUserInput(gd);
+          var snap = P.snapshot(gd);
+          press(gd); release(gd);
+          press(gd); release(gd);
+          gd.setCameraEverywhere(fakeCamera(3.0));
+          await P.restoreCameraOnly(gd, snap);
+          return { stale: P.snapIsStale(gd, snap), calls: plotlyCalls, eye: eyeOnScreen(gd) };
+        }""",
+        {"stale": False, "calls": _CAMERA_ONLY, "eye": 1.25},
+        id="a double click is no orbit: the camera Plotly resets for it is put back",
+    ),
+    pytest.param(
+        """() => new Promise(function (resolve) {
+          var gd = makeFakeScene();
+          P.trackUserInput(gd);
+          P.scheduleEnforceCamera(gd, P.snapshot(gd), function () {
+            resolve({ calls: plotlyCalls, eye: eyeOnScreen(gd) });
+          });
+          press(gd);
+          gd.moveCameraOnScreen(2.0);
+          release(gd);
+        })""",
+        {"calls": [], "eye": 2.0},
+        id="a sequence of restores gives up once the user orbits",
+    ),
+    pytest.param(
+        """() => {
+          var gd = makeFakeScene({ autoranged: true, contextLost: true });
+          var snap = P.snapshot(gd);
+          return { pinned: P.pinAutorangedSceneAxes(gd), x: snap.xrange || null,
+                   camera: P.snapHasCamera(snap), page: gd.layout.scene.xaxis };
+        }""",
+        {"pinned": [], "x": None, "camera": True, "page": {}},
+        id="a scene that lost its WebGL context is neither read nor pinned",
+    ),
+    pytest.param(
+        """() => {
+          var only = P.cameraOnlySnap(P.snapshot(makeFakeScene()));
+          return { keys: Object.keys(only).sort(), limits: P.snapHasAxisRanges(only) };
+        }""",
+        {"keys": ["_orbitGen", "camera"], "limits": False},
+        id="a view carried over to other axes brings no limits along",
+    ),
+]
 
 
 @pytest.mark.jsunit
-class TestScatter3dSceneViewPinning:
-    """``plotly_scatter3d_scene.js``: re-applying a pinned view must cost nothing when
-    the scene already shows it, and must never fight the user's own orbit.
+@pytest.mark.parametrize("scenario, expected", _VIEW_PINNING_RULES)
+def test_view_pinning_rule(dashboard_js, scenario, expected):
+    """``plotly_scatter3d_scene.js``: re-applying a pinned view costs nothing when the
+    scene already shows it, and never fights the user's own orbit.
 
     A relayout of ``scene.*axis.range`` or ``scene.dragmode`` makes Plotly rebuild the
-    whole scatter3d scene. The pages re-apply the same view a dozen times after each
-    redraw, which used to rebuild the scene as often.
+    whole scene, and the pages re-apply the same view a dozen times after each redraw.
     """
-
-    @pytest.fixture(autouse=True)
-    def _load(self, dashboard_js):
-        self.js = dashboard_js.load(
-            "plotly_array_utils.js", "plotly_scatter3d_scene.js"
-        )
-        self.js.define(_FAKE_SCENE_JS)
-
-    def test_restoring_the_view_on_screen_makes_no_plotly_call(self):
-        calls = self.js.evaluate(
-            """async () => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene();
-              var snap = P.snapshot(gd);
-              await P.restore(gd, snap);
-              await P.restoreCameraOnly(gd, snap);
-              await P.relayoutSceneIfNeeded(gd, P.disableSceneSelectionRelayoutPatch());
-              return window.plotlyCalls;
-            }"""
-        )
-        assert calls == []
-
-    def test_only_what_differs_is_relayed_out(self):
-        """A camera Plotly reset is put back without touching the axis limits."""
-        calls = self.js.evaluate(
-            """async () => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene();
-              var snap = P.snapshot(gd);
-              gd.setCameraEverywhere(fakeCamera(2.5));
-              await P.restore(gd, snap);
-              return { calls: window.plotlyCalls, eyeX: gd._fullLayout.scene._scene.getCamera().eye.x };
-            }"""
-        )
-        assert calls["calls"] == [{"fn": "relayout", "keys": ["scene.camera"]}]
-        assert calls["eyeX"] == 1.25
-
-    def test_drag_mode_is_reset_when_it_is_not_orbit(self):
-        calls = self.js.evaluate(
-            """async () => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene();
-              gd._fullLayout.scene.dragmode = "turntable";
-              await P.relayoutSceneIfNeeded(gd, P.disableSceneSelectionRelayoutPatch());
-              return window.plotlyCalls;
-            }"""
-        )
-        assert calls == [{"fn": "relayout", "keys": ["scene.dragmode", "selections"]}]
-
-    def test_snapshot_reads_autoranged_limits_from_the_scene(self):
-        """The layout of an autoranged axis reads ``[-1, 6]`` once Plotly re-derives it."""
-        snap = self.js.evaluate(
-            """() => {
-              var gd = makeFakeScene({ autoranged: true });
-              var s = window.CryoPlotlyScatter3dScene.snapshot(gd);
-              return { x: s.xrange, y: s.yrange, z: s.zrange };
-            }"""
-        )
-        assert snap == {"x": [-2, 2], "y": [-3, 3], "z": [-4, 4]}
-
-    def test_autoranged_axes_are_fixed_to_the_shown_limits_without_a_plotly_call(self):
-        got = self.js.evaluate(
-            """() => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene({ autoranged: true });
-              var first = P.pinAutorangedSceneAxes(gd);
-              var again = P.pinAutorangedSceneAxes(gd);
-              return {
-                first: first, again: again, calls: window.plotlyCalls.length,
-                page: gd.layout.scene.yaxis, computed: gd._fullLayout.scene.yaxis
-              };
-            }"""
-        )
-        assert got["first"] == ["xaxis", "yaxis", "zaxis"]
-        assert got["again"] == [], "fixed axes must not be fixed twice"
-        assert got["calls"] == 0
-        assert got["page"] == {"range": [-3, 3], "autorange": False}
-        assert got["computed"] == {"range": [-3, 3], "autorange": False}
-
-    def test_a_restore_still_fixes_an_axis_that_only_autoranged_to_those_limits(self):
-        """Skipping it would leave the placeholder for the next snapshot to pin."""
-        calls = self.js.evaluate(
-            """async () => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene({ autoranged: true });
-              await P.restore(gd, P.snapshot(gd));
-              return window.plotlyCalls;
-            }"""
-        )
-        assert len(calls) == 1
-        assert "scene.xaxis.range" in calls[0]["keys"]
-        assert "scene.camera" not in calls[0]["keys"]
-
-    def test_nothing_is_restored_while_the_user_is_dragging(self):
-        calls = self.js.evaluate(
-            """async () => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene();
-              P.trackUserInput(gd);
-              var snap = P.snapshot(gd);
-              press(gd);
-              gd.moveCameraOnScreen(2.0);
-              await P.restore(gd, snap);
-              await P.restoreCameraOnly(gd, snap);
-              return { calls: window.plotlyCalls, dragging: P.userIsDragging(gd) };
-            }"""
-        )
-        assert calls == {"calls": [], "dragging": True}
-
-    def test_a_view_pinned_before_an_orbit_is_not_applied_after_it(self):
-        got = self.js.evaluate(
-            """async () => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene();
-              P.trackUserInput(gd);
-              var before = P.snapshot(gd);
-              press(gd);
-              gd.moveCameraOnScreen(2.0);
-              release(gd);
-              await P.restore(gd, before);
-              await P.restoreCameraOnly(gd, before);
-              var after = P.snapshot(gd);
-              return {
-                calls: window.plotlyCalls, staleBefore: P.snapIsStale(gd, before),
-                staleAfter: P.snapIsStale(gd, after), eyeX: after.camera.eye.x
-              };
-            }"""
-        )
-        assert got["calls"] == []
-        assert got["staleBefore"] is True
-        assert got["staleAfter"] is False
-        assert got["eyeX"] == 2.0, "the user's orbit must be what stays on screen"
-
-    def test_a_click_without_an_orbit_keeps_earlier_pins_valid(self):
-        """Plotly answers a double click by resetting the camera; the page puts it back."""
-        got = self.js.evaluate(
-            """async () => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene();
-              P.trackUserInput(gd);
-              var snap = P.snapshot(gd);
-              press(gd); release(gd);
-              press(gd); release(gd);
-              gd.setCameraEverywhere(fakeCamera(3.0));
-              await P.restoreCameraOnly(gd, snap);
-              return { stale: P.snapIsStale(gd, snap), calls: window.plotlyCalls,
-                       eyeX: gd._fullLayout.scene._scene.getCamera().eye.x };
-            }"""
-        )
-        assert got["stale"] is False
-        assert got["calls"] == [{"fn": "relayout", "keys": ["scene.camera"]}]
-        assert got["eyeX"] == 1.25
-
-    def test_a_restore_sequence_gives_up_once_the_user_orbits(self):
-        got = self.js.evaluate(
-            """() => new Promise(function (resolve) {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene();
-              P.trackUserInput(gd);
-              var pin = P.snapshot(gd);
-              P.scheduleEnforceCamera(gd, pin, function () {
-                resolve({ calls: window.plotlyCalls, eyeX: gd._fullLayout.scene._scene.getCamera().eye.x });
-              });
-              press(gd);
-              gd.moveCameraOnScreen(2.0);
-              release(gd);
-            })"""
-        )
-        assert got == {"calls": [], "eyeX": 2.0}
-
-    def test_a_scene_that_lost_its_webgl_context_is_neither_read_nor_pinned(self):
-        """Plotly skips redraws then, so the scene's limits may belong to replaced data."""
-        got = self.js.evaluate(
-            """() => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene({ autoranged: true, contextLost: true });
-              var snap = P.snapshot(gd);
-              return {
-                pinned: P.pinAutorangedSceneAxes(gd), x: snap.xrange || null,
-                hasCamera: P.snapHasCamera(snap), page: gd.layout.scene.xaxis
-              };
-            }"""
-        )
-        assert got == {"pinned": [], "x": None, "hasCamera": True, "page": {}}
-
-    def test_camera_only_snapshot_carries_no_axis_limits(self):
-        """A view carried over to other axes must not bring the old limits along."""
-        got = self.js.evaluate(
-            """() => {
-              var P = window.CryoPlotlyScatter3dScene;
-              var gd = makeFakeScene();
-              var only = P.cameraOnlySnap(P.snapshot(gd));
-              return { keys: Object.keys(only).sort(), hasRanges: P.snapHasAxisRanges(only) };
-            }"""
-        )
-        assert got == {"keys": ["_orbitGen", "camera"], "hasRanges": False}
-
-
-_SCENE_LIMITS_JS = """
-() => {
-  var gd = document.getElementById('latent3d');
-  var full = gd._fullLayout.scene;
-  var scene = full._scene;
-  // Without WebGL Plotly makes the scene but no plot in it.
-  var glplot = scene && scene.glplot;
-  var b = glplot && glplot.bounds, ds = scene && scene.dataScale;
-  var tr = gd._fullData[0];
-  function extent(a) {
-    var lo = Infinity, hi = -Infinity;
-    for (var i = 0; i < a.length; i++) { if (a[i] < lo) lo = a[i]; if (a[i] > hi) hi = a[i]; }
-    return [lo, hi];
-  }
-  return {
-    noScene: !(b && ds),
-    contextLost: !!(glplot && glplot.contextLost),
-    axes: ['x', 'y', 'z'].map(function (k, i) {
-      var name = k + 'axis';
-      var page = (gd.layout.scene && gd.layout.scene[name]) || {};
-      return {
-        data: extent(tr[k]),
-        shown: b && ds ? [b[0][i] / ds[i], b[1][i] / ds[i]] : null,
-        fixed: page.autorange === false ? page.range : null
-      };
-    })
-  };
-}
-"""
-
-
-def _scene_limits(page) -> dict:
-    """Data extent, shown limits and fixed limits of each axis of the scene on ``page``.
-
-    A browser that has run out of WebGL contexts gives the page no scene to draw in;
-    there is then nothing to test, which counts as a failure where WebGL is required.
-    """
-    from tests.conftest import skip_or_fail_without_webgl
-
-    limits = page.evaluate(_SCENE_LIMITS_JS)
-    if limits["noScene"]:
-        skip_or_fail_without_webgl("the browser gave the 3-D plot no WebGL scene")
-    return limits
-
-
-def _autorange_of(extent):
-    """Plotly's rule for a 3-D axis: the data extent widened by 1/32 of its span."""
-    lo, hi = extent
-    span = hi - lo
-    return [lo - span / 32, hi + span / 32]
-
-
-def _assert_fixed_limits_fit_the_data(limits) -> None:
-    """Limits the page has fixed on an axis must be those of the column plotted on it."""
-    for axis, lim in zip("xyz", limits["axes"]):
-        if lim["fixed"] is None:
-            continue
-        span = lim["data"][1] - lim["data"][0]
-        assert lim["fixed"] == pytest.approx(
-            _autorange_of(lim["data"]), abs=1e-4 * span
-        ), f"{axis} axis is fixed to {lim['fixed']} for data spanning {lim['data']}"
-
-
-def _assert_scene_shows_all_the_data(limits) -> None:
-    _assert_fixed_limits_fit_the_data(limits)
-    for axis, lim in zip("xyz", limits["axes"]):
-        span = lim["data"][1] - lim["data"][0]
-        assert lim["shown"] == pytest.approx(
-            _autorange_of(lim["data"]), abs=1e-4 * span
-        ), f"{axis} axis shows {lim['shown']} for data spanning {lim['data']}"
-
-
-def _skip_if_the_scene_cannot_redraw(limits) -> None:
-    """Software WebGL (SwiftShader) tends to drop the scene's context after the first
-    draw; Plotly then skips every redraw, so what the scene shows says nothing about
-    the page. What the page fixed in the layout is still checked before skipping."""
-    if limits["contextLost"]:
-        pytest.skip(
-            "the 3-D scene lost its WebGL context after its first draw, so Plotly "
-            "cannot redraw it in this browser; the limits it shows were not checked"
-        )
-
-
-def _count_scene_rebuilds(page) -> None:
-    """Count the full rebuilds of the scatter3d scene from now on (``__sceneRebuilds``)."""
-    page.evaluate(
-        """() => {
-          var scene = document.getElementById('latent3d')._fullLayout.scene._scene;
-          window.__sceneRebuilds = 0;
-          if (scene.__counted) return;
-          scene.__counted = true;
-          var plot = scene.plot;
-          scene.plot = function () { window.__sceneRebuilds++; return plot.apply(this, arguments); };
-        }"""
-    )
-
-
-@pytest.fixture(scope="class")
-def latent3d_page(playwright_isolated_browser, dashboard_live_url):
-    """One latent-3D page for ``TestLatent3dRedraws`` (see ``oriented_page``)."""
-    from tests.conftest import dashboard_open_latent_3d
-
-    context = playwright_isolated_browser.new_context(
-        viewport={"width": 1400, "height": 900}
-    )
-    page = context.new_page()
-    dashboard_open_latent_3d(page, dashboard_live_url)
-    yield page
-    context.close()
-
-
-class TestLatent3dRedraws:
-    """Each control change should rebuild the WebGL scene once, and show all the data.
-
-    Rebuilding re-triangulates and re-uploads every marker (350 MB for 84k points). The
-    page used to do it about twenty times per axis change, and the limits it pinned on
-    the new axes were those of the columns just replaced.
-    """
-
-    pytestmark = pytest.mark.browser
-
-    @staticmethod
-    def _settle(page):
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            _dashboard_smoke_wait_latent3d_overlay_hidden,
-        )
-
-        _dashboard_smoke_wait_latent3d_overlay_hidden(
-            page, timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        # The page keeps re-applying the pinned view for about a second after a redraw.
-        page.wait_for_timeout(1500)
-
-    def test_limits_fit_the_data_when_the_page_opens(self, latent3d_page):
-        self._settle(latent3d_page)
-        limits = _scene_limits(latent3d_page)
-        _assert_scene_shows_all_the_data(limits)
-        assert all(
-            lim["fixed"] is not None for lim in limits["axes"]
-        ), "the limits Plotly autoranged must be fixed, or the next snapshot loses them"
-
-    def test_a_colour_change_rebuilds_the_scene_once(self, latent3d_page):
-        from tests.conftest import _dashboard_smoke_set_select_value
-
-        page = latent3d_page
-        self._settle(page)
-        _count_scene_rebuilds(page)
-        _dashboard_smoke_set_select_value(page, "sc", "labels")
-        page.wait_for_function(
-            "() => window.__sceneRebuilds > 0", timeout=30_000, polling=50
-        )
-        self._settle(page)
-        assert page.evaluate("() => window.__sceneRebuilds") == 1
-        _assert_scene_shows_all_the_data(_scene_limits(page))
-
-    def test_an_axis_change_rebuilds_the_scene_once_and_refits_the_limits(
-        self, latent3d_page
-    ):
-        from tests.conftest import _dashboard_smoke_set_select_value
-
-        page = latent3d_page
-        self._settle(page)
-        before = _scene_limits(page)
-        _count_scene_rebuilds(page)
-        _dashboard_smoke_set_select_value(page, "sx", "z3")
-        page.wait_for_function(
-            "() => window.__sceneRebuilds > 0", timeout=30_000, polling=50
-        )
-        self._settle(page)
-        assert page.evaluate("() => window.__sceneRebuilds") == 1
-        after = _scene_limits(page)
-        assert (
-            after["axes"][0]["data"] != before["axes"][0]["data"]
-        ), "x must now plot another column"
-        # The limits of the column that was replaced must not be fixed on the new one.
-        _assert_fixed_limits_fit_the_data(after)
-        _skip_if_the_scene_cannot_redraw(after)
-        _assert_scene_shows_all_the_data(after)
-        for i in (1, 2):
-            assert after["axes"][i]["shown"] == pytest.approx(
-                before["axes"][i]["shown"]
-            )
-
-    def test_an_orbit_begun_as_soon_as_the_plot_appears_is_kept(self, latent3d_page):
-        """The page is still settling the view then, and used to snap the scene back."""
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            _dashboard_smoke_wait_latent3d_overlay_hidden,
-            _dashboard_smoke_wait_plot_ready,
-            dashboard_cameras_match,
-            dashboard_scene_camera,
-        )
-
-        page = latent3d_page
-        page.reload(wait_until="domcontentloaded")
-        _dashboard_smoke_wait_plot_ready(
-            page, "latent3d", timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        _dashboard_smoke_wait_latent3d_overlay_hidden(
-            page, timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        before = dashboard_scene_camera(page, "latent3d")
-        box = page.locator("#latent3d").bounding_box()
-        cx = box["x"] + box["width"] * 0.5
-        cy = box["y"] + box["height"] * 0.5
-        page.mouse.move(cx, cy)
-        page.mouse.down()
-        page.mouse.move(cx + 140, cy + 90, steps=18)
-        page.mouse.up()
-        page.mouse.move(5, 5)
-        page.wait_for_timeout(2500)
-        after = dashboard_scene_camera(page, "latent3d")
-        assert not dashboard_cameras_match(
-            before, after
-        ), "the view went back to where it was before the drag"
-        page.wait_for_timeout(1000)
-        assert dashboard_cameras_match(after, dashboard_scene_camera(page, "latent3d"))
-
-
-@pytest.fixture(scope="class")
-def landscape3d_page(playwright_isolated_browser):
-    """A page in a browser of its own for ``TestLandscapeFull3dAxisLimits``.
-
-    By the time these tests run the browser the module shares has usually spent its
-    WebGL contexts on earlier 3-D pages and gives a new one no scene at all.
-    """
-    context = playwright_isolated_browser.new_context(
-        viewport={"width": 1400, "height": 900}
-    )
-    page = context.new_page()
-    yield page
-    context.close()
-
-
-class TestLandscapeFull3dAxisLimits:
-    """The volume-landscape scene must open on its data, every time.
-
-    Its layout resizes the plot before the page pins the view. The pin was read from a
-    layout that Plotly had by then reset to its placeholder limits, so on every load
-    after the first of a server the scene opened zoomed into ``[-1, 6]``.
-    """
-
-    pytestmark = pytest.mark.browser
-
-    @pytest.mark.parametrize("visit", ["first visit", "second visit"])
-    def test_limits_fit_the_data_on_every_load(
-        self, visit: str, landscape3d_page, dashboard_landscape_full_live_url
-    ) -> None:
-        from tests.conftest import (
-            DASHBOARD_BROWSER_FAST_TIMEOUT_MS,
-            _dashboard_smoke_wait_latent3d_overlay_hidden,
-            _dashboard_smoke_wait_plot_ready,
-        )
-
-        page = landscape3d_page
-        base = dashboard_landscape_full_live_url.rstrip("/")
-        page.goto(f"{base}/landscape-full-3d", wait_until="domcontentloaded")
-        _dashboard_smoke_wait_plot_ready(
-            page, "latent3d", timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        _dashboard_smoke_wait_latent3d_overlay_hidden(
-            page, timeout_ms=DASHBOARD_BROWSER_FAST_TIMEOUT_MS
-        )
-        page.wait_for_timeout(2500)
-        _assert_scene_shows_all_the_data(_scene_limits(page))
+    js = dashboard_js.load("plotly_array_utils.js", "plotly_scatter3d_scene.js")
+    js.define(_FAKE_SCENE_JS + "window.P = window.CryoPlotlyScatter3dScene;")
+    assert js.evaluate(scenario) == expected

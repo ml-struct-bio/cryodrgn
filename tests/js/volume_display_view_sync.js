@@ -2,7 +2,8 @@
  * The viewing angle shared between the VTK raycaster and ChimeraX renders,
  * including the snapshot frozen for the duration of one render batch.
  *
- * Run by ``TestTrajectoryScenarioScripts`` in ``tests/test_dashboard_trajectory.py``.
+ * Run by ``TestTrajectoryScenarioScripts`` in
+ * ``tests/test_dashboard_trajectory_slots.py``.
  */
 "use strict";
 

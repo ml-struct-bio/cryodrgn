@@ -2,7 +2,8 @@
  * Slider and keyboard navigation over volume ticks: what counts as a ready
  * stopping point, and where an unready target snaps to.
  *
- * Run by ``TestTrajectoryScenarioScripts`` in ``tests/test_dashboard_trajectory.py``.
+ * Run by ``TestTrajectoryScenarioScripts`` in
+ * ``tests/test_dashboard_trajectory_slots.py``.
  */
 "use strict";
 

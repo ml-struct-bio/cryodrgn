@@ -22,6 +22,11 @@
     return String(v);
   }
 
+  /** A volume of the run's analyze catalog (``pc1:3``, ``kmeans:0``). */
+  function isCatalogId(v) {
+    return /^(kmeans|pc\d+):\d+$/.test(asId(v) || "");
+  }
+
   function cloneVol(vol) {
     if (!vol || typeof vol !== "object") return vol || null;
     return Object.assign({}, vol);
@@ -659,6 +664,15 @@
       return !!(rec.vol && rec.vol.volume_b64);
     }
 
+    // Nor does a catalog volume's record take the slot of another catalog volume by
+    // place: each slot of a particle set shows its own volume. (A set chosen in place
+    // of another took, at each of its markers, the old set's volume nearest to it.)
+    function mayTakeSlotByPlace(rec, dest) {
+      var want = targetIds[dest];
+      return !(isCatalogId(rec.id) && isCatalogId(want)
+        && String(rec.id) !== String(want));
+    }
+
     // Pass 3: exact latent XY (within server rounding atol).
     for (var nj = 0; nj < n; nj++) {
       if (nextVols[nj] || nextImgs[nj]) continue;
@@ -667,6 +681,7 @@
       var bestDist = Infinity;
       for (var rk = 0; rk < records.length; rk++) {
         if (!recordHasRematchableMedia(records[rk])) continue;
+        if (!mayTakeSlotByPlace(records[rk], nj)) continue;
         if (!records[rk].xy) continue;
         if (!xyMatchesLatent(records[rk].xy, pathXY[nj])) continue;
         var d = xyDist2(records[rk].xy, pathXY[nj]);
@@ -702,6 +717,7 @@
       for (var sj = 0; sj < n; sj++) {
         if (nextVols[sj] || nextImgs[sj]) continue;
         if (!pathXY[sj]) continue;
+        if (!mayTakeSlotByPlace(records[rr], sj)) continue;
         var sd = xyDist2(records[rr].xy, pathXY[sj]);
         if (sd < snapDist) {
           snapDist = sd;
@@ -1145,9 +1161,11 @@
   /**
    * Cached volumes are remembered by the slot they occupied. After the slots
    * move, those numbers must follow the volume, not stay at the decode-time
-   * position. ``oldIds[slot]`` is the id that cache entry belonged to.
+   * position. ``oldIds[slot]`` is the id that cache entry belonged to. Slots
+   * that were permuted (new slot i holds old slot ``permutation[i]``) follow
+   * the permutation, slots without an id too (the points of a line).
    */
-  TrajectoryVolumeState.prototype._remapSubsetSlots = function (oldIds, newIds) {
+  TrajectoryVolumeState.prototype._remapSubsetSlots = function (oldIds, newIds, permutation) {
     var subset = this._subsetSlotIndices;
     if (!subset || !subset.length || !oldIds || !newIds) return;
     var next = [];
@@ -1158,8 +1176,8 @@
         continue;
       }
       var id = oldIds[oldSlot];
-      var found = -1;
-      if (id != null && String(id) !== "") {
+      var found = permutation ? Array.prototype.indexOf.call(permutation, oldSlot) : -1;
+      if (found < 0 && id != null && String(id) !== "") {
         for (var n = 0; n < newIds.length; n++) {
           if (String(newIds[n]) === String(id)) {
             found = n;
@@ -1597,7 +1615,7 @@
       }
     }
     this._rememberSlots();
-    this._remapSubsetSlots(idsBeforePermute, this._ids);
+    this._remapSubsetSlots(idsBeforePermute, this._ids, permutation);
     this._layout = Object.assign({}, this._layout, { pathN: n });
     this._emit("permute");
     return this;

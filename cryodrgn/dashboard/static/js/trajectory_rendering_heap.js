@@ -97,6 +97,39 @@
     return n;
   };
 
+  /**
+   * Drop the frames of every volume identity not in ``keepVolumeKeys`` (any
+   * view/iso), as ``TrajectoryVolumeState.forgetIdsExcept`` does for its media.
+   */
+  RenderingHeap.prototype.removeVolumesExcept = function (keepVolumeKeys) {
+    var keep = Object.create(null);
+    (keepVolumeKeys || []).forEach(function (volumeKey) {
+      keep[String(volumeKey)] = true;
+    });
+    var toRemove = [];
+    this._entries.forEach(function (_entry, key) {
+      if (!keep[key.split("|")[1]]) toRemove.push(key);
+    });
+    for (var i = 0; i < toRemove.length; i++) this.remove(toRemove[i]);
+    return toRemove.length;
+  };
+
+  /**
+   * The frames ``removeVolumesExcept(keepVolumeKeys)`` would drop, as [key, b64]
+   * pairs (oldest first), for ``put`` to bring back.
+   */
+  RenderingHeap.prototype.framesExcept = function (keepVolumeKeys) {
+    var keep = Object.create(null);
+    (keepVolumeKeys || []).forEach(function (volumeKey) {
+      keep[String(volumeKey)] = true;
+    });
+    var frames = [];
+    this._entries.forEach(function (entry, key) {
+      if (!keep[key.split("|")[1]]) frames.push([key, entry.b64]);
+    });
+    return frames;
+  };
+
   RenderingHeap.prototype.clear = function () {
     this._entries.clear();
     this._usedBytes = 0;

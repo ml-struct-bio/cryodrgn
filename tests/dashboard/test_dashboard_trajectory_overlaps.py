@@ -1,0 +1,1049 @@
+"""The trajectory creator as a user drives it when requests overlap or are answered late.
+
+When requests overlap and replies come late, in another order, or when a button is pressed
+twice (``HeldReplies`` holds chosen requests back until the page has moved on), the page ends
+where the user's last action put it. The iso level of the ChimeraX images, which a drawing
+can ask the server for, is the path's first point's unless the user set one.
+
+The server decodes and renders with the stand-ins of ``tests/dashboard/stand_ins.py`` (every
+image and every saved volume names what it stands for). The page as it opens, its tabs and
+its path are driven in ``test_dashboard_trajectory_page.py``, its viewers, files and failures
+in ``test_dashboard_trajectory_viewers.py``, the visit order in
+``test_dashboard_trajectory_order.py``, and a run without its PC1 volume files in
+``test_dashboard_trajectory_no_pc1_volumes.py``.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from tests.dashboard.browser_support import HeldReplies
+from tests.dashboard.interface_pages.trajectory import TrajectoryPage
+from tests.dashboard.stand_ins import stand_in_dashboard
+from tests.dashboard.trajectory_page_support import (
+    SIX,
+    _CATALOG_RENDER,
+    _CATALOG_VOLUME,
+    _PATH,
+    _VOLUMES,
+    _asks_for,
+    _body,
+    requests_to,
+)
+
+pytestmark = pytest.mark.dashboard
+
+
+@pytest.fixture(scope="module")
+def stand_in_server(dashboard_workdir):
+    with stand_in_dashboard(dashboard_workdir) as server:
+        yield server
+
+
+@pytest.fixture
+def traj(browser_page, stand_in_server) -> TrajectoryPage:
+    """The trajectory creator as it opens: waypoint tab, ten PC1 volumes, ChimeraX viewer."""
+    return TrajectoryPage(
+        browser_page, stand_in_server["url"], zdim=stand_in_server["zdim"]
+    ).open()
+
+
+@pytest.fixture
+def failing_decode(browser_problems):
+    """The test answers a decode with an error; the page logs it."""
+    browser_problems.allow(
+        r"HTTP 500 POST /api/trajectory_volumes",
+        r"console error: .*(simulated failure|trajectory volume)",
+    )
+
+
+def _decodes_of(traj: TrajectoryPage) -> list:
+    """The decode requests the page makes from now on (a list that fills up)."""
+    decodes = []
+
+    def note(request) -> None:
+        if request.url.endswith("/api/trajectory_volumes") and _body(request).get(
+            "decode_job_id"
+        ):
+            decodes.append(request)
+
+    traj.page.on("request", note)
+    return decodes
+
+
+# ---------------------------------------------------------------------------
+# Journeys: overlapping requests and late replies
+# ---------------------------------------------------------------------------
+
+
+class TestTrajectoryPageKeepsTheLastChoice:
+    """Two overlapping actions: the page ends where the second one put it."""
+
+    def test_volume_1_stays_highlighted_when_it_arrives_last(self, traj):
+        """The 2-D slice viewer loads each waypoint volume with its own request, four at a
+        time. The focused volume used to become whichever arrived first, while the slider
+        stayed on volume 1."""
+        n = traj.state("ticks")["ticks"]
+        with HeldReplies(traj.page, _CATALOG_VOLUME, _asks_for("pc1:0")) as held:
+            with traj.overlapping():
+                traj.choose_viewer("slice")
+            held.wait_for(1)
+            traj.wait_state(f"s.viewer_message.indexOf('Loading {n - 1}/{n} ') === 0")
+        traj.settle()
+        assert traj.state("highlighted", "active_tick") == {
+            "highlighted": ["1"],
+            "active_tick": 0,
+        }
+
+    def test_a_late_legend_for_the_previous_colour_is_not_shown(self, traj):
+        """Colour by k-means labels, then by ``znorm``: the labels legend, arriving after the
+        change, must not appear beside a plot coloured by ``znorm``."""
+        labels_legend = lambda r: _body(r).get("column") == "labels"  # noqa: E731
+        with HeldReplies(
+            traj.page, "**/api/covariate_legend_context", labels_legend
+        ) as held:
+            with traj.overlapping():
+                traj.choose_colour("labels")
+                held.wait_for(1)
+                traj.choose_colour("znorm")
+            traj.wait_state("s.plot_colour === 'znorm'")
+        traj.settle()
+        assert traj.state("colour", "plot_colour", "discrete_legend_shown") == {
+            "colour": "znorm",
+            "plot_colour": "znorm",
+            "discrete_legend_shown": False,
+        }
+
+    def test_two_quick_key_presses_on_the_point_count_leave_menu_and_path_agreeing(
+        self, traj
+    ):
+        """Direct tab, the point-count menu focused, Arrow Up twice before the first path has
+        come back. Whichever count the page settles on, the menu must show it."""
+        traj.choose_tab("direct")
+        with HeldReplies(traj.page, _PATH) as held:
+            traj.page.focus("#n-points")
+            traj.page.keyboard.press("ArrowUp")
+            held.wait_for(1)
+            traj.page.keyboard.press("ArrowUp")
+        traj.settle()
+        state = traj.state("points_menu", "path_points")
+        assert state["path_points"] == int(state["points_menu"]), state
+
+    def test_volumes_arriving_after_a_tab_switch_leave_the_new_tab_alone(self, traj):
+        """Switch to the slice viewer, then to the direct tab before any volume has arrived."""
+        with HeldReplies(traj.page, _CATALOG_VOLUME) as held, traj.overlapping():
+            traj.choose_viewer("slice")
+            held.wait_for(1)
+            traj.choose_tab("direct")
+            traj.wait_state("s.tab === 'direct' && s.path_points >= 2")
+            before = traj.state("tab", "path_points", "points_menu", "error_line")
+        traj.settle()  # the held volumes, and those queued behind them
+        assert before["tab"] == "direct" and before["error_line"] == "", before
+        assert traj.state(*before) == before
+
+    def test_the_viewer_chosen_last_wins_over_volumes_still_arriving(self, traj):
+        """Slice viewer, then back to ChimeraX before the volumes are there: the late volumes
+        must not bring the slice viewer back. Going back to slices then loads them all."""
+        with HeldReplies(traj.page, _CATALOG_VOLUME) as held, traj.overlapping():
+            traj.choose_viewer("slice")
+            held.wait_for(1)
+            traj.choose_viewer("chimerax")
+            traj.wait_state("s.viewer === 'chimerax'")
+        traj.settle()  # the held volumes, and those queued behind them
+        assert traj.state("viewer", "panel", "error_line") == {
+            "viewer": "chimerax",
+            "panel": "chimerax",
+            "error_line": "",
+        }
+        traj.choose_viewer("slice")
+        assert traj.state("viewer", "panel", "pending_ticks", "error_line") == {
+            "viewer": "slice",
+            "panel": "slice",
+            "pending_ticks": 0,
+            "error_line": "",
+        }
+        assert sum(card is not None for card in traj.slice_cards()) == 10
+
+    def test_the_point_count_is_locked_during_a_decode_and_works_afterwards(
+        self, traj, failing_decode
+    ):
+        """While a decode runs the Points menu is out of reach; once it ends the menu works
+        again, and it always shows the count the path has."""
+        traj.choose_tab("direct")
+        traj.choose_viewer("slice")
+        options = traj.options("n-points")
+        before = traj.state("points_menu")["points_menu"]
+        other = options[(options.index(before) + 2) % len(options)]
+        with HeldReplies(traj.page, _VOLUMES) as held:
+            with traj.overlapping():
+                traj.decode()
+            held.wait_for(1)
+            during = traj.state("points_menu", "path_points")
+            points_enabled = traj.state("enabled")["enabled"]["points"]
+            held.fail(0)
+        traj.wait_state("s.enabled.decode")
+        assert not points_enabled
+        assert during == {"points_menu": before, "path_points": int(before)}
+        traj.choose_points(other)  # waits until menu and path show the new count
+
+    def test_a_scatter_point_chosen_during_a_decode_is_added_afterwards(
+        self, traj, failing_decode
+    ):
+        """Direct tab. Double-clicking the scatter while a decode runs used to do nothing.
+        The point is kept and added once the decode ends, and Add random indices is locked
+        until then."""
+        traj.choose_tab("direct")
+        traj.choose_viewer("slice")
+        before = traj.state("path_points")["path_points"]
+        with HeldReplies(traj.page, _VOLUMES) as held:
+            with traj.overlapping():
+                traj.decode()
+            held.wait_for(1)
+            assert traj.double_click_free_particle() is not None
+            during = traj.state("path_points", "plot_note", "enabled")
+            held.fail(0)
+        traj.wait_state("s.enabled.decode")
+        traj.settle()
+        assert during["path_points"] == before and not during["enabled"]["random"]
+        assert (
+            "will be added once the trajectory update finishes" in during["plot_note"]
+        )
+        after = traj.state("path_points", "plot_note", "enabled")
+        assert (after["path_points"], after["plot_note"]) == (before + 1, "")
+        assert after["enabled"]["random"]
+
+    def test_a_waypoint_chosen_while_the_path_updates_is_added_afterwards(self, traj):
+        """Waypoint tab. While points are being added along the direct line, a scatter
+        double-click must not be dropped, and nothing can be added to the path: the volumes
+        not on it, the other particle sets and the neighbor count are locked, and the
+        particle is added when the calculation finishes."""
+        traj.show_individual_volumes()
+        other_sets = [
+            name
+            for name in traj.state("particle_sets")["particle_sets"]
+            if not name.endswith(" (all)") and name != "Other"
+        ]
+        with HeldReplies(traj.page, _PATH) as held:
+            with traj.overlapping():
+                traj.add_points("line")
+            held.wait_for(1)
+            row = traj.double_click_free_particle()
+            during = traj.state("enabled", "locked_sets", "picker", "plot_note")
+        traj.settle()
+        assert not during["enabled"]["random"] and not during["enabled"]["neighbours"]
+        assert during["locked_sets"] == other_sets, during["locked_sets"]
+        # A volume on the path can still be taken off it; the others cannot be added.
+        assert all(button["enabled"] == button["on"] for button in during["picker"])
+        assert f"particle #{row}" in during["plot_note"], during["plot_note"]
+        assert row not in [button["row"] for button in during["picker"]]
+
+        after = traj.state("enabled", "locked_sets", "picker", "plot_note")
+        assert after["enabled"]["random"] and after["enabled"]["neighbours"]
+        assert (after["locked_sets"], after["plot_note"]) == ([], "")
+        assert row in [button["row"] for button in after["picker"]]
+
+
+class TestTrajectoryPageWithDecodedVolumes:
+    """Direct tab, with volumes decoded for the path."""
+
+    def test_the_viewer_chosen_last_wins_over_volumes_loading_from_the_cache(
+        self, traj
+    ):
+        """Choosing the slice viewer decodes the typed path and loads the decoded volumes
+        from the server's cache; ChimeraX is chosen while that load is on its way.
+        """
+        self._choose_chimerax_while_the_cache_loads(traj)
+        assert traj.state("viewer", "error_line") == {
+            "viewer": "chimerax",
+            "error_line": "",
+        }
+
+    def test_the_panel_shows_the_viewer_chosen_last_after_a_load_from_the_cache(
+        self, traj
+    ):
+        self._choose_chimerax_while_the_cache_loads(traj)
+        assert traj.comes_to(
+            "s.viewer === 'chimerax' && s.panel === 'chimerax' && s.showing === 'image'"
+        ), traj.state("viewer", "panel", "showing")
+
+    def _choose_chimerax_while_the_cache_loads(self, traj) -> None:
+        from_cache = lambda r: bool(_body(r).get("volumes_from_cache"))  # noqa: E731
+        traj.choose_tab("direct")
+        traj.type_anchors(SIX)
+        with HeldReplies(traj.page, _VOLUMES, from_cache) as held, traj.overlapping():
+            traj.choose_viewer("slice")
+            held.wait_for(1)
+            traj.choose_viewer("chimerax")
+            traj.wait_state("s.viewer === 'chimerax'")
+        traj.settle()
+
+    @pytest.mark.parametrize("viewer", ["chimerax", "slice"])
+    def test_the_point_count_works_again_after_a_decode(self, traj, viewer):
+        """The Points menu is locked while volumes decode and render, and unlocked when
+        they are done.
+        """
+        decodes = _decodes_of(traj)
+        traj.choose_tab("direct")
+        traj.choose_viewer(viewer)
+        traj.decode()
+        assert decodes, "no decode was made"
+        state = traj.state("pending_ticks", "enabled")
+        assert state["pending_ticks"] == 0 and state["enabled"]["points"], state
+        options = traj.options("n-points")
+        now = traj.state("points_menu")["points_menu"]
+        traj.choose_points(options[(options.index(now) + 2) % len(options)])
+
+
+class TestTrajectoryPageDoesNotRepeatARequest:
+    """A user who presses twice gets one request, not two that race each other."""
+
+    def test_a_double_click_on_decode_starts_one_decode(self, traj, failing_decode):
+        """And when that decode fails, the button works again."""
+        decodes = _decodes_of(traj)
+        traj.choose_tab("direct")
+        traj.choose_viewer("slice")
+        with HeldReplies(traj.page, _VOLUMES) as held:
+            traj.page.dblclick("#btn-generate-volumes")
+            held.wait_for(1)
+            traj.wait_state("!s.enabled.decode && /^Decoding/.test(s.decode)")
+            held.fail(0)
+        traj.wait_state("s.enabled.decode")
+        traj.settle()  # a second decode, had the page queued one, has been asked for
+        assert len(decodes) == 1, [_body(r) for r in decodes]
+
+
+class TestTheIsoLevelIsTheFirstVolumes:
+    """Waypoint tab, ten PC1 volumes loaded for the slice viewer, then rendered with
+    ChimeraX. The contour level the page asks ChimeraX for is suggested by one volume's
+    values; the ten volumes suggest ten different levels (0.142 for the first, 0.127 for
+    the last).
+    """
+
+    CHANGES = ["reverse", "the first waypoint taken off", "another particle set"]
+
+    def _level_sent(
+        self, traj: TrajectoryPage, *, first_volume_arrives: str, change: str = ""
+    ) -> float:
+        """Load the volumes with the first one arriving first, last or never (its reply
+        fails), render, and return the ``iso_level`` of the page's render request. With
+        ``change``, another volume is put at the path's first point once all are in, or
+        while the first one is still out.
+        """
+        renders = []
+        traj.page.on(
+            "request",
+            lambda r: renders.append(_body(r)) if "chimerax_batch" in r.url else None,
+        )
+        n = traj.state("ticks")["ticks"]
+        first, others = _asks_for("pc1:0"), lambda r: not _asks_for("pc1:0")(r)
+        late = first_volume_arrives != "first"
+        with HeldReplies(traj.page, _CATALOG_VOLUME, first if late else others) as held:
+            with traj.overlapping():
+                traj.choose_viewer("slice")
+            held.wait_for(1)
+            loaded = n - 1 if late else 1
+            traj.wait_state(f"s.viewer_message.indexOf('Loading {loaded}/{n} ') === 0")
+            if change and late:
+                with traj.overlapping():
+                    self._put_another_volume_first(traj, change)
+
+            if first_volume_arrives == "never":
+                held.fail(0)
+        traj.settle()
+
+        if change and not late:
+            self._put_another_volume_first(traj, change)
+
+        traj.choose_viewer("chimerax")
+        traj.decode()
+
+        return renders[0]["iso_level"]
+
+    @staticmethod
+    def _put_another_volume_first(traj: TrajectoryPage, change: str) -> None:
+        listed = traj.state("list_ids")["list_ids"]
+
+        if change == "reverse":
+            traj.reverse()
+            now_first = listed[-1]
+        elif change == "the first waypoint taken off":
+            traj.show_individual_volumes()
+            traj.toggle_volume(listed[0])
+            now_first = listed[1]
+        else:
+            traj.toggle_particle_set("pc2")
+            now_first = "PC2·1"
+
+        traj.wait_state(f"s.list_ids[0] === {json.dumps(now_first)}")
+
+    @staticmethod
+    def _draw_again(traj: TrajectoryPage, change: str) -> None:
+        """Every image drawn after the change: Rotate X, or Render for another set."""
+        if change == "another particle set":
+            traj.decode()
+        else:
+            traj.rotate_view()
+
+    def _level_redrawn(
+        self, traj: TrajectoryPage, change: str, *, during: bool
+    ) -> tuple:
+        """All volumes loaded for the slice viewer, rendered with ChimeraX and drawn again
+        with Rotate X; the change comes once that redraw is drawn, or while its images are
+        still out; then every image is drawn again. Returns the levels of the render and
+        of that last drawing.
+        """
+        renders = requests_to(traj, "chimerax_batch")
+        traj.choose_viewer("slice")
+        traj.settle()
+        traj.choose_viewer("chimerax")
+        traj.decode()
+        rendered_at = renders[0]["iso_level"]
+
+        if during:
+            with HeldReplies(traj.page, _CATALOG_RENDER) as held:
+                with traj.overlapping():
+                    traj.rotate_view()
+                held.wait_for(1)
+                with traj.overlapping():
+                    self._put_another_volume_first(traj, change)
+            traj.settle()
+        else:
+            traj.rotate_view()
+            self._put_another_volume_first(traj, change)
+
+        self._draw_again(traj, change)
+
+        return rendered_at, renders[-1]["iso_level"]
+
+    def _level_drawn(
+        self,
+        traj: TrajectoryPage,
+        change: str,
+        *,
+        loaded: bool,
+        drawn_before: bool,
+        taken_off=(),
+    ) -> tuple:
+        """With ChimeraX, the change before anything is drawn, or once the images are
+        drawn; then the path is drawn. ``loaded``: the volumes were loaded for the slice
+        viewer first; ``taken_off``: volumes taken off the path before. Returns the level
+        of the drawing before the change (None without one) and that of the last request
+        of the drawing after it (a render's first request carries no level when the page
+        has none to send).
+        """
+        if taken_off:
+            traj.show_individual_volumes()
+            for label in taken_off:
+                traj.toggle_volume(label)
+
+        renders = requests_to(traj, "chimerax_batch")
+
+        if loaded:
+            traj.choose_viewer("slice")
+            traj.settle()
+            traj.choose_viewer("chimerax")
+
+        rendered_at = None
+
+        if drawn_before:
+            traj.decode()
+            rendered_at = renders[-1]["iso_level"]
+
+        self._put_another_volume_first(traj, change)
+
+        if drawn_before:
+            self._draw_again(traj, change)
+        else:
+            traj.decode()
+
+        return rendered_at, renders[-1]["iso_level"]
+
+    @staticmethod
+    def _drawings(traj: TrajectoryPage) -> list:
+        """The bodies of the requests that have ChimeraX draw volumes, from now on: the
+        catalog's volumes, and decoded ones.
+        """
+        bodies = []
+
+        def note(request) -> None:
+            body = _body(request)
+
+            if "chimerax_batch" in request.url or (
+                request.url.endswith("/api/trajectory_volumes")
+                and body.get("render_backend") == "chimerax"
+            ):
+                bodies.append(body)
+
+        traj.page.on("request", note)
+
+        return bodies
+
+    def _level_on_the_direct_line(
+        self, traj: TrajectoryPage, *, first_end_late: bool
+    ) -> tuple:
+        """Direct tab, slice viewer: the line's ends PC1·1 and PC1·10 load and the path
+        is reversed once both are in, or while PC1·1 is still out; then Decode and render
+        with ChimeraX. Returns the slider's first position after the Reverse and the level
+        of the first drawing.
+        """
+        traj.choose_tab("direct")
+        drawings = self._drawings(traj)
+        late, first = _asks_for("pc1:0"), _asks_for("pc1:9")
+        with HeldReplies(traj.page, _CATALOG_VOLUME, late if first_end_late else first):
+            with traj.overlapping():
+                traj.choose_viewer("slice")
+            traj.wait_state("s.viewer_message.indexOf('Loading 1/2 ') === 0")
+            if first_end_late:
+                with traj.overlapping():
+                    traj.reverse()
+                traj.wait_state("s.positions[0] === 'PC1 vol10'")
+
+        traj.settle()
+
+        if not first_end_late:
+            traj.reverse()
+
+        positions = traj.state("positions")["positions"]
+        traj.choose_viewer("chimerax")
+        traj.decode_all()
+
+        return positions[0], drawings[0]["iso_level"]
+
+    def _level_on_the_direct_tab(
+        self, traj: TrajectoryPage, *, reverse_first: bool
+    ) -> float:
+        """Direct tab, ChimeraX viewer alone: the line from PC1·1 to PC1·10 reversed
+        before Decode and render, or after; then Rotate X. Returns the level of the turn's
+        drawing.
+        """
+        traj.choose_tab("direct")
+
+        if reverse_first:
+            traj.reverse()
+
+        traj.decode_all()
+
+        if not reverse_first:
+            traj.reverse()
+
+        drawings = self._drawings(traj)
+        traj.rotate_view()
+
+        return drawings[-1].get("iso_level")
+
+    def _levels_on_the_waypoint_tab(
+        self, traj: TrajectoryPage, *, after_a_typed_path: bool, viewer_first: str
+    ) -> list:
+        """ChimeraX viewer: the waypoint tab's ten PC1 volumes rendered, then turned with
+        Rotate X. Before, on the direct tab, a typed path decoded and drawn with ChimeraX
+        alone (``after_a_typed_path``), or nothing; ``viewer_first``: the viewer the ten
+        volumes were loaded for before the render ("slice" or "vtk"), or none (""). The
+        slice and 3-D viewers bring their values into the page. Returns the levels the
+        render and the turn sent.
+        """
+        if after_a_typed_path:
+            traj.choose_tab("direct")
+            traj.type_anchors(SIX)
+            traj.decode_all()
+            traj.choose_tab("waypoint")
+
+        if viewer_first:
+            traj.choose_viewer(viewer_first)
+            traj.choose_viewer("chimerax")
+
+        drawings = self._drawings(traj)
+        traj.decode()
+        traj.rotate_view()
+
+        return [body.get("iso_level") for body in drawings]
+
+    def _levels_of_a_typed_path(
+        self, traj: TrajectoryPage, *, after_the_waypoint_tab: bool
+    ) -> list:
+        """Direct tab, ChimeraX viewer alone: a typed path decoded and drawn, then turned
+        with Rotate X; before, the waypoint tab's ten PC1 volumes rendered, or nothing.
+        Returns the levels the drawing and the turn sent.
+        """
+        if after_the_waypoint_tab:
+            traj.decode()
+
+        traj.choose_tab("direct")
+        traj.type_anchors(SIX)
+        drawings = self._drawings(traj)
+        traj.decode_all()
+        traj.rotate_view()
+
+        return [body.get("iso_level") for body in drawings]
+
+    def _level_of_a_reversed_typed_path(
+        self, traj: TrajectoryPage, *, slice_viewer_first: bool
+    ) -> float:
+        """Direct tab: a typed path decoded and drawn with ChimeraX, reversed, and turned
+        with Rotate X. The slice viewer, which brings the values of the decoded volumes
+        into the page, is chosen before the drawing, or after the Reverse. Returns the
+        level of the turn.
+        """
+        traj.choose_tab("direct")
+        traj.type_anchors(SIX)
+
+        if slice_viewer_first:
+            traj.choose_viewer("slice")
+            traj.decode_all()
+            traj.choose_viewer("chimerax")
+
+        traj.decode_all()
+        traj.reverse()
+
+        if not slice_viewer_first:
+            traj.choose_viewer("slice")
+            traj.choose_viewer("chimerax")
+
+        drawings = self._drawings(traj)
+        traj.rotate_view()
+
+        return drawings[-1].get("iso_level")
+
+    def _levels_of_the_direct_line(
+        self, traj: TrajectoryPage, *, after_a_typed_path: bool
+    ) -> list:
+        """Direct tab, ChimeraX viewer alone: the line from PC1·1 to PC1·10 decoded and
+        drawn, then turned with Rotate X; before, a typed path decoded and drawn and its
+        indices removed, or nothing. Returns the levels the drawing and the turn sent.
+        """
+        traj.choose_tab("direct")
+
+        if after_a_typed_path:
+            traj.type_anchors(SIX)
+            traj.decode_all()
+            traj.remove_indices()
+
+        drawings = self._drawings(traj)
+        traj.decode_all()
+        traj.rotate_view()
+
+        return [body.get("iso_level") for body in drawings]
+
+    @staticmethod
+    def _levels_drawn_at(bodies: list, first: str, its_level: float) -> dict:
+        """The level ChimeraX draws each volume of these catalog requests at: the
+        request's, or, for a request that carries none, the level the server suggests
+        for the request's first volume (for ``first``, ``its_level``).
+        """
+        levels = {}
+        for body in bodies:
+            level = body.get("iso_level")
+            if level is None:
+                begins = body["ids"][0]
+                level = its_level if begins == first else f"{begins}'s"
+
+            for volume in body["ids"]:
+                levels[volume] = level
+
+        return levels
+
+    def test_the_level_does_not_depend_on_which_volume_arrives_first(self, traj):
+        in_order = self._level_sent(traj, first_volume_arrives="first")
+        traj.open()  # the page again, from the start
+        assert self._level_sent(traj, first_volume_arrives="last") == in_order
+
+    @pytest.mark.parametrize("change", CHANGES)
+    def test_the_level_follows_the_volume_at_the_first_point(
+        self, traj, browser_problems, change
+    ):
+        """The level is the one of the volume the path now begins with, whether the
+        change came once the first volume was in, while it was still loading or before
+        its reply failed, and the next redraw keeps it. (It stayed the level of PC1·1
+        wherever the path put it, or of the volume first in when PC1·1 was taken off while
+        loading; a late reply put the path from before the change back in the viewer, and
+        a failed one left another set unloaded.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 POST /api/volume_viewer/analyze_volumes_batch"
+        )
+        before = self._level_sent(traj, first_volume_arrives="first")
+        traj.open()
+        after = self._level_sent(traj, first_volume_arrives="first", change=change)
+        redraws = requests_to(traj, "chimerax_batch")
+        traj.rotate_view()  # every image is drawn again
+        traj.open()
+        late = self._level_sent(traj, first_volume_arrives="last", change=change)
+        traj.open()
+        failed = self._level_sent(traj, first_volume_arrives="never", change=change)
+        assert {
+            "changed": after != before,
+            "redrawn at": redraws[0]["iso_level"],
+            "first volume late": late,
+            "first volume failed": failed,
+        } == {
+            "changed": True,
+            "redrawn at": after,
+            "first volume late": after,
+            "first volume failed": after,
+        }
+
+    @pytest.mark.parametrize("change", CHANGES)
+    def test_a_change_while_a_redraw_is_out_gives_the_level_of_one_after_it(
+        self, traj, change
+    ):
+        """The level did not follow the change: the drawing after it kept the level from
+        before, whether a redraw was out or not, and another set was drawn at the level
+        of the set before.
+        """
+        rendered_at, after = self._level_redrawn(traj, change, during=False)
+        traj.open()
+        _, during = self._level_redrawn(traj, change, during=True)
+        assert {
+            "changed": after != rendered_at,
+            "change during the redraw": during,
+        } == {
+            "changed": True,
+            "change during the redraw": after,
+        }
+
+    def test_the_image_of_a_volume_drawn_alone_does_not_name_the_level_for_it(
+        self, traj
+    ):
+        """A render of five volumes asks for PC1·1 to PC1·4, then for PC1·5 alone, both
+        at PC1·1's level. After a Reverse the level stayed the one drawn before.
+        """
+        five = [f"PC1·{k}" for k in range(6, 11)]
+        _, anew = self._level_drawn(
+            traj, "reverse", loaded=True, drawn_before=False, taken_off=five
+        )
+        traj.open()
+        rendered_at, after = self._level_drawn(
+            traj, "reverse", loaded=True, drawn_before=True, taken_off=five
+        )
+        assert {"changed": after != rendered_at, "drawn after a render": after} == {
+            "changed": True,
+            "drawn after a render": anew,
+        }
+
+    @pytest.mark.parametrize(
+        "loaded", [False, True], ids=["no volume in the page", "volumes loaded"]
+    )
+    @pytest.mark.parametrize("change", CHANGES)
+    def test_a_change_in_the_chimerax_viewer_gives_the_level_of_the_path_drawn_anew(
+        self, traj, change, loaded
+    ):
+        """The change made once the images are drawn gives the level the changed path
+        gets when nothing was drawn before. With no values of its first volume in the page
+        that is the level the server suggests for it. (The level stayed the one of the
+        drawing before the change.)
+        """
+        _, anew = self._level_drawn(traj, change, loaded=loaded, drawn_before=False)
+        traj.open()
+        rendered_at, after = self._level_drawn(
+            traj, change, loaded=loaded, drawn_before=True
+        )
+        assert {"changed": after != rendered_at, "drawn after a render": after} == {
+            "changed": True,
+            "drawn after a render": anew,
+        }
+
+    @pytest.mark.parametrize("viewer", ["chimerax", "slice"])
+    @pytest.mark.parametrize("change", CHANGES[:2])
+    def test_the_level_slider_stays_with_the_images_until_they_are_drawn_again(
+        self, traj, change, viewer
+    ):
+        """In the ChimeraX viewer the level slider shows the level of the images on
+        screen, and the next drawing brings the changed path's level. (A Reverse or a
+        waypoint taken off, in that viewer or in the slice viewer, moved it at once, over
+        images still drawn at the level before. Another set hides the slider until it is
+        drawn.)
+        """
+        renders = requests_to(traj, "chimerax_batch")
+        traj.choose_viewer("slice")
+        traj.settle()
+        traj.choose_viewer("chimerax")
+        traj.decode()
+        drawn, drawn_at = traj.state("level_slider")["level_slider"], renders[-1]
+        traj.choose_viewer(viewer)
+        self._put_another_volume_first(traj, change)
+        traj.choose_viewer("chimerax")
+        changed = traj.state("level_slider")["level_slider"]
+        self._draw_again(traj, change)
+        redrawn = traj.state("level_slider")["level_slider"]
+        assert {
+            "after the change": changed,
+            "moved when drawn": redrawn != drawn,
+            "drawn at another level": renders[-1]["iso_level"] != drawn_at["iso_level"],
+        } == {
+            "after the change": drawn,
+            "moved when drawn": True,
+            "drawn at another level": True,
+        }
+
+    def test_a_level_set_while_the_first_volume_loads_is_kept(self, traj):
+        """The first volume, when it arrives, does not take back the user's level. The
+        ChimeraX viewer stops the slice viewer's load: the level is set there, and the
+        first volume comes when the slice viewer is chosen again.
+        """
+        renders = requests_to(traj, "chimerax_batch")
+        n = traj.state("ticks")["ticks"]
+        with HeldReplies(traj.page, _CATALOG_VOLUME, _asks_for("pc1:0")) as held:
+            with traj.overlapping():
+                traj.choose_viewer("slice")
+            held.wait_for(1)
+            traj.wait_state(f"s.viewer_message.indexOf('Loading {n - 1}/{n} ') === 0")
+            with traj.overlapping():
+                traj.choose_viewer("chimerax")
+                traj.decode()
+            traj.wait_state("s.showing === 'image' && !s.pending_ticks")
+            with HeldReplies(traj.page, _CATALOG_RENDER) as render:
+                traj.move_slider("#vslice-iso-level", -10)
+                render.wait_for(1)
+                level = _body(render.requests[0])["iso_level"]
+        traj.settle()
+        traj.choose_viewer("slice")
+        assert traj.state("ready")["ready"] == [True] * n  # the first volume is in
+        traj.choose_viewer("chimerax")
+        traj.rotate_view()  # every image is drawn again
+        assert renders[-1]["iso_level"] == level
+
+    @pytest.mark.parametrize(
+        "drawing",
+        [
+            "a volume added",
+            "a volume added after a turn failed",
+            "a turn on the direct tab",
+        ],
+    )
+    def test_a_drawing_that_leaves_out_the_first_point_sends_the_level_on_screen(
+        self, traj, browser_problems, drawing
+    ):
+        """ChimeraX viewer alone, the path drawn and then reversed. A drawing whose
+        request does not begin with the path's first point (a volume added at the end,
+        drawn alone; on the direct tab, a turn of the view, which draws the decoded points
+        again) is drawn at the level of the images on screen, also after a turn that asked
+        for the first point's level failed.
+        """
+        browser_problems.allow(
+            r"HTTP 500 POST /api/volume_viewer/analyze_volumes_chimerax_batch"
+        )
+
+        if drawing == "a turn on the direct tab":
+            traj.choose_tab("direct")
+
+        drawings = self._drawings(traj)
+        traj.decode_all()
+        on_screen = drawings[-1]["iso_level"]
+        traj.reverse()
+
+        if drawing == "a volume added after a turn failed":
+            with HeldReplies(traj.page, _CATALOG_RENDER) as held:
+                with traj.overlapping():
+                    traj.rotate_view()
+                held.wait_for(1)
+                held.fail(0)
+            traj.settle()
+
+        before = len(drawings)
+
+        if drawing == "a turn on the direct tab":
+            traj.rotate_view()
+        else:
+            traj.show_individual_volumes()
+            traj.toggle_volume("PC2·1")
+            traj.decode()
+
+        sent = {body.get("iso_level") for body in drawings[before:]}
+        assert {"level on screen": on_screen is not None, "levels sent": sent} == {
+            "level on screen": True,
+            "levels sent": {on_screen},
+        }
+
+    def test_a_reverse_while_an_end_of_the_direct_line_loads_turns_its_ends(self, traj):
+        """Direct tab, slice viewer: Reverse while the line's first end, PC1·1, is still
+        loading. (Its late reply put the path from before back in the viewer, PC1·1
+        first, and the level, the first point's, depended on which end came first.)
+        """
+        in_order = self._level_on_the_direct_line(traj, first_end_late=False)
+        traj.open()
+        late = self._level_on_the_direct_line(traj, first_end_late=True)
+        assert {"in order": in_order, "first end late": late} == {
+            "in order": ("PC1 vol10", in_order[1]),
+            "first end late": ("PC1 vol10", in_order[1]),
+        }
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "Direct tab, ChimeraX viewer alone: a turn of the view after a Reverse is "
+            "drawn at the old first point's level, not at the new first point's, which "
+            "the turn gets when the path was reversed before its decode. The turn asks "
+            "for the decode's volumes at the level the page has, and nothing asks for "
+            "the new first point's level."
+        ),
+    )
+    def test_on_the_direct_tab_a_turn_after_a_reverse_has_the_new_first_points_level(
+        self, traj
+    ):
+        """On the line, whose ends' levels differ clearly (PC1·1's 0.143, PC1·10's
+        0.127). A typed path reaches the same defect, but there the levels to tell apart
+        are those of two decoded stand-in volumes, which all suggest nearly the same level
+        (rows 52 and 84: 57.537434 and 57.537448): too close to show the defect for sure.
+        """
+        reversed_first = self._level_on_the_direct_tab(traj, reverse_first=True)
+        traj.open()
+        reversed_after = self._level_on_the_direct_tab(traj, reverse_first=False)
+        assert reversed_after == reversed_first
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "ChimeraX viewer alone: PC1·1, taken off the path before anything was drawn "
+            "and put back, is rendered alone ('Render 1 volume') with no level. The render "
+            "asks for PC1·1's level, its reply's becomes the path's, and the nine others "
+            "stay drawn at PC1·2's under it."
+        ),
+    )
+    def test_the_first_volume_drawn_alone_is_drawn_at_the_level_on_screen(self, traj):
+        """ChimeraX viewer alone. PC1·1 taken off the path before anything is drawn and
+        the nine others rendered, then put back and rendered alone ("Render 1 volume"):
+        it is drawn at the level of the nine on screen. The next drawing of every image
+        draws the ten at PC1·1's level, the one they get on a page that drew nothing
+        before.
+        """
+        drawings = self._drawings(traj)
+        traj.decode()
+        whole = drawings[-1]["iso_level"]
+        traj.open()
+        drawings = self._drawings(traj)
+        traj.show_individual_volumes()
+        traj.toggle_volume("PC1·1")
+        traj.decode()
+        on_screen = drawings[-1]["iso_level"]
+        traj.toggle_volume("PC1·1")
+        traj.decode()
+        alone = drawings[-1]
+        turned = len(drawings)
+        traj.rotate_view()
+        assert {
+            "drawn alone": (alone["ids"], alone.get("iso_level")),
+            "every image drawn again": self._levels_drawn_at(
+                drawings[turned:], "pc1:0", whole
+            ),
+        } == {
+            "drawn alone": (["pc1:0"], on_screen),
+            "every image drawn again": {f"pc1:{i}": whole for i in range(10)},
+        }
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "ChimeraX viewer alone, the path drawn and reversed: Rotate X asks for the "
+            "level of the new first point, PC1·10 (its first request carries none). "
+            "Reversed back while that request is out, the page does not take the level "
+            "its reply brings and goes on asking: the turn's other requests carry no "
+            "level either, and each is drawn at the level of its own first volume, "
+            "while the slider keeps PC1·1's."
+        ),
+    )
+    def test_a_turn_reversed_back_while_it_asks_for_the_level_is_drawn_at_one_level(
+        self, traj
+    ):
+        """ChimeraX viewer alone, the path drawn and reversed; Rotate X, and Reverse
+        again while the turn's first request, which asks for PC1·10's level, is out:
+        every image ends drawn at PC1·1's level, the level of the path's first point
+        again.
+        """
+        drawings = self._drawings(traj)
+        traj.decode()
+        whole = drawings[-1]["iso_level"]
+        traj.reverse()
+        turned = len(drawings)
+        with HeldReplies(traj.page, _CATALOG_RENDER) as held:
+            with traj.overlapping():
+                traj.rotate_view()
+            held.wait_for(1)
+            with traj.overlapping():
+                traj.reverse()
+            held.release()
+        traj.settle()
+
+        assert self._levels_drawn_at(drawings[turned:], "pc1:0", whole) == {
+            f"pc1:{i}": whole for i in range(10)
+        }
+
+    @pytest.mark.parametrize(
+        "viewer_first",
+        ["", "slice", "vtk"],
+        ids=["ChimeraX viewer alone", "slice viewer first", "3-D viewer first"],
+    )
+    def test_after_a_typed_path_the_waypoint_tab_is_drawn_at_its_first_volumes_level(
+        self, traj, viewer_first
+    ):
+        """A typed path decoded and drawn on the direct tab with ChimeraX alone, then the
+        waypoint tab's volumes rendered and turned: at the levels they get on a page that
+        drew nothing before. (They were drawn at the typed path's level.)
+        """
+        fresh = self._levels_on_the_waypoint_tab(
+            traj, after_a_typed_path=False, viewer_first=viewer_first
+        )
+        traj.open()
+        after = self._levels_on_the_waypoint_tab(
+            traj, after_a_typed_path=True, viewer_first=viewer_first
+        )
+        assert after == fresh
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "Direct tab, ChimeraX viewer alone: a typed path decoded and drawn after the "
+            "waypoint tab's volumes were rendered is drawn, and turned, at their level "
+            "(PC1·1's), not at the one the server suggests for its first point. The page "
+            "asks the server for the level of a catalog first point only: the drawing "
+            "of a decoded path sends the level the page has, and is drawn at it."
+        ),
+    )
+    def test_after_the_waypoint_tab_a_typed_path_is_drawn_at_its_first_points_level(
+        self, traj
+    ):
+        fresh = self._levels_of_a_typed_path(traj, after_the_waypoint_tab=False)
+        traj.open()
+        assert self._levels_of_a_typed_path(traj, after_the_waypoint_tab=True) == fresh
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "Direct tab, a typed path drawn with ChimeraX alone and reversed, then shown "
+            "in the slice viewer: the next drawing keeps the old first point's level. A "
+            "decoded path's reply names no volume (the server suggests the level of the "
+            "first volume it decoded), and the page takes that level for the first "
+            "point's once that point's values come into the page: after the Reverse, "
+            "for the new first point's."
+        ),
+    )
+    def test_a_reversed_typed_path_seen_in_the_slice_viewer_has_its_first_points_level(
+        self, traj
+    ):
+        """As when the slice viewer was chosen before the path was drawn. (In the
+        stand-in the values of every decoded volume suggest the same level, so this tells
+        the old first point's level, the server's, from a level the page suggests, but
+        not which point's values the page took it from.)
+        """
+        before = self._level_of_a_reversed_typed_path(traj, slice_viewer_first=True)
+        traj.open()
+        after = self._level_of_a_reversed_typed_path(traj, slice_viewer_first=False)
+        assert after == before
+
+    def test_after_a_typed_path_the_direct_line_is_drawn_at_its_first_volumes_level(
+        self, traj
+    ):
+        """A typed path decoded and drawn on the direct tab with ChimeraX alone and its
+        indices removed, then the line from PC1·1 to PC1·10 decoded, drawn and turned: at
+        the levels it gets on a page that drew nothing before. (It was drawn at the
+        typed path's level.)
+        """
+        fresh = self._levels_of_the_direct_line(traj, after_a_typed_path=False)
+        traj.open()
+        after = self._levels_of_the_direct_line(traj, after_a_typed_path=True)
+        assert after == fresh

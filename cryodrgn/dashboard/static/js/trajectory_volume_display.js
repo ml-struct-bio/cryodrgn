@@ -1319,7 +1319,7 @@
     // drawing (forRender); the 3-D viewer takes it at once. A volume is known by its id, a
     // decoded one by its data. The paths this leaves at a level from before a change, or
     // with images at two levels, are recorded by the strict xfails of
-    // TestTheIsoLevelIsTheFirstVolumes (tests/test_dashboard_trajectory_page.py).
+    // TestTheIsoLevelIsTheFirstVolumes (tests/dashboard/test_dashboard_trajectory_overlaps.py).
     // Not recorded: a point added along the line that snaps to a k-means centre is left
     // out of a turn and of the Render after another particle set, so when a Reverse or
     // another set changes the level, its image keeps the level it was drawn at.

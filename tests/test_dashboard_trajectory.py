@@ -20,6 +20,7 @@ import itertools
 import json
 import os
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -403,6 +404,14 @@ class TestPathThroughAnchors:
         assert rows == expected + [10]
         np.testing.assert_allclose(reply["z_traj"], exp.z[rows])
         np.testing.assert_allclose(reply["traj_xy"], xy[rows])
+
+    def test_snapped_points_are_named_as_the_particles_they_are(self, client):
+        """Unlike points added evenly, which the reply names ``None``, a snapped point
+        is a particle; the reply named only the anchors.
+        """
+        reply = path_for(client, **ANCHORS, n_points=1, snap_to_nearest_particles=True)
+        rows = reply["traj_rows"]
+        assert len(rows) == 5 and reply["traj_particle_indices"] == rows
 
     def test_snapping_keeps_one_slot_per_point_when_particles_repeat(
         self, client, dashboard_experiment
@@ -850,11 +859,25 @@ class TestAnchorVisitOrder:
         assert self.ordered(client, [50, 10], order)["anchor_indices"] == [50, 10]
 
     def test_more_anchors_than_the_exact_solvers_take_are_still_ordered(self, client):
-        """Above twenty anchors Exact falls back on the inexact tour; the path still
-        visits every anchor once and still starts at its lower-numbered end."""
+        """Above twenty anchors Exact falls back on the inexact tour, and the reply names
+        it: the page ticks the order the reply names, so it must be Inexact's own.
+        """
         anchors = list(range(0, 100, 4))[:22][::-1]
-        ordered = self.ordered(client, anchors, "exact")["anchor_indices"]
-        assert sorted(ordered) == sorted(anchors) and ordered[0] < ordered[-1]
+        keys = ("anchor_indices", "anchor_path_order")
+        exact = only(self.ordered(client, anchors, "exact"), *keys)
+        inexact = only(self.ordered(client, anchors, "heuristic"), *keys)
+        assert sorted(exact["anchor_indices"]) == sorted(anchors) and exact == inexact
+
+    @pytest.mark.parametrize("count, applied", [(20, "exact"), (21, "heuristic")])
+    def test_twenty_anchors_are_the_most_ordered_exactly(self, client, count, applied):
+        """The reply names the order applied, after seconds of computing at most: the
+        request's own thread time, which other work on the machine does not stretch.
+        """
+        anchors = list(range(0, 100, 4))[:count][::-1]
+        start = time.thread_time()
+        reply = self.ordered(client, anchors, "exact")
+        took = time.thread_time() - start
+        assert (reply["anchor_path_order"], took < 10) == (applied, True), took
 
 
 # ---------------------------------------------------------------------------
@@ -1011,6 +1034,33 @@ class TestAnchorsFromKmeansCentres:
         )
         assert message.startswith("No k-means centers_ind.txt at ")
         assert message.endswith("Run cryodrgn analyze with k-means first.")
+
+
+class TestAnchorsJoinedLikeTypedOnes:
+    """A client asking for the path through anchors from a file or the k-means centres,
+    joined as typed anchors are: directly or along the neighbour graph.
+    """
+
+    @pytest.mark.parametrize("mode", ["spline", "nearest", "", None])
+    @pytest.mark.parametrize(
+        "route", ["trajectory_import_anchors", "trajectory_kmeans_centers"]
+    )
+    def test_an_unknown_way_of_joining_them_is_refused_as_for_typed_anchors(
+        self, client, tmp_path, route, mode
+    ):
+        """ "spline", or "nearest" (the direct tab's mode for a line snapped to particles,
+        which the page never sends here), gave a direct path with four points added to
+        each leg. The "nearest" cases, like the others, pin the routes' rule
+        (``trajectory_anchor_mode_params``). The helper that builds the path
+        (``trajectory_anchor_payload_from_indices``) refuses such a mode too, but no
+        route reaches that refusal: both routes apply the rule before they call it, so
+        no case here fails without it.
+        """
+        anchors = tmp_path / "anchors.txt"
+        anchors.write_text("0 5 10")
+        asked = {"server_path": str(anchors), "x": "z0", "y": "z1", "mode": mode}
+        typed = refused(client, "trajectory_coords", **{**ANCHORS, "mode": mode})
+        assert refused(client, route, **asked) == typed
 
 
 class TestRandomWaypoints:

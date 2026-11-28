@@ -30,7 +30,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from cryodrgn import utils
-from cryodrgn.dashboard import chimerax_animation, particle_explorer
+from cryodrgn.dashboard import chimerax_animation, particle_explorer, routes_analysis
 from cryodrgn.dashboard.app import create_app
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
@@ -607,7 +607,8 @@ _TRAJECTORY_JS = """() => {
     error: error.hidden ? '' : one_line(error),
     markers: Array.from(document.querySelectorAll(
       '#traj-glyph-overlay .cryo-traj-glyph-marker'))
-      .map(function (marker) { return marker.style.backgroundColor; })
+      .map(function (marker) { return marker.style.backgroundColor; }),
+    level_slider: Number($('vslice-iso-level').value)
   };
 }"""
 
@@ -694,6 +695,97 @@ def typed_path(page, rows) -> dict:
     return at_rest(page)
 
 
+def rendered_then_reversed(page, points_between: int) -> None:
+    """The waypoint tab's ten PC1 volumes, with ``points_between`` points added along
+    the line between each two (decoded), rendered and then reversed.
+    """
+    if points_between:
+        page.select_option("#manual-snap-n-points", str(points_between))
+        page.click("#btn-traj-manual-volume")
+        at_rest(page)
+
+    rendered(page)
+    page.click("#btn-reverse-traj")
+    at_rest(page)
+
+
+def is_chimerax_render(request) -> bool:
+    """A request that has ChimeraX draw volumes: catalog volumes, or decoded ones again."""
+    if CATALOG in request.url:
+        return True
+
+    body = request.post_data_json if request.url.endswith(TRAJECTORY) else None
+
+    return bool(body and body.get("chimerax_rerender_only"))
+
+
+REVERSED_PATHS = pytest.mark.parametrize(
+    "points_between", [0, 1], ids=["waypoints", "a point between each two"]
+)
+
+
+def drawing_replies(page) -> list:
+    """The replies to the page's requests that have ChimeraX draw volumes, from now on."""
+    replies = []
+    page.on(
+        "response",
+        lambda r: replies.append(r) if is_chimerax_render(r.request) else None,
+    )
+
+    return replies
+
+
+def levels_seen(page, state: dict) -> dict:
+    """The levels the images of the slider's positions were drawn at, and the position of
+    the level slider.
+    """
+    return {
+        "levels drawn": {str(image["level"]) for image in slot_images(page)},
+        "level slider": state["level_slider"],
+    }
+
+
+def all_at_the_level_of(reply: dict) -> dict:
+    """``levels_seen`` when every image is drawn at the level of a ChimeraX reply: the
+    slider then stands for it in the reply's range, rounded as the page rounds it.
+    """
+    level, scale = reply["iso_level"], reply["iso_range"]
+    share = (level - scale["min"]) / (scale["max"] - scale["min"])
+    share = min(1.0, max(0.0, share))
+
+    return {
+        "levels drawn": {str({"level": float(f"{level:.6g}")})},
+        "level slider": int(100 * share + 0.5),
+    }
+
+
+# The presses of drawings that ask the server for the level of the path's first volume
+# (their first request carries none): the page's first drawing, and the first after a
+# change of the volume at the path's first point.
+RENDER, REVERSE = "#btn-generate-volumes", "#btn-reverse-traj"
+TURN = 'button[data-traj-chimerax-view-axis="{}"]'
+PARTICLE_SET = '#traj-vol-picker-compact-btns [data-vol-group="{}"]'
+DRAWINGS_THAT_ASK_FOR_THE_LEVEL = {
+    "the first drawing": [RENDER],
+    "a turn after a Reverse": [RENDER, REVERSE, TURN.format("x")],
+    "a turn after a Reverse back": [
+        RENDER,
+        REVERSE,
+        TURN.format("x"),
+        REVERSE,
+        TURN.format("y"),
+    ],
+    "another particle set": [RENDER, PARTICLE_SET.format("pc2"), RENDER],
+    "a set chosen again": [
+        RENDER,
+        PARTICLE_SET.format("pc2"),
+        RENDER,
+        PARTICLE_SET.format("pc1"),
+        TURN.format("y"),
+    ],
+}
+
+
 class TestTrajectoryCatalogVolumes:
     """The trajectory creator's waypoint tab opens on the ten PC1 volumes of ``cryodrgn
     analyze``. "Render" has ChimeraX draw them; a turn of the view, another level or
@@ -743,13 +835,83 @@ class TestTrajectoryCatalogVolumes:
         }
         assert shown(images) == pc1
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason='Trajectory creator, waypoint tab: after "Rotate" (or a colour change) '
-        "the catalog images are drawn again and shown, but the viewer's "
-        '"Rendering…" badge stays until the user steps to another volume.',
+    @pytest.mark.parametrize(
+        "points_between", [0, 1], ids=["waypoints", "a point between each two"]
     )
+    def test_the_view_matrix_field_shows_the_camera_of_the_first_volume(
+        self, trajectory_page, points_between
+    ):
+        """The ten volumes are drawn in several requests, each volume fitted in its
+        frame, and each request reports the camera of its own first volume. The field
+        used to keep the camera of the last request's first volume, and then that of a
+        volume added to the path and drawn alone. A point added along the line between
+        each two waypoints is decoded, and drawn from the decode's files after the
+        waypoints' requests (and again with the volume added); that reply reports the
+        camera of the first decoded point, and the field used to show it.
+        """
+        page = trajectory_page
+
+        if points_between:
+            page.select_option("#manual-snap-n-points", str(points_between))
+            page.click("#btn-traj-manual-volume")
+            at_rest(page)
+
+        state = rendered(page)
+        first = slot_images(page)[0]
+        assert same_camera(camera_of(state["view_matrix"]), first["camera"])
+
+        # PC2·1 added at the end of the path: "Render 1 volume" draws it alone (and the
+        # decoded points again, from the decode's files); the first volume stays as drawn.
+        page.click("#btn-traj-vol-picker-expand")
+        page.click('#vslice-volume-picker-rows button:text-is("PC2·1")')
+        at_rest(page)
+        state = rendered(page)
+        first = slot_images(page)[0]
+        assert same_camera(camera_of(state["view_matrix"]), first["camera"])
+
+    @REVERSED_PATHS
+    def test_after_a_reverse_a_turn_of_the_view_reaches_the_view_matrix_field(
+        self, trajectory_page, points_between
+    ):
+        """After Reverse the path begins with PC1·10. With points between the waypoints,
+        a redraw asked for the volumes in the order they were chosen, PC1·1 first: no
+        request began with PC1·10, and the field took the turned camera of the first
+        decoded point. (Without points between, the selection turns with the path, so
+        the requests begin with PC1·10: that case guards the turn of the selection.)
+        """
+        page = trajectory_page
+        rendered_then_reversed(page, points_between)
+        page.click('button[data-traj-chimerax-view-axis="x"]')
+        state = at_rest(page)
+        first = slot_images(page)[0]
+        assert same_direction([first], after_turns(("x", 180)))
+        assert same_camera(camera_of(state["view_matrix"]), first["camera"])
+
+    @REVERSED_PATHS
+    def test_after_a_reverse_an_applied_view_matrix_stays_in_its_field(
+        self, trajectory_page, points_between
+    ):
+        """With points between the waypoints, the field was left empty, and coming back
+        from the slice viewer to ChimeraX drew every image again. (As above, the case
+        without points between guards the turn of the selection.)
+        """
+        page = trajectory_page
+        rendered_then_reversed(page, points_between)
+        matrix = "camera 0,0,1,5,0,1,0,6,-1,0,0,7"
+        page.fill("#traj-chimerax-view-matrix-input", matrix)
+        page.click("#traj-chimerax-view-matrix-apply")
+        state = at_rest(page)
+        redrawn = []
+        page.on(
+            "request",
+            lambda r: redrawn.append(r.url) if is_chimerax_render(r) else None,
+        )
+        page.click('label[for="traj-vol-backend-slice"]')
+        at_rest(page)
+        page.click('label[for="traj-vol-backend-chimerax"]')
+        at_rest(page)
+        assert (state["view_matrix"], redrawn) == (matrix, [])
+
     def test_the_rendering_badge_goes_once_the_images_are_redrawn(
         self, trajectory_page
     ):
@@ -779,14 +941,79 @@ class TestTrajectoryCatalogVolumes:
         assert state["error"].startswith("ChimeraX exited with 70.")
         assert "MRC file is truncated." in state["error"]
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="Trajectory creator: once the waypoint tab's catalog volumes are "
-        "rendered, a path typed in the direct tab cannot be decoded. The status line "
-        'says "press Generate to load volumes", the button is locked ("Volumes for the '
-        'current selection are already loaded."), and no volume is shown.',
+    @pytest.mark.parametrize(
+        "press",
+        [
+            "turn",
+            "reset view",
+            "view matrix",
+            "turn, then a colour",
+            "reset view, then a colour",
+            "view matrix, then a colour",
+        ],
     )
+    def test_a_view_drawn_only_in_part_leaves_the_images_and_their_camera(
+        self, trajectory_page, browser_problems, press
+    ):
+        """Another view draws the ten volumes again in several requests, and the second
+        one fails. The images drawn before are shown, and the field keeps their camera:
+        it used to take the camera of the first request's reply, a view no image shown
+        was drawn from. A colour chosen while the new view is drawn draws them in its
+        stead, from that view, and its second request fails (the view's reply, held
+        until then, is dropped). The colour knows no view from before: the press keeps
+        it with the images it takes off, and the failure gives both back.
+        """
+        page = trajectory_page
+        before = rendered(page)
+        turned = np.eye(3)
+
+        if press.startswith("reset view"):
+            page.click('button[data-traj-chimerax-view-axis="y"]')
+            before, turned = at_rest(page), after_turns(("y", 180))
+
+        browser_problems.allow(r"HTTP 500 POST " + CATALOG)
+        asked = []
+        failing = 3 if press.endswith("then a colour") else 2
+
+        def second_fails(route):
+            asked.append(route)
+
+            if len(asked) == 1 and failing == 3:
+                return
+
+            if len(asked) == failing:
+                route.fulfill(
+                    status=500,
+                    content_type="application/json",
+                    body='{"ok": false, "error": "ChimeraX crashed."}',
+                )
+                if failing == 3:
+                    asked[0].continue_()
+            else:
+                route.continue_()
+
+        page.route("**" + CATALOG, second_fails)
+
+        if press.startswith("turn"):
+            page.click('button[data-traj-chimerax-view-axis="x"]')
+        elif press.startswith("reset view"):
+            page.click("#btn-vslice-reset-view")
+        else:
+            page.fill(
+                "#traj-chimerax-view-matrix-input", "camera 0,0,1,5,0,1,0,6,-1,0,0,7"
+            )
+            page.click("#traj-chimerax-view-matrix-apply")
+
+        if failing == 3:
+            page.select_option("#sc", "labels")
+
+        state = at_rest(page)
+        assert (state["error"], state["view_matrix"]) == (
+            "ChimeraX crashed.",
+            before["view_matrix"],
+        )
+        assert len(asked) >= 2 and same_direction(slot_images(page), turned)
+
     def test_a_typed_path_can_then_be_decoded(self, trajectory_page):
         page = trajectory_page
         rendered(page)
@@ -795,6 +1022,28 @@ class TestTrajectoryCatalogVolumes:
             "Decode and render 4 volumes",
             True,
         )
+
+    @pytest.mark.parametrize(
+        "presses",
+        DRAWINGS_THAT_ASK_FOR_THE_LEVEL.values(),
+        ids=DRAWINGS_THAT_ASK_FOR_THE_LEVEL,
+    )
+    def test_a_drawing_that_asks_for_the_level_draws_the_volumes_at_it(
+        self, trajectory_page, presses
+    ):
+        """The drawing's first request carries no level: the server draws its volumes at
+        the level it suggests for the first of them, which its reply brings and the
+        drawing's other requests carry. Every image is drawn at one level, the one the
+        slider shows. (On a page's first drawing ChimeraX drew the first request's
+        volumes each at a level of its own, its sdLevel 2.)
+        """
+        page = trajectory_page
+        replies = drawing_replies(page)
+        for press in presses:
+            page.click(press)
+            state = at_rest(page)
+
+        assert levels_seen(page, state) == all_at_the_level_of(replies[-1].json())
 
 
 class TestTrajectoryDecodedPath:
@@ -878,14 +1127,20 @@ class TestTrajectoryDecodedPath:
             ) as b:
                 assert a.read() == b.read()
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason='Trajectory creator, decoded volumes: after "Apply view matrix" the '
-        "images are drawn from the matrix typed, but the field then shows the matrix "
-        'of an earlier Rotate press, or nothing ("ChimeraX view matrix not reported '
-        'for this render."). The reply for a pinned view carries no view_matrix.',
-    )
+    def test_the_first_drawing_is_at_one_level_the_one_the_slider_shows(
+        self, trajectory_page
+    ):
+        """The page decodes the path into files, then has ChimeraX draw them with no
+        level (it has none yet): the server draws them all at the level it suggests for
+        the first, which its reply brings. (ChimeraX drew each at a level of its own,
+        its sdLevel 2.)
+        """
+        page = trajectory_page
+        replies = drawing_replies(page)
+        typed_path(page, [52, 14, 0, 89])
+        state = rendered(page)
+        assert levels_seen(page, state) == all_at_the_level_of(replies[-1].json())
+
     def test_an_applied_view_matrix_stays_in_its_field(self, trajectory_page):
         page = trajectory_page
         typed_path(page, [52, 14, 0, 89])
@@ -899,6 +1154,33 @@ class TestTrajectoryDecodedPath:
             slot_images(page), direction({"camera": camera_of(matrix)})
         )
         assert state["view_matrix"] == matrix
+
+    def test_the_view_matrix_field_keeps_the_first_volumes_camera(
+        self, trajectory_page, monkeypatch
+    ):
+        """Each volume is fitted in its frame; a reply reports the camera of the first
+        volume it drew. A particle added at the end of a decoded path is decoded and
+        drawn alone: the field used to take its camera, while the first volume stayed as
+        drawn. (Typed again, the path is a new one and decoded whole: the particle is
+        added with "Add 10 random indices", whose server here picks one row, 5.)
+        """
+        page = trajectory_page
+        typed_path(page, [52, 14, 0, 89])
+        page.click("#btn-generate-volumes")
+        state = at_rest(page)
+        first = slot_images(page)[0]
+        assert same_camera(camera_of(state["view_matrix"]), first["camera"])
+
+        monkeypatch.setattr(
+            routes_analysis, "random_dataset_indices", lambda *_a, **_k: [5]
+        )
+        page.click("#btn-anchor-random")
+        assert at_rest(page)["decode_button"] == "Decode and render 1 volume"
+        page.click("#btn-generate-volumes")
+        state = at_rest(page)
+        images = slot_images(page)
+        assert shown(images) == [52, 14, 0, 89, 5]
+        assert same_camera(camera_of(state["view_matrix"]), images[0]["camera"])
 
 
 # ---------------------------------------------------------------------------
@@ -1858,9 +2140,14 @@ def animations_with_a_bad_file(mode: str):
     return request
 
 
-def catalog_with_a_bad_file(flask_client, run_folder):
-    with unreadable(os.path.join(run_folder, ANALYZE, "pc1", "vol_002.mrc")):
-        return post(flask_client, CATALOG, ids=["pc1:0", "pc1:1", "pc1:2"])
+def catalog_with_a_bad_file(*ids: str):
+    """The catalog volumes ``ids`` drawn, PC1·2's file unreadable."""
+
+    def request(flask_client, run_folder):
+        with unreadable(os.path.join(run_folder, ANALYZE, "pc1", "vol_002.mrc")):
+            return post(flask_client, CATALOG, ids=list(ids))
+
+    return request
 
 
 def path_with_a_bad_colour(flask_client, _run_folder):
@@ -1869,21 +2156,43 @@ def path_with_a_bad_colour(flask_client, _run_folder):
     return post(flask_client, url, **body, volume_colors=colours)
 
 
-def redraw_after_a_decoded_file_went(flask_client, _run_folder):
-    url, body = REQUESTS["path"]
-    token = ask(flask_client, url, **body)["volume_cache_id"]
-    os.remove(particle_explorer._mrc_cache.entries[token]["vol_files"][1])
-    return TestDecodedPathRequests.again(flask_client, token)
+def redraw_after_a_decoded_file_went(gone: int):
+    """The decoded path of ``REQUESTS`` drawn again, its file ``gone`` removed."""
+
+    def request(flask_client, _run_folder):
+        url, body = REQUESTS["path"]
+        token = ask(flask_client, url, **body)["volume_cache_id"]
+        os.remove(particle_explorer._mrc_cache.entries[token]["vol_files"][gone])
+
+        return TestDecodedPathRequests.again(flask_client, token)
+
+    return request
 
 
 # What fails, what ChimeraX says about it, and how often ChimeraX is started in all: a
-# failure on the second of three volumes must not start a third.
+# failure on the second of three volumes must not start a third. The catalog volumes and
+# the decoded files are drawn with no level: a first file that cannot be read is left to
+# ChimeraX, whose words are clearer than those of the server's own reader.
 FAILURES = {
     "landscape cycle": (animations_with_a_bad_file("cycle"), "MRC file is trunc", 2),
     "rotating grid": (animations_with_a_bad_file("rotate_each"), "MRC file is tr", 1),
-    "catalog volume": (catalog_with_a_bad_file, "MRC file is truncated.", 2),
+    "catalog volume": (
+        catalog_with_a_bad_file("pc1:0", "pc1:1", "pc1:2"),
+        "MRC file is truncated.",
+        2,
+    ),
+    "first catalog volume": (
+        catalog_with_a_bad_file("pc1:1", "pc1:0"),
+        "MRC file is truncated.",
+        1,
+    ),
     "decoded path": (path_with_a_bad_colour, "Invalid color name or specifier", 4),
-    "decoded file gone": (redraw_after_a_decoded_file_went, "No such file/path", 6),
+    "decoded file gone": (redraw_after_a_decoded_file_went(1), "No such file/path", 6),
+    "first decoded file gone": (
+        redraw_after_a_decoded_file_went(0),
+        "No such file/path",
+        5,
+    ),
 }
 
 
@@ -1909,14 +2218,6 @@ class TestWhenChimeraxFails:
         assert said in reply["error"] and said in failed[0]["error"]
         assert (len(failed), len(launches)) == (1, starts)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Decode and draw in one request, without a view from the page: when "
-        "ChimeraX fails on the volume it draws first, the renders of the other volumes "
-        "each wait 600 s for that volume's camera before they go on, and the request "
-        "is answered only then (_pipelined_decode_and_chimerax_pngs: framing_ready is "
-        "never set). No page makes this request.",
-    )
     def test_a_failure_on_the_first_volume_of_a_path_is_answered_at_once(
         self, client, monkeypatch: pytest.MonkeyPatch
     ):

@@ -94,26 +94,22 @@ if (Display) {
         return t.axis === "y" && Math.abs(Math.abs(t.degrees) - 90) < 1.0;
       }),
     "ChimeraX→VTK sync converts rendered matrix rotation to turns");
-  assert(syncDisplay._pendingApplyViewMatrixToVtk !== true,
-    "ChimeraX→VTK sync must not apply translated ChimeraX absolute matrix");
 
   // Identity ChimeraX matrix (translation only) must not yank the VTK camera,
-  // and must not re-apply a stale pre-ChimeraX VTK matrix on repeated switches.
+  // and must not re-apply a stale pre-ChimeraX VTK view on repeated switches.
   var identityCx = new Display({
     asideHostEl: { appendChild: function() {} }
   });
   identityCx.backend = "chimerax";
   identityCx.chimeraxImages = ["png"];
-  identityCx._vtkViewMatrixBeforeChimerax =
-    "0.0000000,0.0000000,0.0000000,0.0000000,0.0000000,0.0000000,0.0000000,0.0000000,0.0000000,0.0000000,0.0000000,0.0000000";
+  identityCx._vtkViewTurnsBeforeChimerax = [{ axis: "y", degrees: 30 }];
   identityCx.setChimeraxRenderedViewMatrix(
     "camera 1,0,0,178.6,0,1,0,152.72,0,0,1,781.56"
   );
   identityCx.setBackend("vtk");
-  assert(!identityCx._pendingApplyViewMatrixToVtk
-      && !(identityCx._pendingApplyViewTurnsToVtk
+  assert(!(identityCx._pendingApplyViewTurnsToVtk
         && identityCx._pendingApplyViewTurnsToVtk.length),
-    "identity ChimeraX matrix leaves VTK default framing (no stale matrix)");
+    "identity ChimeraX matrix leaves VTK default framing (no stale view)");
 
   // VTK→ChimeraX sync prefers orient-relative turns (not zero-T matrices).
   var syncedToCx = null;

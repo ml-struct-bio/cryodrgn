@@ -3,7 +3,7 @@
 ``BrowserProblems`` makes every test that opens a page fail when the page reports something
 a user would call broken. ``HeldReplies`` lets a test decide when, and in which order, a
 page's requests are answered. ``RequestActivity`` tells a test when a page's requests have
-come to rest.
+come to rest. A wait of theirs that runs out raises ``PageStuck``.
 
 Import this module as ``tests.dashboard_browser_support``, in ``conftest.py`` and in the test
 files alike. The record of what the pages reported must exist once, and ``conftest.py``
@@ -41,6 +41,14 @@ _watched_browser_contexts: list = []
 # A request the browser cancelled itself, as it does with those of a page that is left or
 # closed. Kept only to explain what such a page may log about it; never reported.
 _REQUEST_GIVEN_UP = "request given up"
+
+
+class PageStuck(Exception):
+    """The page did not come to what a wait was for: the requests a test holds or waits
+    to see answered, or what a driver waits for the user to see. Not an
+    ``AssertionError``: a test's own comparison is one, and a strict expected failure
+    names that.
+    """
 
 
 def _is_dashboard_url(url: str) -> bool:
@@ -274,7 +282,7 @@ class RequestActivity:
                 return
             self.page.wait_for_timeout(50)
         urls = sorted(request.url for request in self.in_flight)
-        raise AssertionError(
+        raise PageStuck(
             f"the page's requests did not come to rest in {timeout_ms} ms; "
             f"in flight: {urls}"
         )
@@ -328,9 +336,12 @@ class HeldReplies:
         deadline = time.monotonic() + timeout_ms / 1000
         while len(self.requests) < count and time.monotonic() < deadline:
             self.page.wait_for_timeout(25)
-        assert (
-            len(self.requests) >= count
-        ), f"{len(self.requests)} of {count} expected requests to {self.url} were made"
+
+        if len(self.requests) < count:
+            raise PageStuck(
+                f"{len(self.requests)} of {count} expected requests to {self.url} were "
+                f"made in {timeout_ms} ms"
+            )
 
     def release(self, *indices: int, settle_ms: int = 0) -> None:
         """Let held requests through, in the given order (default: all, oldest first)."""

@@ -172,6 +172,35 @@ class TestTrajectoryVolumes:
         }
         assert reply["iso_range"]["min"] < reply["iso_level"]
 
+    @pytest.mark.parametrize("backend", ["chimerax", "vtk"])
+    def test_the_path_comes_back_with_the_colours_the_path_route_gives(
+        self, decoding_client, backend
+    ):
+        """The page colours the path's markers from a decode reply as from a path reply;
+        with points added between the anchors, the decode reply had no colours.
+        """
+        coloured = {**FIVE, "color": "znorm"}
+        colours = path_for(decoding_client, **coloured)["traj_marker_colors"]
+        reply = volumes_for(decoding_client, **coloured, render_backend=backend)
+        assert len(colours) == 5 and reply.get("traj_marker_colors") == colours
+
+    def test_a_point_named_as_a_pc_volume_is_decoded_at_that_sample(
+        self, decoding_client, zdim, dashboard_experiment
+    ):
+        """A PC volume of ``cryodrgn analyze`` is a latent sample (``z_values.txt``), not
+        a particle: a point the page names as one is decoded at the sample, not at the
+        anchor particle that stands for it on the path.
+        """
+        pc1 = np.loadtxt(Path(dashboard_experiment.analyze_dir, "pc1", "z_values.txt"))
+        reply = self.rendered(
+            decoding_client, n_points=0, catalog_volume_ids=["pc1:3", None, "pc1:7"]
+        )
+        wanted = [pc1[3], dashboard_experiment.z[5], pc1[7]]
+        np.testing.assert_allclose(
+            latents_shown(reply["images"], zdim), wanted, **SHOWN
+        )
+        np.testing.assert_allclose(reply["z_traj"], wanted)
+
     @pytest.mark.parametrize("slots", [[1, 3], [4], [3, 0]])
     def test_a_partial_decode_fills_only_the_slots_it_was_asked_for(
         self, decoding_client, zdim, slots
@@ -419,6 +448,11 @@ class TestTrajectoryVolumes:
                 {"decode_indices": "1"},
                 "decode_indices must be a non-empty list of integers.",
             ),
+            (
+                {"catalog_volume_ids": ["pc1:0"]},
+                "catalog_volume_ids must name one volume (or null) per trajectory "
+                "point.",
+            ),
             *BAD_VIEWS,
         ],
     )
@@ -483,6 +517,75 @@ class TestTrajectoryVolumes:
             out_dir=inside_a_file,
         )
         assert "taken" in failed["error"]
+
+    @pytest.mark.parametrize(
+        "cache_order, saved",
+        [
+            (None, [0, 1, 2, 3, 4]),
+            ([4, 3, 2, 1, 0], [4, 3, 2, 1, 0]),
+            ([3, 1, 4, 0, 2], [3, 1, 4, 0, 2]),
+            ([2, 0], [2, 0]),
+        ],
+        ids=["not given", "the path reversed", "another visit order", "two of them"],
+    )
+    def test_the_volumes_are_saved_in_the_order_the_page_gives(
+        self, decoding_client, zdim, tmp_path, cache_order, saved
+    ):
+        """After a Reverse or a visit order the page lists the decode's volumes in the
+        order of its path, each by its place in the decode (``cache_order``): file i is
+        the i-th of them. Without the list, the files follow the decode.
+        """
+        decoded = self.rendered(decoding_client)
+        out = tmp_path / "out"
+        ordered = {} if cache_order is None else {"cache_order": cache_order}
+        reply = ask(
+            decoding_client,
+            "trajectory_save_volumes",
+            volume_cache_id=decoded["volume_cache_id"],
+            out_dir=str(out),
+            **ordered,
+        )
+        names = [f"trajectory_volume_{i:03d}.mrc" for i in range(1, len(saved) + 1)]
+        assert only(reply, "n_saved", "files") == {
+            "n_saved": len(saved),
+            "files": [str(out / name) for name in names],
+        }
+        np.testing.assert_allclose(
+            latents_saved(reply["files"], zdim),
+            np.asarray(decoded["z_traj"])[saved],
+            rtol=1e-6,
+        )
+
+    @pytest.mark.parametrize(
+        "cache_order",
+        ["4,3,2,1,0", [], [0, 0, 1], [0, 5], [-1, 0], [True, False], [0.0, 1.0]],
+        ids=[
+            "text",
+            "empty",
+            "a volume twice",
+            "past the last volume",
+            "negative",
+            "booleans",
+            "fractions",
+        ],
+    )
+    def test_an_order_of_other_than_the_decoded_volumes_is_refused(
+        self, decoding_client, tmp_path, cache_order
+    ):
+        token = {"volume_cache_id": self.rendered(decoding_client)["volume_cache_id"]}
+        out = tmp_path / "out"
+        message = refused(
+            decoding_client,
+            "trajectory_save_volumes",
+            **token,
+            out_dir=str(out),
+            cache_order=cache_order,
+        )
+        assert (message, out.exists()) == (
+            "cache_order must be a list of distinct numbers of cached volumes "
+            "(0 to 4).",
+            False,
+        )
 
     def test_a_missing_chimerax_is_told_apart_from_other_failures(
         self, decoding_client, monkeypatch, caplog

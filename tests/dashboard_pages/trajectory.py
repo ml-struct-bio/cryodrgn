@@ -16,17 +16,13 @@ from contextlib import contextmanager
 
 import numpy as np
 
+from tests.dashboard_browser_support import PageStuck
 from tests.dashboard_pages import DashboardPage
 from tests.dashboard_stand_ins import read_identity
 
 #: The tabs by the names used in the tests, and the values of the page's radio buttons.
 TABS = {"waypoint": "manual", "direct": "direct"}
 _LEGEND = "#traj-scatter-color-legend"
-
-
-class PageStuck(Exception):
-    """The page did not come to what the driver was waiting for (not an ``AssertionError``:
-    a test's own comparison is one, and an expected failure names that)."""
 
 
 def _quoted(text: str) -> str:
@@ -116,6 +112,10 @@ _STATE_JS = r"""() => {
     interpolation: shown($('traj-scatter-interp-fieldset'))
       ? checked('traj-scatter-interp') : null,
     visit_order: checked('traj-anchor-path-order'),
+    add_pressed: [['line', 'btn-traj-manual-volume'], ['graph', 'btn-traj-manual-graph']]
+      .filter(function (b) {
+        return shown($(b[1])) && $(b[1]).getAttribute('aria-pressed') === 'true';
+      }).map(function (b) { return b[0]; }),
 
     path_points: path.x ? path.x.length : 0,
     markers: all('#traj-glyph-overlay .cryo-traj-glyph-marker').map(text),
@@ -137,6 +137,7 @@ _STATE_JS = r"""() => {
     showing: showing,
     viewer_message: shown(viewerOverlay)
       ? text(viewerOverlay.querySelector('.cryo-plot-rendering-overlay__label')) : '',
+    level_slider: shown($('vslice-iso-level')) ? Number($('vslice-iso-level').value) : null,
 
     decode: text(decode),
     save_volumes: text(save),
@@ -225,6 +226,30 @@ _DOUBLE_CLICK_JS = """() => {
     return row;
   }
   return null;
+}"""
+
+# Press the pointer on point ``j`` of the path drawn on the plot, move it by ``dx``,
+# ``dy`` pixels and let go, as the mouse events the page listens to: on the plot for
+# the press, on the window for the moves and the release.
+_DRAG_PATH_POINT_JS = """([j, dx, dy]) => {
+  var gd = document.getElementById('scatter');
+  var path = ((gd && gd.data) || []).slice(1).find(function (t) {
+    return t && t.mode && t.mode.indexOf('lines') >= 0 && t.x;
+  });
+  var box = gd.querySelector('.nsewdrag').getBoundingClientRect();
+  var xr = gd._fullLayout.xaxis.range, yr = gd._fullLayout.yaxis.range;
+  var x = Number(Array.from(path.x)[j]), y = Number(Array.from(path.y)[j]);
+  var px = box.left + box.width * (x - xr[0]) / (xr[1] - xr[0]);
+  var py = box.top + box.height * (yr[1] - y) / (yr[1] - yr[0]);
+  var send = function (target, type, k) {
+    target.dispatchEvent(new MouseEvent(type, {
+      bubbles: true, cancelable: true, button: 0, buttons: type === 'mouseup' ? 0 : 1,
+      clientX: px + dx * k / 5, clientY: py + dy * k / 5
+    }));
+  };
+  send(gd, 'mousedown', 0);
+  for (var k = 1; k <= 5; k++) send(window, 'mousemove', k);
+  send(window, 'mouseup', 5);
 }"""
 
 # The gallery's images are object URLs: read each back as a data URL.
@@ -348,10 +373,28 @@ class TrajectoryPage(DashboardPage):
         idle = "!s.busy.length && !s.pending_ticks"
         for _ in range(50):
             self.requests.wait_until_quiet(quiet_ms, timeout_ms=self.timeout_ms)
-            if self._holds(idle):
+            quiet_since = self.requests.last_change
+            # On a busy machine the quiet can end while the page still handles a reply
+            # that then asks for more (Exact asks for the list of latent vectors); the
+            # idle check runs after it: at rest only if nothing started meanwhile.
+            if self._holds(idle) and self.requests.last_change == quiet_since:
                 return
+
             self.wait_state(idle)
         raise PageStuck("the page went on starting work and did not come to rest")
+
+    @contextmanager
+    def slowed_down(self, rate: float):
+        """Inside, the page runs ``rate`` times slower (Chromium's CPU throttling), as on
+        a busy or slow computer: the page handles each reply late.
+        """
+        devtools = self.page.context.new_cdp_session(self.page)
+        devtools.send("Emulation.setCPUThrottlingRate", {"rate": rate})
+        try:
+            yield self
+        finally:
+            devtools.send("Emulation.setCPUThrottlingRate", {"rate": 1})
+            devtools.detach()
 
     @contextmanager
     def overlapping(self):
@@ -441,6 +484,26 @@ class TrajectoryPage(DashboardPage):
             "() => (document.getElementById('vslice-chimerax-preview') || {}).src || ''"
         )
         return read_identity(src, self.zdim) if src.startswith("data:image") else {}
+
+    def clicked_volumes(self) -> list:
+        """Click each position of the slider in turn and read the image shown there, as
+        ``shown_volumes`` names it; ``{"not_ready": True}`` where the position cannot be
+        clicked. The arrow keys cannot step onto a position that is not ready (moving
+        right they stay before it), so after one of those ``shown_volumes`` reads no
+        image where the page shows one: this reads them all.
+        """
+        ticks = self.page.locator(".cryo-vslice-volume-slider-tick")
+        shown = []
+        for j in range(ticks.count()):
+            if ticks.nth(j).is_disabled():
+                shown.append({"not_ready": True})
+                continue
+
+            ticks.nth(j).click(timeout=self.timeout_ms)
+            src = self.page.evaluate(_SHOWN_IMAGE_JS, j)
+            shown.append(read_identity(src, self.zdim) if src else {"missing": True})
+
+        return shown
 
     def gallery(self) -> list:
         """The cells of the pop-out gallery: their labels and the volumes they show."""
@@ -598,6 +661,26 @@ class TrajectoryPage(DashboardPage):
         self.choose(menu, str(count))
         self.press(button)
 
+    def drag_path_point(self, index: int, dx: int, dy: int) -> None:
+        """Direct tab, a path without typed anchors: drag point ``index`` of the path on
+        the plot by ``dx``, ``dy`` pixels. The page asks for the moved path's latent
+        vectors a moment after the drag; this returns once they have come.
+
+        Without WebGL (the tests' software renderer loses it) Plotly covers the plot
+        with a "WebGL is not supported" box that opens a web page when clicked, and a
+        press and release of the pointer there is a click: the drag is handed to the
+        page as the mouse events it listens to.
+        """
+        if not self._waits:
+            self.page.evaluate(_DRAG_PATH_POINT_JS, [index, dx, dy])
+            return
+
+        with self.page.expect_response(
+            "**/api/trajectory_coords", timeout=self.timeout_ms
+        ):
+            self.page.evaluate(_DRAG_PATH_POINT_JS, [index, dx, dy])
+        self.settle()
+
     def double_click_free_particle(self):
         """Double-click a particle of the plot that is not on the path; returns its row.
 
@@ -631,6 +714,10 @@ class TrajectoryPage(DashboardPage):
     def reset(self) -> None:
         self.press("#btn-reset")
 
+    def remove_indices(self) -> None:
+        """Direct tab, typed or imported anchors: "Remove indices"."""
+        self.press("#btn-anchor-remove")
+
     # -- what the user does: the volumes ----------------------------------------------
 
     def choose_viewer(self, viewer: str) -> None:
@@ -654,6 +741,13 @@ class TrajectoryPage(DashboardPage):
     def rotate_view(self, axis: str = "x") -> None:
         """A "Rotate X/Y/Z" button of the ChimeraX viewer: renders every image again."""
         self.press(f'button[data-traj-chimerax-view-axis="{axis}"]')
+
+    def apply_view_matrix(self, text: str) -> None:
+        """Type a view matrix (``camera ...``) into the ChimeraX viewer's field and press
+        "Apply view matrix": renders every image again.
+        """
+        self.page.fill("#traj-chimerax-view-matrix-input", text)
+        self.press("#traj-chimerax-view-matrix-apply")
 
     def slider_key(self, key: str) -> None:
         """A key press on the volume slider (``ArrowRight``, ``Home``, ...)."""

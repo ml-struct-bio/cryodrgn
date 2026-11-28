@@ -34,6 +34,7 @@ from cryodrgn.dashboard.chimerax_animation import (
     ChimeraxUnavailableError,
     chimerax_iso_response_fields,
     chimerax_view_matrix_camera_arg,
+    format_chimerax_view_matrix_display,
 )
 from cryodrgn.dashboard.particle_explorer import (
     DEFAULT_CHIMERAX_PARALLEL,
@@ -349,7 +350,10 @@ def api_trajectory_save_volumes():
 
     try:
         saved = save_cached_volumes_to_dir(
-            token, out_dir, filename_prefix="trajectory_volume"
+            token,
+            out_dir,
+            filename_prefix="trajectory_volume",
+            cache_order=data.get("cache_order"),
         )
         return jsonify(
             ok=True, out_dir=os.path.abspath(out_dir), files=saved, n_saved=len(saved)
@@ -814,6 +818,9 @@ def api_trajectory_volumes():
                 payload.update(
                     chimerax_iso_response_fields(mrc_path, iso_level=iso_level)
                 )
+            # ChimeraX reports no view for a pinned camera: the view is that camera
+            # (as the landscape route answers).
+            vm = vm or format_chimerax_view_matrix_display(view_matrix_camera)
             if vm:
                 payload["view_matrix"] = vm
             if view_turns:
@@ -825,7 +832,13 @@ def api_trajectory_volumes():
         p = parse_trajectory_request_body(e, data)
         z_traj, traj_rows, traj_xy = compute_trajectory_latent_path(e, p)
         from cryodrgn.dashboard.trajectory import resolve_trajectory_decode_plan
+        from cryodrgn.dashboard.volume_slice_viewer import (
+            latent_path_through_pc_volumes,
+        )
 
+        z_traj = latent_path_through_pc_volumes(
+            e, z_traj, data.get("catalog_volume_ids")
+        )
         z_decode, decode_slot_indices, n_traj = resolve_trajectory_decode_plan(
             data, z_traj
         )
@@ -884,6 +897,14 @@ def api_trajectory_volumes():
             discrete_label_colors=discrete_label_colors,
         )
         _add_direct_anchor_pidx(payload, p, z_traj, e)
+        # As in api_trajectory_coords: anchors between added points have colours too.
+        attach_trajectory_marker_colors(
+            e,
+            payload,
+            str(data.get("color") or "none"),
+            continuous_palette=data.get("palette"),
+            discrete_label_colors=discrete_label_colors,
+        )
         if render_backend == "chimerax":
             color_data = dict(data)
             if discrete_label_colors is not None:

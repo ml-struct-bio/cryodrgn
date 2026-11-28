@@ -610,6 +610,37 @@ def kmeans_volume_ids_for_anchor_indices(
     return vol_ids
 
 
+def latent_path_through_pc_volumes(
+    exp: DashboardExperiment, z_traj: np.ndarray, volume_ids: object
+) -> np.ndarray:
+    """``z_traj`` with each point that ``volume_ids`` names as a PC volume
+    (``pc1:0``, ...) at that sample's own latent vector (``pc*/z_values.txt``).
+
+    PC volumes are latent samples, not particles; a path through them holds the
+    vectors of the particles nearest them. ``volume_ids`` has one catalog id (or
+    ``None``) per point of the path; ``None`` leaves ``z_traj`` as it is.
+    """
+    if volume_ids is None:
+        return z_traj
+
+    if not isinstance(volume_ids, list) or len(volume_ids) != len(z_traj):
+        raise ValueError(
+            "catalog_volume_ids must name one volume (or null) per trajectory point."
+        )
+
+    pc_z = {
+        str(marker["vol_id"]): marker["z"]
+        for marker in discover_analyze_volume_markers(exp)
+        if marker.get("kind") == "pc" and marker.get("z") is not None
+    }
+    z_out = np.array(z_traj, dtype=np.float64)
+    for i, vol_id in enumerate(volume_ids):
+        if vol_id is not None and str(vol_id) in pc_z:
+            z_out[i] = pc_z[str(vol_id)]
+
+    return z_out
+
+
 def _catalog_public(catalog: list[dict]) -> list[dict]:
     return [{k: v for k, v in entry.items() if k != "path"} for entry in catalog]
 
@@ -881,7 +912,11 @@ def analyze_volumes_chimerax_batch_payload(
     volume_level: float | None = None,
     volume_colors: list[str | None] | None = None,
 ) -> dict:
-    """Render ChimeraX PNGs from pre-generated analyze ``.mrc`` files (no GPU decode)."""
+    """Render ChimeraX PNGs from pre-generated analyze ``.mrc`` files (no GPU decode).
+
+    Every volume is drawn at one contour level: ``volume_level``, or, when it is
+    ``None``, the level suggested for the first volume, which the reply brings.
+    """
     catalog = discover_analyze_volume_catalog(exp)
     by_id = {entry["id"]: entry for entry in catalog}
     entries = []
@@ -896,6 +931,17 @@ def analyze_volumes_chimerax_batch_payload(
         raise ValueError("ids must be a non-empty list of volume ids.")
 
     level = resolve_chimerax_volume_level(entries[0]["path"], volume_level)
+    iso_fields: dict = {}
+    if level is None:
+        # Not ChimeraX's sdLevel 2, a level of each volume's own. A first file that
+        # cannot be read is left to ChimeraX, which says why.
+        try:
+            iso_fields = chimerax_iso_response_fields(entries[0]["path"])
+        except Exception:
+            pass
+
+        level = iso_fields.get("iso_level")
+
     cc = max(1, min(int(chimerax_cpus), 32))
     colors = None
     if volume_colors is not None:
@@ -952,7 +998,8 @@ def analyze_volumes_chimerax_batch_payload(
             "ids": [str(v) for v in vol_ids],
         }
         out.update(
-            chimerax_iso_response_fields(entries[0]["path"], iso_level=volume_level)
+            iso_fields
+            or chimerax_iso_response_fields(entries[0]["path"], iso_level=volume_level)
         )
         if view_matrix_text:
             out["view_matrix"] = view_matrix_text

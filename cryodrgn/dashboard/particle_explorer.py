@@ -145,8 +145,13 @@ def save_cached_volumes_to_dir(
     out_dir: str,
     *,
     filename_prefix: str = "volume",
+    cache_order: list[int] | None = None,
 ) -> list[str]:
     """Copy cached decoded ``.mrc`` files to a user-selected folder.
+
+    The files are numbered in the order of ``cache_order``, the cached volumes by
+    their place in the decode (from 0), as the path now visits them; without it,
+    in the order they were decoded.
 
     Returns absolute output paths in save order.
     """
@@ -157,6 +162,25 @@ def save_cached_volumes_to_dir(
     vol_files = list(meta["vol_files"])
     if not vol_files:
         raise ValueError("No cached volumes available to save.")
+
+    if cache_order is not None:
+        n = len(vol_files)
+        if not (
+            isinstance(cache_order, list)
+            and cache_order
+            and all(
+                isinstance(i, int) and not isinstance(i, bool) and 0 <= i < n
+                for i in cache_order
+            )
+            and len(set(cache_order)) == len(cache_order)
+        ):
+            raise ValueError(
+                "cache_order must be a list of distinct numbers of cached volumes "
+                f"(0 to {n - 1})."
+            )
+
+        vol_files = [vol_files[i] for i in cache_order]
+
     os.makedirs(out_dir, exist_ok=True)
     saved_paths: list[str] = []
     for i, src in enumerate(vol_files, start=1):
@@ -773,12 +797,27 @@ def _chimerax_png_bytes_from_mrc_paths(
     progress_token: str | None = None,
     rerender: bool = False,
 ) -> tuple[list[bytes], str | None]:
-    """Render ChimeraX PNG bytes from cached ``.mrc`` paths (parallel when ``cpus > 1``)."""
+    """Render ChimeraX PNG bytes from cached ``.mrc`` paths (parallel when ``cpus > 1``).
+
+    Every volume is drawn at one contour level: ``volume_level``, or, when it is
+    ``None``, the level suggested for the first file, which the route's reply brings.
+    """
     if not vol_files:
         return [], None
-    from cryodrgn.dashboard.chimerax_animation import resolve_chimerax_volume_level
+    from cryodrgn.dashboard.chimerax_animation import (
+        mrc_iso_metadata,
+        resolve_chimerax_volume_level,
+    )
 
     level = resolve_chimerax_volume_level(vol_files[0], volume_level)
+    if level is None:
+        # Not ChimeraX's sdLevel 2, a level of each volume's own. A first file that
+        # cannot be read is left to ChimeraX, which says why.
+        try:
+            level = mrc_iso_metadata(vol_files[0])["level"]
+        except Exception:
+            pass
+
     cc = max(1, min(int(chimerax_cpus), 32))
     n_total = len(vol_files)
     colors = _normalize_volume_color_list(volume_colors, n_total)
@@ -999,16 +1038,21 @@ def _pipelined_decode_and_chimerax_pngs(
                     framing_bootstrap_claimed = True
                     is_bootstrap = True
         if is_bootstrap:
-            vm = render_static_png(
-                mrc_path,
-                out_png,
-                dpi=100,
-                volume_level=iso_level,
-                volume_color=vol_color,
-                view_turns=view_turns,
-                view_matrix_camera=None,
-                report_view_matrix=True,
-            )
+            try:
+                vm = render_static_png(
+                    mrc_path,
+                    out_png,
+                    dpi=100,
+                    volume_level=iso_level,
+                    volume_color=vol_color,
+                    view_turns=view_turns,
+                    view_matrix_camera=None,
+                    report_view_matrix=True,
+                )
+            except BaseException:
+                # No camera will come: the renders waiting for it orient on their own.
+                framing_ready.set()
+                raise
             cam = None
             if vm:
                 try:

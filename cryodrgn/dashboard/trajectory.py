@@ -191,8 +191,10 @@ def parse_anchor_path_order(data: dict) -> str:
 
 
 def trajectory_anchor_mode_params(data: dict) -> tuple[str, int, int, int]:
-    mode = str(data.get("mode", "direct") or "direct")
-    if mode.strip().lower() == "direct":
+    mode = str(data.get("mode", "direct")).strip().lower()
+    if mode not in ("direct", "graph"):  # as parse_trajectory_request_body says
+        raise ValueError('anchor mode must be "direct" or "graph".')
+    if mode == "direct":
         n_points = parse_traj_interpolation_value(data, key="n_points", default=0)
     else:
         n_points = parse_traj_points_value(data, default=4)
@@ -370,6 +372,18 @@ def _path_length(order: list[int], points: np.ndarray) -> float:
     return total
 
 
+# Path lengths this close count as equal. A path and its reverse add the same distances
+# in opposite order, so their sums can differ in the last bit, by platform and NumPy
+# version; such a difference must not pick the path, or its direction.
+_PATH_LENGTH_RTOL = 1e-9
+
+
+def _clearly_shorter(length: float, best: float) -> bool:
+    if not np.isfinite(best):
+        return True
+    return length < best - _PATH_LENGTH_RTOL * max(1.0, abs(best))
+
+
 def _uncross_path_order(order: list[int], points: np.ndarray) -> list[int]:
     """Remove segment crossings by reversing subpaths (2-opt uncross)."""
     order = list(order)
@@ -404,37 +418,41 @@ def _uncross_path_order(order: list[int], points: np.ndarray) -> list[int]:
     return order
 
 
+# Exact visit orders are computed for at most this many anchors (the Held-Karp table has
+# 2**n rows: 20 anchors take about a second and 200 MB). For more, a route asked for
+# Exact applies the Inexact order and names it in its reply.
+EXACT_PATH_ORDER_MAX_ANCHORS = 20
+
+
 def _held_karp_open_path(dist: np.ndarray) -> list[int]:
-    """Shortest open Hamiltonian path (exact, ``O(n^2 2^n)``)."""
+    """Shortest open Hamiltonian path (exact, ``O(n^2 2^n)``).
+
+    The table is filled for all sets of one size at once. On a tie the lower-numbered
+    point before the last one wins.
+    """
     n = int(dist.shape[0])
     if n == 0:
         return []
     if n == 1:
         return [0]
     size = 1 << n
-    inf = float("inf")
-    dp = np.full((size, n), inf, dtype=np.float64)
-    parent = np.full((size, n), -1, dtype=np.int32)
+    masks = np.arange(size)
+    set_sizes = np.zeros(size, dtype=np.int64)
     for i in range(n):
-        dp[1 << i, i] = 0.0
-    for mask in range(size):
-        for j in range(n):
-            if not (mask & (1 << j)):
-                continue
-            cost_j = dp[mask, j]
-            if cost_j == inf:
-                continue
-            rem = (~mask) & (size - 1)
-            k = rem
-            while k:
-                lsb = k & -k
-                kk = lsb.bit_length() - 1
-                nmask = mask | lsb
-                nd = cost_j + dist[j, kk]
-                if nd < dp[nmask, kk]:
-                    dp[nmask, kk] = nd
-                    parent[nmask, kk] = j
-                k -= lsb
+        set_sizes += (masks >> i) & 1
+    # dp[mask, k]: length of the shortest path through the points of mask, ending at k.
+    dp = np.full((size, n), np.inf, dtype=np.float64)
+    dp[1 << np.arange(n), np.arange(n)] = 0.0
+    parent = np.zeros((size, n), dtype=np.int8)
+    for set_size in range(2, n + 1):
+        layer = masks[set_sizes == set_size]
+        for k in range(n):
+            ends = layer[(layer >> k) & 1 == 1]
+            cost = dp[ends ^ (1 << k)]
+            cost += dist[:, k]
+            best = np.argmin(cost, axis=1)
+            dp[ends, k] = np.take_along_axis(cost, best[:, None], axis=1)[:, 0]
+            parent[ends, k] = best
     full = size - 1
     end = int(np.argmin(dp[full]))
     order = [end]
@@ -465,7 +483,7 @@ def _nearest_neighbor_open_path(dist: np.ndarray, points: np.ndarray) -> list[in
             cur = nxt
         order = _uncross_path_order(order, points)
         d = _path_length(order, points)
-        if d < best_dist:
+        if _clearly_shorter(d, best_dist):  # ties: the earliest start wins
             best_dist = d
             best_order = order
     return best_order if best_order is not None else list(range(n))
@@ -529,11 +547,11 @@ def order_points_noncrossing_path_exact(points: np.ndarray) -> list[int]:
             if _path_has_crossings(cand, pts):
                 continue
             d = _path_length(cand, pts)
-            if d < best_dist:
+            if _clearly_shorter(d, best_dist):  # ties: the first permutation wins
                 best_dist = d
                 order = cand
 
-    if order is None and n <= 20:
+    if order is None and n <= EXACT_PATH_ORDER_MAX_ANCHORS:
         order = _held_karp_open_path(dist)
 
     if order is None:
@@ -561,12 +579,21 @@ def order_anchor_indices_for_direct_path(
     *,
     path_order: str = "heuristic",
 ) -> list[int]:
-    """Reorder anchors for a direct traversal with no crossing scatter segments."""
+    """Reorder anchors for a direct traversal with no crossing scatter segments.
+
+    A path and its reverse are equally short: the exact path starts at the end with
+    the lower particle index, so its direction does not depend on rounding, and
+    ordering an ordered list again gives the same list.
+    """
     if path_order == "preserve" or len(anchor_indices) <= 2:
         return list(anchor_indices)
     coords = e.plot_df[[xcol, ycol]].values.astype(np.float64)
     points = np.vstack([coords[int(a)] for a in anchor_indices])
     order = order_points_shortest_noncrossing_path(points, path_order=path_order)
+    if path_order == "exact" and int(anchor_indices[order[-1]]) < int(
+        anchor_indices[order[0]]
+    ):
+        order = order[::-1]
     return [anchor_indices[i] for i in order]
 
 
@@ -1020,6 +1047,9 @@ def compute_trajectory_latent_path(
     if p.get("use_anchors"):
         if p["mode"] == "direct":
             path_order = str(p.get("anchor_path_order", "preserve"))
+            n_anchors = len(p["anchor_indices"])
+            if path_order == "exact" and n_anchors > EXACT_PATH_ORDER_MAX_ANCHORS:
+                path_order = p["anchor_path_order"] = "heuristic"  # named in the reply
             ordered = order_anchor_indices_for_direct_path(
                 e,
                 p["anchor_indices"],
@@ -1476,8 +1506,10 @@ def trajectory_anchor_payload_from_indices(
 ) -> dict:
     """Build coords/volume JSON for a list of dataset indices (``z.N.pkl`` rows)."""
     mode = str(mode).strip().lower()
-    if mode not in ("direct", "graph"):
-        mode = "direct"
+
+    if mode not in ("direct", "graph"):  # as trajectory_anchor_mode_params says
+        raise ValueError('anchor mode must be "direct" or "graph".')
+
     if mode == "direct":
         n_points = max(0, min(int(n_points), 20))
     else:

@@ -637,8 +637,9 @@ def iso_slider_data_range(samples: np.ndarray) -> tuple[float, float]:
 def suggest_iso_data_value(samples: np.ndarray) -> float:
     """Default contour as mean + 2σ (matches ChimeraX ``sdLevel 2``).
 
-    Mirrors ``volume_3d_utils.js``. Used for the dashboard iso slider when the
-    initial ChimeraX render used ``volume #1 sdLevel 2``.
+    Mirrors ``volume_3d_utils.js``. Used for the dashboard iso slider, and by a
+    ChimeraX drawing whose request gives no level (see
+    :func:`resolve_chimerax_volume_level`).
     """
     samples = np.asarray(samples, dtype=np.float64)
     if samples.size == 0:
@@ -677,13 +678,14 @@ def resolve_chimerax_volume_level(
     mrc_path: str | None,
     iso_level: float | None,
 ) -> float | None:
-    """Absolute ``volume #1 level`` override, or ``None`` for ChimeraX ``sdLevel 2``.
+    """The ``volume #1 level`` a request asked for (``iso_level``), or ``None``.
 
-    When ``iso_level`` is unset, callers should leave ``volume_level`` unset so
-    :func:`chimerax_render_cmds` emits ``volume #1 sdLevel 2``. Slider metadata
-    still uses :func:`mrc_iso_metadata` / :func:`suggest_iso_data_value`.
-    ``mrc_path`` is retained for call-site compatibility; it is not required to
-    choose the default ``sdLevel``.
+    With ``None``, :func:`chimerax_render_cmds` emits ``volume #1 sdLevel 2``, a level
+    of each volume's own. Of the trajectory creator's drawings, only the streaming
+    decode-and-render (not used by the page) draws so, each volume as soon as it is
+    decoded. A drawing of several volumes in one request (catalog volumes, decoded
+    volumes drawn again) draws them all at the level :func:`mrc_iso_metadata` suggests
+    for its first volume instead, the level its reply brings. ``mrc_path`` is not used.
     """
     _ = mrc_path
     if iso_level is not None and np.isfinite(float(iso_level)):

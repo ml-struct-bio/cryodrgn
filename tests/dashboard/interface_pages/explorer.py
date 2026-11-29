@@ -20,6 +20,14 @@ from urllib.parse import parse_qs, urlsplit
 from tests.dashboard.interface_pages import DashboardPage
 from tests.dashboard.interface_pages.controls import ColourLegend, FileDialog, LegendIds
 
+# The route of the volume panel: "Generate volumes" and "Animate volumes" ask it.
+_VOLUME_MEDIA = "/api/explorer_volume_media"
+
+
+def _asks_for_volumes(response) -> bool:
+    return response.url.endswith(_VOLUME_MEDIA)
+
+
 # What the user sees of the explorer.
 _STATE_JS = """() => {
   var $ = function (id) { return document.getElementById(id); };
@@ -217,6 +225,8 @@ _STATE_JS = """() => {
           letter: text(cell.querySelector('.cryo-montage-label')),
           row: number(text(cell.querySelector('.cryo-montage-idx'))),
           image: /^data:image/.test(image.getAttribute('src') || ''),
+          kind: (/^data:image\\/(\\w+)/.exec(image.getAttribute('src') || '') || [])[1]
+            || null,
           caption: text(cell.querySelector('.cryo-montage-covar')),
           faded: image.style.opacity === '0.5',
           tilt: stepping ? tilt : null,
@@ -230,6 +240,14 @@ _STATE_JS = """() => {
       saving: text($('selection-export-notice'))
     },
     volumes_panel: !!$('volumes-panel-toggle'),
+    volumes: !$('volumes-panel-toggle') ? null : {
+      open: $('volumes-panel-toggle').getAttribute('aria-expanded') === 'true',
+      status: text($('volume-status')),
+      working: !$('volume-status-progress').hidden,
+      generate: button('btn-volume-generate'),
+      animate: button('btn-volume-animate'),
+      animate_hint: $('btn-volume-animate').title
+    },
     dialog: dialog
   };
 }"""
@@ -832,6 +850,53 @@ class ExplorerPage(ColourLegend, FileDialog, DashboardPage):
         self.press_tilt_arrow(cell, step)
         self.wait_state(f"s.grid.cells[{cell}].tilt !== {json.dumps(before)}")
         self.settle(150)  # the image of a tilt not shown before is fetched
+
+    # -- the volume panel --------------------------------------------------------------
+
+    def open_volumes_panel(self) -> None:
+        """Unfold "Display reconstructed volumes" (offered to a run that can decode)."""
+        if not self.state()["volumes"]["open"]:
+            self.click("#volumes-panel-toggle")
+
+        self.wait_state("s.volumes.open")
+
+    def generate_volumes(self) -> dict:
+        """Press "Generate volumes": the particles of the image grid are decoded and
+        drawn. Waits until each cell shows its particle's volume, or the panel says why
+        not, and returns the request's reply as ``replies`` gives it.
+        """
+        with self.page.expect_response(_asks_for_volumes, timeout=self.timeout_ms):
+            self.click("#btn-volume-generate")
+        self._wait_volumes("png")
+
+        return self.replies(_VOLUME_MEDIA)[-1]
+
+    def animate_volumes(self, *, timeout_ms: int | None = None) -> list:
+        """Press "Animate volumes": each cell's volume turns, one request a cell. Waits
+        until every cell shows its animation, or the panel says why not, and returns
+        those requests' replies.
+        """
+        before = len(self.replies(_VOLUME_MEDIA))
+        self.click("#btn-volume-animate")
+        self._wait_volumes("gif", timeout_ms=timeout_ms)
+
+        return self.replies(_VOLUME_MEDIA)[before:]
+
+    def _wait_volumes(self, kind: str, *, timeout_ms: int | None = None) -> None:
+        """Until the panel is done: every cell shows a ``kind`` image (png, gif) and the
+        status line is empty, or the status line says what went wrong. While the
+        animations come it counts them ("GIF 2 / 4…"), and the page makes "Generate
+        volumes" usable again before they are all there.
+        """
+        done = (
+            "!s.volumes.working && (s.volumes.status === ''"
+            f" ? s.grid.cells.every(function (c) {{ return c.kind === '{kind}'; }})"
+            " : !/^GIF \\d+ \\/ \\d+/.test(s.volumes.status))"
+        )
+        self.page.wait_for_function(
+            f"() => {{ var s = ({self.STATE_JS})(); return {done}; }}",
+            timeout=timeout_ms or self.timeout_ms,
+        )
 
     # -- how often the scatter is drawn ------------------------------------------------
 

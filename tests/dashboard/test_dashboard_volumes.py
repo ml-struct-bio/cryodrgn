@@ -29,6 +29,7 @@ from cryodrgn.dashboard import particle_explorer, routes_analysis
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
 from tests.dashboard.browser_support import RequestActivity
+from tests.dashboard.interface_pages.explorer import ExplorerPage
 from tests.dashboard.stand_ins import (
     catalog_identity,
     chimerax_stand_in_dashboard,
@@ -40,7 +41,6 @@ from tests.dashboard.volumes_support import (
     ANIMATIONS,
     Brake,
     CATALOG,
-    EXPLORER,
     SKETCH_STATES,
     SKETCH_VOLUMES,
     TRAJECTORY,
@@ -130,12 +130,6 @@ def answered(page, url: str, action):
     with page.expect_response(lambda r: r.url.endswith(url)) as waiting:
         action()
     return waiting.value.request.post_data_json, waiting.value.json()
-
-
-def open_panel(page, toggle: str) -> None:
-    """Unfold one of the explorer's panels, unless it is open already."""
-    if page.get_attribute(f"#{toggle}", "aria-expanded") != "true":
-        page.click(f"#{toggle}")
 
 
 _LANDSCAPE_JS = """() => {
@@ -285,31 +279,6 @@ class TestVolumeLandscapeAnimations:
         assert "MRC file is truncated." in state["status"] and not state["rendering"]
 
 
-_EXPLORER_JS = """() => {
-  var $ = function (id) { return document.getElementById(id); };
-  var cells = Array.from(document.querySelectorAll('#montage-grid .cryo-montage-cell'));
-  return {
-    cells: cells.map(function (cell) {
-      var index = /idx\\s*(\\d+)/.exec(cell.textContent);
-      return { particle: index ? Number(index[1]) : null,
-               image: cell.querySelector('img').src };
-    }),
-    status: $('volume-status').textContent.trim(),
-    working: !$('volume-status-progress').hidden,
-    can_generate: !$('btn-volume-generate').disabled,
-    can_animate: !$('btn-volume-animate').disabled,
-    animate_hint: $('btn-volume-animate').title
-  };
-}"""
-_CELLS_SHOW_JS = """([kind, n]) => {
-  var imgs = Array.from(document.querySelectorAll('#montage-grid img'));
-  var of_kind = imgs.filter(function (i) { return i.src.indexOf('data:image/' + kind) === 0; });
-  return imgs.length === n && of_kind.length === n
-    && !document.getElementById('btn-volume-generate').disabled
-    && document.getElementById('volume-status').textContent.trim() === '';
-}"""
-
-
 class TestExplorerVolumePanel:
     """In the particle explorer a user looks at the volumes behind the particles of the
     image grid: "Generate volumes", then "Animate volumes"."""
@@ -317,67 +286,51 @@ class TestExplorerVolumePanel:
     def test_the_grids_particles_are_decoded_drawn_and_set_turning(
         self, browser_page, dashboard, run
     ):
-        page = browser_page
-        open_page(page, dashboard, "/explorer", "scatter")
-        open_panel(page, "cache-panel-toggle")
-        page.fill("#montage-cache-size-input", "25")
-        page.click("#btn-expand-cache")
-        page.wait_for_function(
-            "() => /cached/i.test(document.getElementById('preload-status').textContent)"
-        )
-        open_panel(page, "image-grid-menu-toggle")
-        page.click("#btn-view-images")
-        page.wait_for_selector("#montage-grid img[src^='data:image/jpeg']")
-        page.select_option("#grid-size", "2")
-        page.wait_for_function(_CELLS_SHOW_JS, arg=["jpeg", 4])
-        page.requests.wait_until_quiet()
-        open_panel(page, "volumes-panel-toggle")
-        before = page.evaluate(_EXPLORER_JS)
+        explorer = ExplorerPage(browser_page, dashboard["url"]).open()
+        explorer.build_cache(25)
+        explorer.set_grid_size(2)
+        explorer.open_volumes_panel()
         locked = "Generate volumes for the current image grid before animating."
-        assert (before["can_animate"], before["animate_hint"]) == (False, locked)
+        before = explorer.state()["volumes"]
+        assert (before["animate"]["enabled"], before["animate_hint"]) == (False, locked)
 
         # Generate volumes: each cell shows its own particle's volume, all from one view.
-        body, reply = answered(
-            page, EXPLORER, lambda: page.click("#btn-volume-generate")
-        )
-        page.wait_for_function(_CELLS_SHOW_JS, arg=["png", 4])
-        state = page.evaluate(_EXPLORER_JS)
-        stills = [read_render(cell["image"]) for cell in state["cells"]]
-        particles = [cell["particle"] for cell in state["cells"]]
-        assert particles == [int(run.all_indices[row]) for row in body["rows"]]
-        assert shown(stills) == body["rows"]
-        assert latents(stills) == pytest.approx(
-            np.asarray(run.z)[body["rows"]], abs=1e-5
-        )
+        generated = explorer.generate_volumes()
+        rows = generated["asked"]["rows"]
+        cells = explorer.grid_images()
+        stills = [read_render(src) for src in cells.values()]
+        assert list(cells) == [int(run.all_indices[row]) for row in rows]
+        assert shown(stills) == rows
+        assert latents(stills) == pytest.approx(np.asarray(run.z)[rows], abs=1e-5)
         assert all(same_camera(s["camera"], stills[0]["camera"]) for s in stills)
-        assert (state["can_animate"], state["animate_hint"]) == (True, "")
+        after = explorer.state()["volumes"]
+        assert (after["animate"]["enabled"], after["animate_hint"]) == (True, "")
 
         # Animate volumes: one request a cell, in turn; each cell's volume turns once
         # round in thirty-two frames (two per ChimeraX CPU).
-        asked = []
-        page.on(
-            "request",
-            lambda r: asked.append(r.post_data_json)
-            if r.url.endswith(EXPLORER)
-            else None,
-        )
-        page.click("#btn-volume-animate")
-        page.wait_for_function(_CELLS_SHOW_JS, arg=["gif", 4], timeout=90_000)
-        page.requests.wait_until_quiet()
-        state = page.evaluate(_EXPLORER_JS)
-        assert [(a["mode"], a["cell_index"], a["volume_cache_id"]) for a in asked] == [
-            ("animate", cell, reply["volume_cache_id"]) for cell in range(4)
-        ]
-        for cell, row in zip(state["cells"], body["rows"]):
-            frames = read_render_frames(cell["image"])
+        animated = explorer.animate_volumes(timeout_ms=90_000)
+        cache = generated["reply"]["volume_cache_id"]
+        assert [
+            (
+                a["asked"]["mode"],
+                a["asked"]["cell_index"],
+                a["asked"]["volume_cache_id"],
+            )
+            for a in animated
+        ] == [("animate", cell, cache) for cell in range(4)]
+        for src, row in zip(explorer.grid_images().values(), rows):
+            frames = read_render_frames(src)
             assert shown(frames) == [row] * 32 and turns_once_round(frames)
-        assert (state["can_animate"], state["working"]) == (True, False)
+        turning = explorer.state()["volumes"]
+        assert (turning["animate"]["enabled"], turning["working"]) == (True, False)
 
         # Another grid: the particle images are back, and its volumes are yet to make.
-        page.select_option("#grid-size", "1")
-        page.wait_for_function(_CELLS_SHOW_JS, arg=["jpeg", 1])
-        after = page.evaluate(_EXPLORER_JS)
-        assert (after["can_animate"], after["animate_hint"]) == (False, locked)
+        explorer.set_grid_size(1)
+        explorer.wait_state(
+            "s.grid.cells.every(function (c) { return c.kind === 'jpeg'; })"
+        )
+        again = explorer.state()["volumes"]
+        assert (again["animate"]["enabled"], again["animate_hint"]) == (False, locked)
 
 
 _TRAJECTORY_JS = """() => {

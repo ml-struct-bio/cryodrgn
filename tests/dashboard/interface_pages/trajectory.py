@@ -460,10 +460,14 @@ class TrajectoryPage(DashboardPage):
         x, y = self.page.evaluate(_PATH_JS)
         return np.column_stack([x, y]).astype(np.float64).reshape(-1, 2)
 
-    def shown_volumes(self) -> list:
+    def shown_volumes(self, read=None) -> list:
         """Step through the slider with the arrow keys and read the image at each
         position: ``{"row", "z"}`` or ``{"catalog"}`` (see ``read_identity``), or
-        ``{"missing": True}`` where the page shows no image of that position."""
+        ``{"missing": True}`` where the page shows no image of that position. ``read``
+        reads the images another way: ``stand_ins.read_render`` reads ChimeraX's (the
+        fake ChimeraX's).
+        """
+        read = read or (lambda src: read_identity(src, self.zdim))
         state = self.state("ticks", "enabled")
         if not state["enabled"]["slider"]:
             raise PageStuck("the volume slider cannot be used now")
@@ -475,7 +479,8 @@ class TrajectoryPage(DashboardPage):
             if j:
                 self.page.keyboard.press("ArrowRight")
             src = self.page.evaluate(_SHOWN_IMAGE_JS, j)
-            shown.append(read_identity(src, self.zdim) if src else {"missing": True})
+            shown.append(read(src) if src else {"missing": True})
+
         return shown
 
     def shown_volume(self) -> dict:

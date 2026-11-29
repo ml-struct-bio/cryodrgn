@@ -53,6 +53,17 @@ from cryodrgn.mrcfile import write_mrc, MRCHeader
 
 logger = logging.getLogger(__name__)
 
+# RELION fields that give image shifts in pixels rather than in Angstroms; their
+# values change with the pixel size when we downsample the images
+PIXEL_ORIGIN_FIELDS = (
+    "_rlnOriginX",
+    "_rlnOriginY",
+    "_rlnOriginZ",
+    "_rlnOriginXPrior",
+    "_rlnOriginYPrior",
+    "_rlnOriginZPrior",
+)
+
 
 def add_args(parser: argparse.ArgumentParser) -> None:
     """The command-line arguments for use with `cryodrgn downsample`."""
@@ -322,6 +333,7 @@ def main(args: argparse.Namespace) -> None:
                 stack_apix[fl] = float(values[0])
 
         new_apix = None if original_apix is None else original_apix.astype(float).copy()
+        old_box = np.zeros(len(src.df))
         for fl, fl_src in src.sources:
             os.makedirs(os.path.dirname(newpaths[fl]), exist_ok=True)
             downsample_mrc_images(
@@ -332,6 +344,7 @@ def main(args: argparse.Namespace) -> None:
                 chunk_size=None,
                 pixel_size=stack_apix.get(fl),
             )
+            old_box[stack_rows[fl]] = fl_src.D
             if new_apix is not None:
                 new_apix[stack_rows[fl]] *= fl_src.D / args.D
 
@@ -340,6 +353,14 @@ def main(args: argparse.Namespace) -> None:
                 src.set_optics_values("_rlnImagePixelSize", np.round(new_apix, 6))
             if src.resolution is not None:
                 src.set_optics_values("_rlnImageSize", args.D)
+
+            # Origins given in pixels shrink along with the box, unlike those given
+            # in Angstroms (e.g. `_rlnOriginXAngst`), which stay the same
+            for fieldname in PIXEL_ORIGIN_FIELDS:
+                if fieldname in src.df.columns:
+                    src.df[fieldname] = np.round(
+                        src.df[fieldname].to_numpy(dtype=float) * args.D / old_box, 6
+                    )
 
         src.df["__mrc_filepath"] = src.df["__mrc_filepath"].map(newpaths)
         if out_ext == ".star":

@@ -15,6 +15,7 @@ import os
 import threading
 import time
 from contextlib import nullcontext
+from itertools import combinations
 from types import SimpleNamespace
 
 import numpy as np
@@ -24,13 +25,16 @@ from cryodrgn.dashboard import chimerax_animation, particle_explorer
 from cryodrgn.dashboard.app import create_app
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
+from cryodrgn.mrcfile import parse_mrc
 from tests.dashboard.conftest import DASHBOARD_ANALYZE_EPOCH
 from tests.dashboard.stand_ins import (
     FakeChimeraX,
+    _stop_joblib_workers,
     catalog_identity,
     fake_chimerax,
     read_render,
     read_render_frames,
+    read_stand_in_volume,
     stand_in_gpu,
     write_fake_chimerax,
 )
@@ -584,6 +588,155 @@ class TestDecodedPathRequests:
         assert stand_ins.chimerax.launches() == []
 
 
+# The points of a path decoded for the viewers, as the trajectory creator's Generate
+# asks for them, and the explorer's grid of three particles, as the explorer asks.
+GENERATE = dict(
+    PATH,
+    anchor_indices=PATH_ROWS,
+    n_points=1,
+    render_backend="vtk",
+    omit_volume_transfer=True,
+    decode_job_total=7,
+    decode_job_id="generate",
+)
+GRID = {"rows": [3, 7, 11], "mode": "static", "chimerax_cpus": 16}
+
+# Decodes on a machine with two GPUs, and the GPU of each volume: several volumes are
+# shared out in runs of neighbours, a share a GPU, and one volume is decoded on the
+# first GPU. No page asks for a path decoded and drawn at once
+# (``TestDecodedPathRequests``).
+SHARED_OUT = {
+    "a path, for the viewers": (TRAJECTORY, GENERATE, [0, 0, 0, 0, 1, 1, 1]),
+    "a path, decoded and drawn at once": (
+        TRAJECTORY,
+        dict(PATH, anchor_indices=PATH_ROWS, n_points=1, render_backend="chimerax"),
+        [0, 0, 0, 0, 1, 1, 1],
+    ),
+    "the explorer's grid": (EXPLORER, GRID, [0, 0, 1]),
+    "one particle": (EXPLORER, dict(GRID, rows=[3]), [0]),
+}
+
+
+@pytest.fixture(scope="class")
+def two_stand_in_gpus(run_folder):
+    """Two stand-in GPUs and the fake ChimeraX, for the tests of one class."""
+    with stand_in_gpu(run_folder, gpus=2) as gpu, fake_chimerax(gpu.zdim):
+        yield SimpleNamespace(gpu=gpu, run=run_folder)
+
+
+class TestDecodesSharedOutBetweenGpus:
+    """On a machine with two GPUs or more the server shares a decode of several volumes
+    out between joblib's worker processes, one share a GPU: what it sends them has to
+    be picklable, and each share has to come back in its place. Two stand-in GPUs
+    decode here.
+    """
+
+    @pytest.mark.parametrize("asked", list(SHARED_OUT))
+    def test_each_share_is_decoded_on_a_gpu_of_its_own_and_comes_back_in_its_place(
+        self, two_stand_in_gpus, run, monkeypatch: pytest.MonkeyPatch, asked
+    ):
+        """The path decoded and drawn at once is drawn as the shares come back."""
+        url, body, gpus = SHARED_OUT[asked]
+        monkeypatch.setenv("CRYODRGN_DASHBOARD_VOLUME_PIPELINE", "1")
+        with create_app(workdir=two_stand_in_gpus.run).test_client() as flask_client:
+            reply = ask(flask_client, url, **body)
+
+        if url == TRAJECTORY:
+            points = np.array(reply["z_traj"])
+        else:
+            points = np.asarray(run.z)[body["rows"]]
+
+        kept = particle_explorer._mrc_cache.entries[reply["volume_cache_id"]]
+        zdim = two_stand_in_gpus.gpu.zdim
+        decoded = [read_stand_in_volume(path, zdim) for path in kept["vol_files"]]
+        assert [volume["gpu"] for volume in decoded] == gpus
+        assert np.array([volume["z"] for volume in decoded]) == pytest.approx(
+            points, abs=1e-5
+        )
+
+        if "images" in reply:  # what ChimeraX drew, slot by slot
+            assert latents(images_of(reply)) == pytest.approx(points, abs=1e-5)
+
+
+@pytest.fixture(scope="module")
+def drgnai_run_folder(dashboard_workdir, run, tmp_path_factory) -> str:
+    """The fixture run as a ``cryodrgn abinit`` (DRGN-AI) run: a small DRGN-AI decoder
+    of random weights in place of its own, and the configuration that marks such a run
+    (``data_norm_mean``).
+    """
+    import torch
+    import yaml
+
+    from cryodrgn import models_ai
+
+    weights = f"weights.{DASHBOARD_ANALYZE_EPOCH}.pkl"
+    root = tmp_path_factory.mktemp("drgnai run")
+    folder = linked_run(
+        dashboard_workdir, str(root / "out"), without=(weights, "config.yaml")
+    )
+    params = {
+        "resolution": 17,
+        "z_dim": int(np.asarray(run.z).shape[1]),
+        "n_layers": 1,
+        "hidden_dim": 8,
+        "pe_type": "gaussian",
+        "pe_dim": 4,
+        "feat_sigma": 0.5,
+        "domain": "hartley",
+    }
+    torch.manual_seed(0)
+    decoder = models_ai.HyperVolume(**params)
+    checkpoint = {
+        "hypervolume_params": params,
+        "hypervolume_state_dict": decoder.state_dict(),
+        "output_mask_radius": 8,
+    }
+    torch.save(checkpoint, os.path.join(folder, weights))
+    with open(os.path.join(dashboard_workdir, "config.yaml")) as fh:
+        configs = yaml.safe_load(fh)
+    configs.update(data_norm_mean=0.0, data_norm_std=2.0)
+    with open(os.path.join(folder, "config.yaml"), "w") as fh:
+        yaml.safe_dump(configs, fh)
+
+    return folder
+
+
+class TestADrgnaiRunOnTwoGpus:
+    """The dashboard decodes a ``cryodrgn abinit`` (DRGN-AI) run with its own code, not
+    with ``eval_vol``: here ``stand_in_gpu`` only says how many GPUs there are, and the
+    decode runs for real, on the CPU. On two GPUs the path is shared out between
+    joblib's worker processes, and its volumes are those decoded on one GPU, each in
+    its place.
+    """
+
+    def test_a_path_decoded_on_two_gpus_is_the_path_decoded_on_one(
+        self, drgnai_run_folder, monkeypatch: pytest.MonkeyPatch
+    ):
+        import torch
+
+        folder = drgnai_run_folder
+        # No GPU here, nor in joblib's worker processes, which are started anew.
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+        decoded = {}
+        _stop_joblib_workers()
+        try:
+            for gpus in (1, 2):
+                with stand_in_gpu(folder, gpus=gpus):
+                    with create_app(workdir=folder).test_client() as flask_client:
+                        reply = ask(flask_client, TRAJECTORY, **GENERATE)
+                kept = particle_explorer._mrc_cache.entries[reply["volume_cache_id"]]
+                volumes = [parse_mrc(path)[0] for path in kept["vol_files"]]
+                decoded[gpus] = np.stack([np.asarray(v) for v in volumes])
+        finally:
+            _stop_joblib_workers()
+
+        np.testing.assert_allclose(decoded[2], decoded[1], rtol=1e-5, atol=1e-6)
+        # No two points share a volume, so one in another's place would show.
+        apart = [np.abs(a - b).max() for a, b in combinations(decoded[1], 2)]
+        assert min(apart) > 1e-4
+
+
 CATALOG_REFUSALS = {
     "no ids": ({}, "ids must be a non-empty list of volume ids."),
     "unknown id": (
@@ -603,6 +756,7 @@ CATALOG_REFUSALS = {
         "iso_level must be a finite number.",
     ),
 }
+
 
 # What a request may send as a colour, and the colour ChimeraX is given for it.
 DEFAULT_BLUE = "#6495ed"
@@ -1110,24 +1264,89 @@ class TestStartingChimerax:
         assert (status, reply["need_chimerax"]) == (503, True)
         assert reply["error"].startswith("CHIMERAX_PATH is not set.")
 
+    @pytest.mark.parametrize(
+        "gpus, asked, drawn",
+        [
+            pytest.param(1, (CATALOG, {"ids": ["kmeans:0"]}), 1, id="one GPU"),
+            pytest.param(
+                2,
+                (EXPLORER, GRID),
+                3,
+                id="two GPUs",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    raises=AssertionError,
+                    reason="ChimeraX named in the header after a decode shared out "
+                    "between GPUs: the next render the server runs in the joblib "
+                    "worker processes that decoded is refused again for want of "
+                    "ChimeraX (503), as they keep the environment they started with. "
+                    "The render after it works.",
+                ),
+            ),
+        ],
+    )
     def test_the_executable_named_in_the_header_is_the_one_started(
-        self, run_folder, tmp_path
+        self, run_folder, tmp_path, gpus, asked, drawn
     ):
-        """A dashboard started without ``CHIMERAX_PATH`` takes the path from the user."""
-        with stand_in_gpu(run_folder) as gpu, fake_chimerax(
+        """A dashboard started without ``CHIMERAX_PATH`` takes the path from the user.
+        On two GPUs the explorer's grid is decoded in joblib's worker processes before
+        it is refused; once the path is named, two of its three images are drawn there.
+        """
+        url, body = asked
+        with stand_in_gpu(run_folder, gpus=gpus) as gpu, fake_chimerax(
             gpu.zdim
         ), pytest.MonkeyPatch.context() as env:
             env.delenv("CHIMERAX_PATH")
             named = FakeChimeraX(write_fake_chimerax(str(tmp_path), gpu.zdim))
             with create_app(workdir=run_folder).test_client() as flask_client:
-                assert post(flask_client, CATALOG, ids=["kmeans:0"])[0] == 503
-                chosen = ask(flask_client, "/api/set_chimerax_path", path=named.path)
-                ask(flask_client, CATALOG, ids=["kmeans:0"])
-                assert chosen == {"ok": True, "path": os.path.realpath(named.path)}
-                assert len(named.launches()) == 1
+                refused = post(flask_client, url, **body)[0]
+                chosen = post(flask_client, "/api/set_chimerax_path", path=named.path)
+                # Not an AssertionError, which the two-GPU case takes for its defect.
+                if (refused, chosen[0]) != (503, 200):
+                    pytest.fail(f"Not refused (503) and named: {refused}, {chosen}")
+
+                ask(flask_client, url, **body)
+                assert chosen[1] == {"ok": True, "path": os.path.realpath(named.path)}
+                assert len(named.launches()) == drawn
                 cleared = ask(flask_client, "/api/set_chimerax_path", path="")
                 assert cleared == {"ok": True, "cleared": True}
-                assert post(flask_client, CATALOG, ids=["kmeans:0"])[0] == 503
+                assert post(flask_client, url, **body)[0] == 503
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="Another ChimeraX named in the header: the joblib worker processes that "
+        "drew with the first one keep the environment they started with, so the "
+        "renders the server runs there still start the first ChimeraX. Only the image "
+        "drawn in the server's own process comes from the one named last.",
+    )
+    def test_another_executable_named_in_the_header_replaces_the_first(
+        self, run_folder, tmp_path
+    ):
+        """The explorer's grid is drawn by the ChimeraX named in the header, then, once
+        another one is named, drawn again: each time all three images by the one named
+        last.
+        """
+        with stand_in_gpu(run_folder) as gpu, fake_chimerax(
+            gpu.zdim
+        ), pytest.MonkeyPatch.context() as env:
+            env.delenv("CHIMERAX_PATH")
+            named = []
+            for name in ("first", "second"):
+                os.makedirs(tmp_path / name)
+                path = write_fake_chimerax(str(tmp_path / name), gpu.zdim)
+                named.append(FakeChimeraX(path))
+            with create_app(workdir=run_folder).test_client() as flask_client:
+                for fake in named:
+                    replies = [
+                        post(flask_client, "/api/set_chimerax_path", path=fake.path),
+                        post(flask_client, EXPLORER, **GRID),
+                    ]
+
+                    if [status for status, _ in replies] != [200, 200]:
+                        pytest.fail(f"Not named, or the grid not drawn: {replies}")
+
+        assert [len(fake.launches()) for fake in named] == [3, 3]
 
 
 def animations_with_a_bad_file(mode: str):

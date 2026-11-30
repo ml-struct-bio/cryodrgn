@@ -84,7 +84,10 @@ Within each file: journeys first, then server replies, then tables.
   replaces the decode and the render as wholes and keeps each volume's identity readable in the page: for journeys about
   which volume is shown where. `stand_in_gpu` and `fake_chimerax` replace only `cryodrgn eval_vol` and the ChimeraX
   program (by an executable that saves images saying what it was asked to draw), so the dashboard's own decode, cache
-  and ChimeraX code runs: for tests of that code.
+  and ChimeraX code runs: for tests of that code. The stand-in GPU is one GPU; with `stand_in_gpu(run, gpus=2)` the
+  dashboard shares each decode of several volumes out between joblib's worker processes, as on a machine with two GPUs,
+  and `eval_vol` is replaced there too: the dashboard's decode of a share is wrapped in `decode_on_a_stand_in_gpu`,
+  which the workers import.
 - **`tests/dashboard/trajectory_support.py`**: asking the trajectory routes from a Flask test client (`ask`, `refused`,
   `path_for`, `only`, `ANCHORS`), for the two route files of the trajectory creator.
 - **`tests/dashboard/trajectory_page_support.py`**: what the five journey files of the trajectory creator share: the

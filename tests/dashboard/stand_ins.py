@@ -41,10 +41,16 @@ import sys
 import tempfile
 import zlib
 from contextlib import contextmanager
+from functools import partial
 
 import numpy as np
 import pytest
 
+# The dashboard's decode of a share as this module finds it, before any test has put a
+# stand-in in its place: ``decode_on_a_stand_in_gpu`` runs it.
+from cryodrgn.dashboard.particle_explorer import (
+    _decode_z_values_worker as _dashboards_decode_worker,
+)
 from tests.dashboard.conftest import (
     _patch_explorer_volumes_eligible,
     dashboard_live_server,
@@ -290,7 +296,9 @@ class StandInGPU:
 
     ``hold``, when a test sets it, is called with each volume's position in its batch
     before that volume is decoded. A test makes the decode wait there (never for ever)
-    to see what the dashboard shows meanwhile.
+    to see what the dashboard shows meanwhile. With two stand-in GPUs or more the brake
+    is not used: those decodes run ``decode_on_a_stand_in_gpu``, mostly in joblib's
+    worker processes.
     """
 
     def __init__(self, zdim: int) -> None:
@@ -298,14 +306,21 @@ class StandInGPU:
         self.hold = None
 
 
-def _fake_gen_volumes(volume_size: int, gpu: "StandInGPU | None" = None):
+def _fake_gen_volumes(
+    volume_size: int, gpu: "StandInGPU | None" = None, *, mark_device: bool = False
+):
     """Stand-in for ``cryodrgn.analysis.gen_volumes`` (``cryodrgn eval_vol`` on a GPU).
 
     It reads the z file the dashboard wrote and writes one stand-in volume per line,
     named as ``eval_vol`` names them. Each file appears complete, under its final name.
+    With ``mark_device`` each volume also carries, in its last voxel, the GPU it was
+    asked to be decoded on (``device``) plus one, so that a volume decoded otherwise
+    reads as no GPU's.
     """
 
-    def gen_volumes(weights, config, zfile, outdir, *, vol_start_index=1, **_kwargs):
+    def gen_volumes(
+        weights, config, zfile, outdir, *, vol_start_index=1, device=None, **_kwargs
+    ):
         from cryodrgn import utils
         from cryodrgn.mrcfile import write_mrc
 
@@ -320,8 +335,13 @@ def _fake_gen_volumes(volume_size: int, gpu: "StandInGPU | None" = None):
                 gpu.hold(i)
             gap = np.abs(z_all - z).max(axis=1)
             row = int(np.argmin(gap)) if float(gap.min()) < 1e-6 else -1
+            volume = _fake_volume(z, row, volume_size)
+
+            if mark_device:
+                volume.reshape(-1)[-1] = 1.0 + float(device)
+
             part = os.path.join(outdir, f".part_{i}.mrc")
-            write_mrc(part, _fake_volume(z, row, volume_size))
+            write_mrc(part, volume)
             os.replace(
                 part, os.path.join(outdir, f"vol_{i + int(vol_start_index):03d}.mrc")
             )
@@ -329,16 +349,58 @@ def _fake_gen_volumes(volume_size: int, gpu: "StandInGPU | None" = None):
     return gen_volumes
 
 
-@contextmanager
-def stand_in_gpu(workdir: str):
-    """The dashboard decodes volumes without a GPU; yields a ``StandInGPU``.
-
-    Only ``cryodrgn eval_vol`` and the question "is there a GPU?" are replaced. What the
-    dashboard does around them is the real code: whether the run can decode at all, the
-    z file, the decode progress, the volume cache.
+def decode_on_a_stand_in_gpu(
+    run, z_values, out_dir, *, device=0, vol_start_index=1, size=16
+) -> None:
+    """Stand-in for ``particle_explorer._decode_z_values_worker`` with two stand-in GPUs
+    or more: it runs the dashboard's own decode of a share, with only
+    ``cryodrgn eval_vol`` replaced, in whichever process it runs. The dashboard sends it
+    to joblib's worker processes as it sends the real one (a worker imports it from
+    here, and the stand-in with it), and calls it in this process to decode one volume.
+    Each volume carries the GPU it was decoded on in its last voxel
+    (``read_stand_in_volume``).
     """
     from cryodrgn import analysis
-    from cryodrgn.dashboard import particle_explorer
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(analysis, "gen_volumes", _fake_gen_volumes(size, mark_device=True))
+        _dashboards_decode_worker(
+            run, z_values, out_dir, device=device, vol_start_index=vol_start_index
+        )
+
+
+def read_stand_in_volume(mrc_path: str, zdim: int) -> dict:
+    """What a volume of ``decode_on_a_stand_in_gpu`` holds: its row of the run (-1 for a
+    point between particles), its latent vector, and the stand-in GPU it was decoded on
+    (None for a volume no stand-in GPU marked).
+    """
+    from cryodrgn.mrcfile import parse_mrc
+
+    flat = np.asarray(parse_mrc(mrc_path)[0], dtype=np.float32).reshape(-1)
+    mark = float(flat[-1])
+
+    return {
+        "row": int(flat[1]),
+        "z": flat[2 : 2 + zdim].astype(np.float64),
+        "gpu": int(mark) - 1 if mark >= 1 else None,
+    }
+
+
+@contextmanager
+def stand_in_gpu(workdir: str, *, gpus: int = 1):
+    """The dashboard decodes volumes without a GPU; yields a ``StandInGPU``.
+
+    Only ``cryodrgn eval_vol`` and the questions "is there a GPU?" and "how many?" are
+    replaced. What the dashboard does around them is the real code: whether the run can
+    decode at all, the z file, the decode progress, the volume cache. With ``gpus`` more
+    than one, the dashboard shares each decode of several volumes out between joblib's
+    worker processes, one share a stand-in GPU, as on a machine with that many GPUs.
+    ``eval_vol`` is replaced there too: the dashboard's decode of a share
+    (``_decode_z_values_worker``) is wrapped in ``decode_on_a_stand_in_gpu``, which the
+    workers import from here.
+    """
+    from cryodrgn import analysis
+    from cryodrgn.dashboard import particle_explorer, routes_analysis
     from cryodrgn.dashboard.data import load_experiment
     from cryodrgn.mrcfile import parse_mrc
 
@@ -348,7 +410,17 @@ def stand_in_gpu(workdir: str):
     gpu = StandInGPU(int(np.asarray(exp.z).shape[1]))
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(particle_explorer, "torch_cuda_available", lambda: True)
+        # Both names of the count: routes_analysis imports it by name.
+        for module in (particle_explorer, routes_analysis):
+            mp.setattr(module, "cuda_gpu_count_for_decode", lambda: gpus)
         mp.setattr(analysis, "gen_volumes", _fake_gen_volumes(size, gpu))
+        # Set either way, so that a context decodes as it says inside another one.
+        each_share = _dashboards_decode_worker
+
+        if gpus > 1:
+            each_share = partial(decode_on_a_stand_in_gpu, size=size)
+
+        mp.setattr(particle_explorer, "_decode_z_values_worker", each_share)
         yield gpu
 
 

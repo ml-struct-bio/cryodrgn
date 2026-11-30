@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from cryodrgn import utils
 from cryodrgn.dashboard import app as dash_app
 from cryodrgn.dashboard.volume_slice_viewer import (
     apply_reconstruction_window,
@@ -665,9 +666,14 @@ class StandInJob:
         thread.join()
         return answer[0]
 
-    def decode_worker(self, exp, z_values, out_dir, *, device=0, vol_start_index=1):
+    def decode_worker(self, run, z_values, out_dir, *, device=0, vol_start_index=1):
+        """Stands in for ``_decode_z_values_worker``, which is given what a decode
+        needs of the run (``DecodeRun``), not the loaded run: the latent vectors come
+        from the run's folder.
+        """
         self.during["decoding"] = self.poll("trajectory_volumes_decode_progress")
-        self._decode(exp, z_values, out_dir)
+        latents = utils.load_pkl(os.path.join(run.workdir, f"z.{run.epoch}.pkl"))
+        self._decode(SimpleNamespace(z=latents), z_values, out_dir)
 
     def render_one(self, mrc_path, out_png, dpi=100, **view):
         """The first image is drawn at once. The second waits until the server has put

@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from typing import Sequence
 
 import numpy as np
@@ -473,8 +474,28 @@ def _coerce_z_decode_matrix(z_values: np.ndarray, zdim: int) -> np.ndarray:
     return z_values
 
 
+@dataclass(frozen=True)
+class DecodeRun:
+    """What a decode needs of a run: its folder, the epoch of the weights it uses, the
+    latent dimension and the training configuration.
+
+    A decode shared out between GPUs sends this to joblib's worker processes, and
+    nothing else of the run. The loaded run (``DashboardExperiment``) holds a lock,
+    which cannot be pickled, and the run's tables, which the workers do not read.
+    """
+
+    workdir: str
+    epoch: int
+    zdim: int
+    train_configs: dict
+
+    @classmethod
+    def of(cls, exp: DashboardExperiment) -> "DecodeRun":
+        return cls(exp.workdir, int(exp.epoch), int(exp.z.shape[1]), exp.train_configs)
+
+
 def _decode_z_values_classic(
-    exp: DashboardExperiment,
+    run: DecodeRun,
     z_values: np.ndarray,
     out_dir: str,
     device: int = 0,
@@ -484,12 +505,11 @@ def _decode_z_values_classic(
     from cryodrgn import analysis
 
     os.makedirs(out_dir, exist_ok=True)
-    zdim = int(exp.z.shape[1])
-    z_values = _coerce_z_decode_matrix(z_values, zdim)
+    z_values = _coerce_z_decode_matrix(z_values, run.zdim)
     zfile = os.path.join(out_dir, f"z_values_{int(vol_start_index):04d}.txt")
     np.savetxt(zfile, z_values)
-    weights = os.path.join(exp.workdir, f"weights.{exp.epoch}.pkl")
-    cfg = _config_yaml_path(exp.workdir)
+    weights = os.path.join(run.workdir, f"weights.{run.epoch}.pkl")
+    cfg = _config_yaml_path(run.workdir)
     analysis.gen_volumes(
         weights,
         cfg,
@@ -501,7 +521,7 @@ def _decode_z_values_classic(
     )
 
 
-def _drgnai_volume_generator(exp: DashboardExperiment, device_id: int = 0):
+def _drgnai_volume_generator(run: DecodeRun, device_id: int = 0):
     """Build a DRGN-AI ``VolumeGenerator`` from checkpoint + train config."""
     import torch
 
@@ -509,7 +529,7 @@ def _drgnai_volume_generator(exp: DashboardExperiment, device_id: int = 0):
     from cryodrgn.analysis_drgnai import VolumeGenerator
     from cryodrgn.lattice import Lattice
 
-    ckpt_path = os.path.join(exp.workdir, f"weights.{exp.epoch}.pkl")
+    ckpt_path = os.path.join(run.workdir, f"weights.{run.epoch}.pkl")
     try:
         checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     except TypeError:
@@ -531,7 +551,7 @@ def _drgnai_volume_generator(exp: DashboardExperiment, device_id: int = 0):
     )
     zdim = int(checkpoint["hypervolume_params"]["z_dim"])
     radius_mask = checkpoint.get("output_mask_radius")
-    tc = exp.train_configs
+    tc = run.train_configs
     data_norm = (
         float(tc.get("data_norm_mean", 0.0)),
         float(tc.get("data_norm_std", 1.0)),
@@ -550,7 +570,7 @@ def _drgnai_volume_generator(exp: DashboardExperiment, device_id: int = 0):
 
 
 def _decode_z_values_drgnai(
-    exp: DashboardExperiment,
+    run: DecodeRun,
     z_values: np.ndarray,
     out_dir: str,
     *,
@@ -562,9 +582,8 @@ def _decode_z_values_drgnai(
     from cryodrgn.mrcfile import write_mrc
 
     os.makedirs(out_dir, exist_ok=True)
-    zdim = int(exp.z.shape[1])
-    z_values = _coerce_z_decode_matrix(z_values, zdim)
-    vg = _drgnai_volume_generator(exp, device_id=device)
+    z_values = _coerce_z_decode_matrix(z_values, run.zdim)
+    vg = _drgnai_volume_generator(run, device_id=device)
     vol_start_index = int(vol_start_index)
     for i, z in enumerate(z_values):
         out_mrc = "{}/{}{:03d}.mrc".format(out_dir, "vol_", i + vol_start_index)
@@ -582,16 +601,16 @@ def _decode_z_values_drgnai(
 
 
 def _decode_z_values_worker(
-    exp: DashboardExperiment,
+    run: DecodeRun,
     z_values: np.ndarray,
     out_dir: str,
     *,
     device: int = 0,
     vol_start_index: int = 1,
 ) -> None:
-    if _is_drgnai_config(exp.train_configs):
+    if _is_drgnai_config(run.train_configs):
         _decode_z_values_drgnai(
-            exp,
+            run,
             z_values,
             out_dir,
             device=device,
@@ -599,7 +618,7 @@ def _decode_z_values_worker(
         )
     else:
         _decode_z_values_classic(
-            exp,
+            run,
             z_values,
             out_dir,
             device=device,
@@ -615,11 +634,11 @@ def _decode_z_values_parallel_impl(
 ) -> None:
     import joblib
 
-    zdim = int(exp.z.shape[1])
-    z_values = _coerce_z_decode_matrix(z_values, zdim)
+    run = DecodeRun.of(exp)  # what goes to the workers: not the loaded run
+    z_values = _coerce_z_decode_matrix(z_values, run.zdim)
     chunks = [c for c in np.array_split(z_values, n_gpus) if len(c)]
     if len(chunks) <= 1:
-        _decode_z_values_worker(exp, z_values, mrc_dir, device=0, vol_start_index=1)
+        _decode_z_values_worker(run, z_values, mrc_dir, device=0, vol_start_index=1)
         return
 
     os.makedirs(mrc_dir, exist_ok=True)
@@ -635,7 +654,7 @@ def _decode_z_values_parallel_impl(
         work_dir = tempfile.mkdtemp(prefix="cryodrgn_decode_", dir=mrc_dir)
         try:
             _decode_z_values_worker(
-                exp,
+                run,
                 chunk,
                 work_dir,
                 device=device_id,
@@ -689,7 +708,9 @@ def _decode_z_values_to_vol_paths(
 
     def _decode() -> None:
         if n_gpus <= 1:
-            _decode_z_values_worker(exp, z_values, mrc_dir, device=0, vol_start_index=1)
+            _decode_z_values_worker(
+                DecodeRun.of(exp), z_values, mrc_dir, device=0, vol_start_index=1
+            )
         else:
             _decode_z_values_parallel_impl(exp, z_values, mrc_dir, n_gpus)
 
@@ -1001,7 +1022,7 @@ def _pipelined_decode_and_chimerax_pngs(
         try:
             if n_gpus <= 1:
                 _decode_z_values_worker(
-                    exp, z_values, mrc_dir, device=0, vol_start_index=1
+                    DecodeRun.of(exp), z_values, mrc_dir, device=0, vol_start_index=1
                 )
             else:
                 _decode_z_values_parallel_impl(exp, z_values, mrc_dir, n_gpus)

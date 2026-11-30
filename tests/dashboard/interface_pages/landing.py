@@ -117,13 +117,17 @@ class NavigationBar:
         self.driver.wait_ready()
 
     def _refused(self, act) -> str:
-        """A switch that fails: the message the page shows, once it has been closed."""
-        with self.page.expect_event("dialog", timeout=self.driver.timeout_ms) as shown:
-            act()
-        dialog = shown.value
-        message = dialog.message
-        dialog.accept()
-        return message
+        """A switch that fails: the message the page shows, once it has been closed.
+
+        The alert is closed as soon as it opens, which can be before ``act`` returns: a
+        click ends by asking the page whether it started a navigation, and a page does
+        not answer while its alert is open.
+        """
+        with self.driver.answering("") as said:
+            with self.page.expect_event("dialog", timeout=self.driver.timeout_ms):
+                act()
+
+        return said[0]
 
     def choose_run(self, label: str) -> None:
         """Pick a run folder by the name the bar shows for it."""
@@ -193,10 +197,23 @@ class LandingPage(DashboardPage):
       return /fonts\\.googleapis\\.com/.test(sheet.href || '')
         && sheet.media.mediaText !== 'print';
     }).length"""
+    # Whether every picture of the page (the cards' thumbnails, the logo) has arrived,
+    # or failed to.
+    _PICTURES_IN_JS = """() => Array.from(document.images).every(function (img) {
+      return img.complete;
+    })"""
 
     def __init__(self, page, base_url: str, **kwargs) -> None:
         super().__init__(page, base_url, **kwargs)
         self.nav = NavigationBar(self)
+
+    def wait_ready(self) -> None:
+        """The page's requests have come to rest and its pictures are in: ``settle``
+        sees only the ``/api/`` requests, and the pictures are the last thing the page
+        asks for. A picture still on its way when the server stops is a failed request.
+        """
+        super().wait_ready()
+        self.wait_until(self._PICTURES_IN_JS)
 
     def web_fonts_in_use(self) -> int:
         """How many of the font stylesheets the page asks the internet for apply."""

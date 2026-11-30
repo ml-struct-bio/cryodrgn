@@ -9,17 +9,20 @@ The test data (``tests/data``) and the generic fixtures are in ``tests/conftest.
 
 import pytest
 import os
-import argparse
+import fcntl
+import json
+import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import numpy as np
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Generator
 
-from cryodrgn.commands import analyze, train_vae
 from cryodrgn.dashboard import app as dash_app
 from cryodrgn.dashboard.data import DashboardExperiment, load_experiment
 from tests.dashboard.browser_support import (
@@ -40,6 +43,13 @@ _DASHBOARD_DEFAULT_TEST_CACHE = os.path.join(
     tempfile.gettempdir(), "cryodrgn_smoke_cache"
 )
 _DASHBOARD_FIXTURE_SUBDIR = "pytest_dashboard_fixture"
+# How many GPUs the fixture run is trained on (``dashboard_fixture_gpus``).
+DASHBOARD_FIXTURE_GPUS_ENV = "CRYODRGN_DASHBOARD_TEST_GPUS"
+# The fixture's training starts at most this many threads in a pool, unless the
+# environment sets how many: a pool sized for every CPU of the machine oversubscribes
+# the ones a user may use (32 of 64 on della-rse).
+_DASHBOARD_FIXTURE_THREADS = 8
+_DASHBOARD_REPO = str(Path(__file__).resolve().parents[2])
 
 _EXPLORER_ELIGIBLE_PATCH_TARGETS = (
     "cryodrgn.dashboard.particle_explorer.explorer_volumes_eligible",
@@ -92,27 +102,6 @@ def _dashboard_torch_cuda_kernel_usable() -> bool:
         return False
 
 
-@contextmanager
-def _dashboard_hide_cuda_devices():
-    """Hide GPUs from cryoDRGN CLI entry points that auto-select CUDA."""
-    prev = os.environ.get("CUDA_VISIBLE_DEVICES")
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    try:
-        yield
-    finally:
-        if prev is None:
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        else:
-            os.environ["CUDA_VISIBLE_DEVICES"] = prev
-
-
-def _dashboard_train_device_context():
-    """Use CPU for fixture training when the local GPU is incompatible with torch."""
-    if torch_cuda_reports_available_but_broken():
-        return _dashboard_hide_cuda_devices()
-    return nullcontext()
-
-
 def torch_cuda_reports_available_but_broken() -> bool:
     """CUDA visible to PyTorch but kernel launch is known to fail on this device."""
     try:
@@ -122,83 +111,212 @@ def torch_cuda_reports_available_but_broken() -> bool:
     return torch.cuda.is_available() and not _dashboard_torch_cuda_kernel_usable()
 
 
-def _dashboard_resolve_fixture_workdir(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[str, bool]:
-    """Pick workdir for ``dashboard_workdir`` and whether it is a shared cache path.
+def dashboard_fixture_gpus() -> int:
+    """On how many GPUs this session's fixture run is trained: none, on the CPU as in
+    CI, unless ``CRYODRGN_DASHBOARD_TEST_GPUS`` says (``gpu_suite.py`` sets it). A run
+    trained on a GPU has its k-means centres and PC markers on other particles than the
+    ones the journeys name.
+    """
+    return int(os.environ.get(DASHBOARD_FIXTURE_GPUS_ENV) or 0)
 
-    Order: ``CRYODRGN_DASHBOARD_TEST_OUTDIR`` → complete default cache → fresh tmp.
+
+def dashboard_trained_on(workdir: str) -> int | None:
+    """On how many GPUs the run in ``workdir`` was last trained (0: on the CPU), as its
+    log says; None when it does not.
+    """
+    try:
+        with open(os.path.join(workdir, "run.log")) as log:
+            text = log.read()
+    except OSError:
+        return None
+
+    starts = list(re.finditer(r"Use cuda (True|False)", text))
+
+    if not starts:
+        return None
+
+    if starts[-1].group(1) == "False":
+        return 0
+
+    several = re.search(r"Using (\d+) GPUs!", text[starts[-1].end() :])
+
+    return int(several.group(1)) if several else 1
+
+
+def dashboard_devices(gpus: int | None) -> str:
+    return {None: "a device its log does not name", 0: "the CPU", 1: "1 GPU"}.get(
+        gpus, f"{gpus} GPUs"
+    )
+
+
+def _dashboard_resolve_fixture_workdir(
+    tmp_path_factory: pytest.TempPathFactory, gpus: int
+) -> str:
+    """Where the fixture run of this session is.
+
+    Order: ``CRYODRGN_DASHBOARD_TEST_OUTDIR`` → the default cache, if it holds a run
+    trained as this session's is → a folder the xdist workers of this run share.
     """
     cache_root = os.environ.get("CRYODRGN_DASHBOARD_TEST_OUTDIR")
     if cache_root:
-        workdir = os.path.join(cache_root, _DASHBOARD_FIXTURE_SUBDIR)
-        os.makedirs(workdir, exist_ok=True)
-        return workdir, True
+        return os.path.join(os.path.abspath(cache_root), _DASHBOARD_FIXTURE_SUBDIR)
 
     default_workdir = os.path.join(
         _DASHBOARD_DEFAULT_TEST_CACHE, _DASHBOARD_FIXTURE_SUBDIR
     )
     if _dashboard_is_usable_workdir(default_workdir):
-        return default_workdir, True
+        if dashboard_trained_on(default_workdir) == gpus:
+            return default_workdir
 
-    return str(tmp_path_factory.mktemp("dashboard_vae")), False
+    # The workers of one run share the parent of their own temporary folders.
+    base = tmp_path_factory.getbasetemp()
+
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        base = base.parent
+
+    return str(base / "dashboard_vae")
 
 
-def _dashboard_run_train_and_analyze(workdir: str) -> None:
+def _dashboard_build_args(workdir: str, gpus: int) -> list:
+    """The arguments of ``cryodrgn train_vae`` and of ``cryodrgn analyze`` that make
+    the fixture run in ``workdir``, trained on ``gpus`` GPUs (0: on the CPU).
+    """
     data_dir = _dashboard_data_dir()
-    with _dashboard_train_device_context():
-        parser = argparse.ArgumentParser()
-        train_vae.add_args(parser)
-        train_args = parser.parse_args(
-            [
-                os.path.join(data_dir, "hand.mrcs"),
-                "-o",
-                workdir,
-                "--poses",
-                os.path.join(data_dir, "hand_rot_trans.pkl"),
-                "--ctf",
-                os.path.join(data_dir, "test_ctf.100.pkl"),
-                "-b",
-                "8",
-                "--no-amp",
-                "-n",
-                str(DASHBOARD_TRAIN_EPOCHS),
-                "--zdim",
-                "4",
-                "--tdim",
-                "16",
-                "--tlayers",
-                "1",
-                "--seed",
-                "0",
-                "--no-analysis",
-            ]
-        )
-        train_vae.main(train_args)
+    train = [
+        os.path.join(data_dir, "hand.mrcs"),
+        "-o",
+        workdir,
+        "--poses",
+        os.path.join(data_dir, "hand_rot_trans.pkl"),
+        "--ctf",
+        os.path.join(data_dir, "test_ctf.100.pkl"),
+        "-b",
+        "8",
+        "--no-amp",
+        "-n",
+        str(DASHBOARD_TRAIN_EPOCHS),
+        "--zdim",
+        "4",
+        "--tdim",
+        "16",
+        "--tlayers",
+        "1",
+        "--seed",
+        "0",
+        "--no-analysis",
+    ]
 
-        parser = argparse.ArgumentParser()
-        analyze.add_args(parser)
-        analyze_args = parser.parse_args(
-            [workdir, str(DASHBOARD_ANALYZE_EPOCH), "--ksample", "5", "--pc", "2"]
+    if gpus > 1:
+        train.append("--multigpu")
+
+    analyse = [workdir, str(DASHBOARD_ANALYZE_EPOCH), "--ksample", "5", "--pc", "2"]
+
+    return [train, analyse]
+
+
+# ``cryodrgn train_vae``, then ``cryodrgn analyze``, with the arguments of argv[1].
+# ``analyze`` gives UMAP no seed, so UMAP draws from numpy's own generator: seeded here,
+# and with numba on one thread, its layout is the same in every build.
+_DASHBOARD_BUILD = """
+import argparse, json, sys
+import numpy as np
+from cryodrgn.commands import analyze, train_vae
+for command, args in zip((train_vae, analyze), json.loads(sys.argv[1])):
+    np.random.seed(0)
+    parser = argparse.ArgumentParser()
+    command.add_args(parser)
+    command.main(parser.parse_args(args))
+"""
+
+
+def _dashboard_build_in_a_python_of_its_own(workdir: str, gpus: int, lock) -> None:
+    """Train and analyse the fixture run in a Python that sees the first ``gpus`` GPUs
+    only (none: it runs on the CPU), with at most ``_DASHBOARD_FIXTURE_THREADS`` threads
+    in each pool unless the environment says how many. In this process CUDA may have
+    started already, and the pools have. That Python holds ``lock`` too: should this
+    process die, no other starts a build in the same folder until it ends.
+    """
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        devices = [str(i) for i in range(gpus)]
+    else:
+        devices = [device for device in visible.split(",") if device.strip()]
+
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 1
+
+    threads = str(min(_DASHBOARD_FIXTURE_THREADS, cpus))
+    env = {
+        **os.environ,
+        "CUDA_VISIBLE_DEVICES": ",".join(devices[:gpus]),
+        "NUMBA_NUM_THREADS": "1",  # see _DASHBOARD_BUILD
+        "PYTHONPATH": os.pathsep.join(
+            path for path in (_DASHBOARD_REPO, os.environ.get("PYTHONPATH")) if path
+        ),
+    }
+    for pool in ("OMP", "MKL", "OPENBLAS"):
+        env.setdefault(f"{pool}_NUM_THREADS", threads)
+
+    args = json.dumps(_dashboard_build_args(workdir, gpus))
+    built = subprocess.run(
+        [sys.executable, "-c", _DASHBOARD_BUILD, args],
+        cwd=_DASHBOARD_REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        pass_fds=(lock.fileno(),),
+    )
+
+    if built.returncode:
+        raise RuntimeError(
+            f"Building the fixture run failed (exit status {built.returncode}):\n"
+            f"{built.stdout[-2000:]}\n{built.stderr[-4000:]}"
         )
-        analyze.main(analyze_args)
+
+
+def dashboard_fixture_run(workdir: str, gpus: int = 0) -> str:
+    """The fixture run in ``workdir``, trained on ``gpus`` GPUs (0: on the CPU) the
+    first time it is needed. Whoever needs it meanwhile, in this run or another, waits
+    for it. A complete run is used as it is, even where it cannot be written to.
+    """
+    if not _dashboard_is_usable_workdir(workdir):
+        os.makedirs(os.path.dirname(workdir), exist_ok=True)
+        with open(f"{workdir}.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+            if not _dashboard_is_usable_workdir(workdir):
+                _dashboard_build_in_a_python_of_its_own(workdir, gpus, lock)
+
+    if not _dashboard_is_usable_workdir(workdir):
+        raise RuntimeError(f"The fixture run in {workdir} is incomplete.")
+
+    trained = dashboard_trained_on(workdir)
+
+    if trained != gpus:
+        raise RuntimeError(
+            f"The fixture run in {workdir} was trained on "
+            f"{dashboard_devices(trained)}, not on {dashboard_devices(gpus)}: remove "
+            "it, or set CRYODRGN_DASHBOARD_TEST_OUTDIR to another folder."
+        )
+
+    return workdir
 
 
 @pytest.fixture(scope="session")
 def dashboard_workdir(tmp_path_factory: pytest.TempPathFactory) -> str:
-    """Trained VAE + analyze outputs for dashboard tests.
+    """Trained VAE + analyze outputs for dashboard tests, built once per run, on the
+    CPU unless ``dashboard_fixture_gpus`` says otherwise: the first xdist worker to need
+    it builds it, and the others wait for it.
 
       Set ``CRYODRGN_DASHBOARD_TEST_OUTDIR`` to a persistent directory to reuse the
     cached ``pytest_dashboard_fixture`` tree and skip re-training between runs.
     """
-    workdir, _shared = _dashboard_resolve_fixture_workdir(tmp_path_factory)
-    if _dashboard_is_usable_workdir(workdir):
-        return workdir
-    _dashboard_run_train_and_analyze(workdir)
-    assert _dashboard_is_usable_workdir(
-        workdir
-    ), f"Dashboard fixture incomplete at {workdir!r}"
-    return workdir
+    gpus = dashboard_fixture_gpus()
+    workdir = _dashboard_resolve_fixture_workdir(tmp_path_factory, gpus)
+
+    return dashboard_fixture_run(workdir, gpus)
 
 
 @pytest.fixture(scope="session")

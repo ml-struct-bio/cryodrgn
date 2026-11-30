@@ -30,6 +30,7 @@ from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
 from tests.dashboard.browser_support import RequestActivity
 from tests.dashboard.interface_pages.explorer import ExplorerPage
+from tests.dashboard.interface_pages.trajectory import TrajectoryPage
 from tests.dashboard.stand_ins import (
     catalog_identity,
     chimerax_stand_in_dashboard,
@@ -411,11 +412,17 @@ def marker_colours_on_the_plot(page) -> list:
 
 @pytest.fixture
 def trajectory_page(playwright_browser, dashboard):
-    """The trajectory creator as it opens, on a page of the test's own."""
+    """The trajectory creator as it opens, on a page of the test's own, once its driver
+    finds it ready. The page asks for its catalog only after the plot's first paint, and
+    "Render" counts its volumes only once the catalog is in: the plot's points and half
+    a second of quiet requests (``open_page``) can come before that on a busy machine.
+    """
     context = playwright_browser.new_context(viewport={"width": 1400, "height": 900})
     try:
         page = context.new_page()
-        open_page(page, dashboard, "/trajectory", "scatter")
+        page.set_default_timeout(BROWSER_TIMEOUT_MS)
+        page.requests = TrajectoryPage(page, dashboard["url"]).open().requests
+        dashboard["chimerax"].forget()
         yield page
     finally:
         context.close()

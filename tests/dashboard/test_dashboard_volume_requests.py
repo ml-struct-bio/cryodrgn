@@ -356,12 +356,19 @@ class TestWhoMayDecode:
             weights = f"weights.{DASHBOARD_ANALYZE_EPOCH}.pkl"
             folder = linked_run(run_folder, str(tmp_path / "run"), without=(weights,))
             gpu = stand_in_gpu(folder)
-        with gpu, create_app(workdir=folder).test_client() as flask_client:
-            replies = [
-                post(flask_client, EXPLORER, rows=[3], mode="static"),
-                post(flask_client, "/api/volume_viewer/decode", row=3),
-                post(flask_client, TRAJECTORY, **PATH, anchor_indices=PATH_ROWS),
-            ]
+
+        with gpu, pytest.MonkeyPatch.context() as machine:
+            if missing == "GPU":  # whatever GPUs this machine has
+                machine.setattr(
+                    particle_explorer, "torch_cuda_available", lambda: False
+                )
+
+            with create_app(workdir=folder).test_client() as flask_client:
+                replies = [
+                    post(flask_client, EXPLORER, rows=[3], mode="static"),
+                    post(flask_client, "/api/volume_viewer/decode", row=3),
+                    post(flask_client, TRAJECTORY, **PATH, anchor_indices=PATH_ROWS),
+                ]
         panel = {"error": route_helpers._EXPLORER_VOLUMES_INELIGIBLE_MSG}
         path = {"error": route_helpers._TRAJECTORY_INELIGIBLE_MSG}
         assert replies == [(400, panel), (400, panel), (400, path)]

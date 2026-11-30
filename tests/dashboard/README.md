@@ -98,10 +98,11 @@ Within each file: journeys first, then server replies, then tables.
   routes they ask (`EXPLORER`, `CATALOG`, `TRAJECTORY`, `ANIMATIONS`), what a stand-in image shows (`shown`, `latents`),
   the views and cameras ChimeraX was asked for (`after_turns`, `camera_of`, `same_camera`, `same_direction`,
   `turns_once_round`), `unreadable` (a volume file empty for a while) and `Brake` (holds the stand-in decode).
-- **Fixtures** (`conftest.py`): `dashboard_workdir` (a small trained and analysed run, built once per session and
-  shared), `dashboard_linked_run(src, dst)` (that run as a folder of links, for a test that changes or adds files),
-  `dashboard_live_url` and its siblings (a server on the run), `flask_client` and its siblings, `browser_page` (a page
-  of its own for one test), `playwright_page` (one tab for a module), `dashboard_js` (script modules in a blank page).
+- **Fixtures** (`conftest.py`): `dashboard_workdir` (a small trained and analysed run, built on the CPU once per run and
+  shared by its xdist workers), `dashboard_linked_run(src, dst)` (that run as a folder of links, for a test that changes
+  or adds files), `dashboard_live_url` and its siblings (a server on the run), `flask_client` and its siblings,
+  `browser_page` (a page of its own for one test), `playwright_page` (one tab for a module), `dashboard_js` (script
+  modules in a blank page).
 
 
 ## Conventions
@@ -140,9 +141,12 @@ pytest tests/dashboard -m "not browser and not jsunit"
 CRYODRGN_TEST_BROWSER_ARGS="--use-angle=vulkan --enable-features=Vulkan --ignore-gpu-blocklist --enable-gpu" \
     pytest tests/dashboard -m browser            # with real WebGL
 python tests/dashboard/gpu_suite.py              # on a machine with GPUs (pytest options after it)
+python tests/dashboard/gpu_suite.py -n2          # two workers, the fixture run trained on two GPUs
 ```
 
-`CRYODRGN_DASHBOARD_TEST_OUTDIR=<folder>` keeps the trained fixture run between sessions. `gpu_suite.py` trains it on
-the CPU the first time (in `$TMPDIR/cryodrgn_gpu_suite` unless that variable is set), starts Chromium on the GPU (unless
-`CRYODRGN_TEST_BROWSER_ARGS` is set) and fails when a test skips; `CUDA_VISIBLE_DEVICES=0` checks a machine with one
-GPU.
+The fixture run is trained on the CPU, as in CI, in a Python of its own with at most 8 threads per pool, once per run:
+the first xdist worker to need it builds it and the others wait for it. `CRYODRGN_DASHBOARD_TEST_OUTDIR=<folder>` keeps
+it between sessions. `gpu_suite.py` trains it instead on as many GPUs as `-n` asks for (one without `-n`; it stops when
+the machine has fewer), the first time, in `$TMPDIR/cryodrgn_gpu_suite/gpus<N>` (under that variable when it is set).
+It starts Chromium on the GPU (unless `CRYODRGN_TEST_BROWSER_ARGS` is set) and fails when a test skips;
+`CUDA_VISIBLE_DEVICES=0` checks a machine with one GPU.

@@ -64,10 +64,11 @@ N_PARTICLES = 100
 TILTS_PER_PARTICLE = 3
 
 # Parts of the plot, as fractions of its axis ranges: two boxes that share no particle,
-# and a lasso (its corners) that overlaps the first.
+# and a lasso (its corners) that overlaps the first, once ``_lasso_across`` has moved
+# it onto that box's particles.
 LEFT = dict(x0=0.05, x1=0.35, y0=0.05, y1=0.95)
 RIGHT = dict(x0=0.65, x1=0.95, y0=0.05, y1=0.95)
-ACROSS_LEFT = [[0.20, 0.05], [0.50, 0.20], [0.50, 0.80], [0.20, 0.95]]
+ACROSS_LEFT = [[0.20, 0.0], [0.50, 0.20], [0.50, 0.80], [0.20, 1.0]]
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +284,18 @@ def _rows_inside(table: dict, region: dict, x="UMAP1", y="UMAP2") -> list[int]:
     """
     points = np.column_stack([table[x], table[y]])
     return np.flatnonzero(Outline(region["corners"]).contains_points(points)).tolist()
+
+
+def _lasso_across(explorer: ExplorerPage, table: dict, rows: list) -> list:
+    """``ACROSS_LEFT`` moved along the plot so that its left edge lies just left of the
+    rightmost particle of ``rows``: it takes in that particle, wherever the run's UMAP
+    has put the particles.
+    """
+    low, high = explorer.state()["plot"]["x_range"]
+    rightmost = float(max(table["UMAP1"][row] for row in rows) - low) / (high - low)
+    shift = rightmost - 0.05 - ACROSS_LEFT[0][0]
+
+    return [[x + shift, y] for x, y in ACROSS_LEFT]
 
 
 def _scatter(client, **query) -> dict:
@@ -711,7 +724,8 @@ class TestExplorerSelection:
             len(left) + len(right), chips=chips(len(left), len(right))
         )
 
-        across = _rows_inside(table, explorer.lasso_region(ACROSS_LEFT))
+        lasso = explorer.lasso_region(_lasso_across(explorer, table, left))
+        across = _rows_inside(table, lasso)
         three = explorer.state()
         union = sorted(set(left) | set(right) | set(across))
         assert set(left) & set(across), "the lasso was meant to overlap the first box"
@@ -759,7 +773,8 @@ class TestExplorerSelection:
     def test_a_region_can_be_removed_kept_alone_or_all_cleared(self, explorer, table):
         left = _rows_inside(table, explorer.select_region(**LEFT))
         explorer.select_region(**RIGHT)
-        across = _rows_inside(table, explorer.lasso_region(ACROSS_LEFT))
+        lasso = explorer.lasso_region(_lasso_across(explorer, table, left))
+        across = _rows_inside(table, lasso)
 
         explorer.remove_region(1)
         both = sorted(set(left) | set(across))

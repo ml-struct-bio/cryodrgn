@@ -114,6 +114,9 @@
     this.isoPercentileSamples = null;
     this.isoSliderRange = null;
     this.onChimeraxIsoChange = options.onChimeraxIsoChange || null;
+    /** Called each time the ChimeraX images are shown again (a new image, another order,
+     *  none). */
+    this.onChimeraxShown = options.onChimeraxShown || null;
     this.onResetViewClick = options.onResetViewClick || null;
     this.canResetView = options.canResetView || null;
     this._chimeraxIsoRerenderTimer = null;
@@ -714,6 +717,7 @@
     }
     this._syncChrome();
     this._syncChimeraxRenderingOverlay();
+    if (typeof this.onChimeraxShown === "function") this.onChimeraxShown();
   };
 
   TrajectoryVolumeDisplay.prototype.setJobStatus = function (msg, busy) {
@@ -2162,6 +2166,7 @@
         return;
       }
       this._syncChrome();
+      if (typeof this.onChimeraxShown === "function") this.onChimeraxShown();
       return;
     }
     if (this.backend === "chimerax") {

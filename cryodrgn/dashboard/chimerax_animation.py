@@ -14,12 +14,17 @@ and trajectory creator volume strips.
 from __future__ import annotations
 
 import atexit
+import concurrent.futures.thread  # noqa: F401  (see _stop_live_chimerax)
+import functools
 import html
+import io
 import logging
+import math
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -135,10 +140,18 @@ def _chimerax_opengl_unavailable(out: str, err: str) -> bool:
 
 # ChimeraX executables whose ``--offscreen`` mode failed for lack of OpenGL. The
 # failure costs a full ChimeraX launch, so it is paid once per executable rather
-# than once per image. The environment variable hands the result to worker
-# processes started afterwards (parallel renders run in joblib workers).
+# than once per image. The environment variable hands the result to the worker
+# processes that render in parallel (``_carrying_chimerax_environ``).
 _OFFSCREEN_UNAVAILABLE: set[str] = set()
 _OFFSCREEN_UNAVAILABLE_ENV = "CRYODRGN_CHIMERAX_OFFSCREEN_UNAVAILABLE"
+
+# How long a ChimeraX start may take, when set (``chimerax_time_limit``).
+CHIMERAX_TIMEOUT_ENV = "CRYODRGN_CHIMERAX_TIMEOUT_S"
+
+# What a render reads from the environment that the server changes while it runs: the
+# ChimeraX named in the page header (``context.py``) and a failed ``--offscreen``
+# start remembered; and the time limit, which tests set.
+_CHIMERAX_ENVIRON = ("CHIMERAX_PATH", _OFFSCREEN_UNAVAILABLE_ENV, CHIMERAX_TIMEOUT_ENV)
 
 
 def _offscreen_known_unavailable(cx: str) -> bool:
@@ -151,6 +164,28 @@ def _offscreen_known_unavailable(cx: str) -> bool:
 def _remember_offscreen_unavailable(cx: str) -> None:
     _OFFSCREEN_UNAVAILABLE.add(cx)
     os.environ[_OFFSCREEN_UNAVAILABLE_ENV] = cx
+
+
+def _run_in_environ(environ: dict[str, str | None], func, *args, **kwargs):
+    """Run ``func`` once ``environ`` is this process's environment (``None``: unset)."""
+    for name, value in environ.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+    return func(*args, **kwargs)
+
+
+def _carrying_chimerax_environ(func):
+    """``func`` as a task for joblib's worker processes that first takes on the
+    server's ChimeraX environment of this moment. A worker keeps the environment it
+    started with, and the workers are reused: one started before the user named
+    ChimeraX in the header, or before ``--offscreen`` failed, would not know.
+    """
+    environ = {name: os.environ.get(name) for name in _CHIMERAX_ENVIRON}
+
+    return functools.partial(_run_in_environ, environ, func)
 
 
 _SHARED_XVFB_LOCK = threading.Lock()
@@ -243,40 +278,176 @@ def _ensure_shared_xvfb_display() -> str:
         )
 
 
+class ChimeraxTimeoutError(RuntimeError):
+    """ChimeraX did not finish within its time limit, and was stopped."""
+
+
+def chimerax_time_limit(cmds: Sequence[str]) -> float:
+    """How long one ChimeraX start with ``cmds`` may take before it is stopped:
+    ``CRYODRGN_CHIMERAX_TIMEOUT_S`` when set (1 s at the least, a week at the most,
+    which "inf" asks for), else 120 s and 30 s per image it saves, and 600 s at the
+    least.
+
+    A start takes 4 to 12 s. On della-rse, alone, one still of a 256^3 map took 65 s at
+    a level inside its solvent, and its 40 frames of a rotation 82 s (``map_cx`` of
+    ``nov30_b1_b6``). Eight renders share the CPUs, and larger maps take longer: the
+    limit is there for a start that never ends, not to cut a slow one short.
+    """
+    told = os.environ.get(CHIMERAX_TIMEOUT_ENV, "").strip()
+    try:
+        told_s = float(told) if told else math.nan
+    except ValueError:
+        told_s = math.nan
+
+    if not math.isnan(told_s):  # "inf" asks for the longest
+        return min(max(1.0, told_s), _LONGEST_CHIMERAX_START_S)
+
+    images = sum(1 for cmd in cmds if cmd.lstrip().startswith("save "))
+
+    return max(600.0, 120.0 + 30.0 * images)
+
+
+# The longest time limit a start can be given: a week (waits are counted in ms).
+_LONGEST_CHIMERAX_START_S = 7 * 24 * 3600.0
+
+
+# The sessions of the ChimeraX starts that run in this process. In a session of its own
+# ChimeraX does not get the terminal's Ctrl-C: those still running are ended when the
+# process exits, before Python waits for the threads of its thread pools (renders run in
+# them, each waiting for its ChimeraX). A start interrupted otherwise is ended where it
+# waits (``_chimerax_subprocess``).
+_LIVE_CHIMERAX: set[int] = set()
+_LIVE_CHIMERAX_LOCK = threading.Lock()
+
+
+def _stop_live_chimerax() -> None:
+    with _LIVE_CHIMERAX_LOCK:
+        sessions = list(_LIVE_CHIMERAX)
+        _LIVE_CHIMERAX.clear()
+
+    for pid in sessions:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass  # it ended in the meantime
+
+
+atexit.register(_stop_live_chimerax)
+# Hooks registered there run in reverse order, before the threads are joined; the thread
+# pools' own hook (which joins them) was registered on import, so this one runs first.
+if hasattr(threading, "_register_atexit"):
+    threading._register_atexit(_stop_live_chimerax)
+
+
+def _end_chimerax_session(proc: subprocess.Popen) -> None:
+    """Kill a ChimeraX start's whole session and reap it, its output drained for at most
+    10 s: a process that left the session may still hold it.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # it ended in the meantime
+
+    try:
+        proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.stdout.close()
+        proc.stderr.close()
+        proc.wait()
+
+
 def _chimerax_subprocess(
-    cx: str, joined_cmds: str, *, xvfb: bool
+    cx: str, cmds: Sequence[str], *, xvfb: bool, log_path: str | None = None
 ) -> subprocess.CompletedProcess[str]:
-    """Run one ChimeraX ``--cmd`` invocation (``--offscreen`` or DISPLAY via Xvfb)."""
-    cmd_arg = shlex.quote(joined_cmds)
-    cx_q = shlex.quote(cx)
+    """Start ChimeraX once (``--offscreen``, or a window on the virtual display) and
+    wait for it to end.
+
+    It gets ``--exit`` and the commands as one ``--cmd``, so that it always ends: in a
+    window, without ``--exit``, it stays open after a command fails. In a window it also
+    saves its log to ``log_path`` (a ``--cmd`` of its own, which runs when the commands
+    failed too): its words about a failure are nowhere else. It starts in a session of
+    its own with nothing on its standard input, and when it outlives its time limit
+    (``chimerax_time_limit``) the whole session is ended: the helper processes ChimeraX
+    starts, and ChimeraX itself when ``CHIMERAX_PATH`` is a script that starts it. So
+    is it when the wait is interrupted otherwise, and when the process exits
+    (``_stop_live_chimerax``).
+    """
+    args = [cx]
     env = None
     if xvfb:
-        display = _ensure_shared_xvfb_display()
-        env = os.environ.copy()
-        env["DISPLAY"] = display
-        # GUI GL context via virtual display — do not pass --offscreen/--nogui.
-        shell_cmd = f"{cx_q} --cmd {cmd_arg}"
+        # A GL context in a window on the virtual display: no --offscreen.
+        env = {**os.environ, "DISPLAY": _ensure_shared_xvfb_display()}
     else:
-        shell_cmd = f"{cx_q} --offscreen --cmd {cmd_arg}"
-    return subprocess.run(
-        shell_cmd,
-        shell=True,
-        capture_output=True,
+        args.append("--offscreen")
+
+    args += ["--exit", "--cmd", " ; ".join(cmds)]
+    if xvfb and log_path:
+        args += ["--cmd", f"log save {shlex.quote(log_path)}"]
+
+    limit = chimerax_time_limit(cmds)
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         env=env,
+        start_new_session=True,
     )
+    with _LIVE_CHIMERAX_LOCK:
+        _LIVE_CHIMERAX.add(proc.pid)
+
+    try:
+        out, err = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        _end_chimerax_session(proc)
+
+        raise ChimeraxTimeoutError(
+            f"ChimeraX did not finish within {limit:g} s and was stopped."
+        ) from None
+    except BaseException:
+        # Interrupted otherwise (Ctrl-C reaches a joblib worker, not ChimeraX).
+        _end_chimerax_session(proc)
+        raise
+    finally:
+        with _LIVE_CHIMERAX_LOCK:
+            _LIVE_CHIMERAX.discard(proc.pid)
+
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
-def run_chimerax_cmds(cmds: list[str]) -> tuple[str, str]:
+# ChimeraX's words for what went wrong: in a window in its log only, without a window
+# on stderr.
+_CHIMERAX_LOG_ERROR_RE = re.compile(r'<font color="crimson"><b>(.*?)</b></font>', re.S)
+_CHIMERAX_STDERR_ERROR_RE = re.compile(r"^chimerax\.core\.errors\.\w+: (.*)$", re.M)
+
+
+def _chimerax_errors(err: str, log_path: str | None) -> list[str]:
+    said = [line.strip() for line in _CHIMERAX_STDERR_ERROR_RE.findall(err or "")]
+    if log_path and os.path.isfile(log_path):
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            log = fh.read()
+
+        for raw in _CHIMERAX_LOG_ERROR_RE.findall(log):
+            said.append(" ".join(html.unescape(re.sub(r"<[^>]+>", " ", raw)).split()))
+
+    return said
+
+
+def run_chimerax_cmds(
+    cmds: list[str], *, images: Sequence[str] = ()
+) -> tuple[str, str]:
     """Run ChimeraX with semicolon-separated commands (offscreen or Xvfb).
 
     See ``pipelines/tile.py``. Limited by :data:`CHIMERAX_MAX_CONCURRENT_SLOTS`.
     When ``--offscreen`` fails for missing OpenGL, retries once under Xvfb
     unless ``CRYODRGN_CHIMERAX_XVFB=0``, and later calls for the same executable
     go to Xvfb directly.
+
+    ``images`` are the files the commands save. In a window ChimeraX ends with 0
+    whatever failed, so a missing image is the failure, told in ChimeraX's words.
     """
     cx = chimerax_path()
-    joined = " ; ".join(cmds)
     if _env_truthy_flag("CRYODRGN_CHIMERAX_XVFB") is False:
         attempts = [False]
     elif use_chimerax_xvfb():
@@ -288,11 +459,16 @@ def run_chimerax_cmds(cmds: list[str]) -> tuple[str, str]:
         attempts = [False, True]
 
     last_out, last_err, last_code = "", "", 0
-    with _CHIMERAX_SLOT_SEM:
+    said: list[str] = []
+    with _CHIMERAX_SLOT_SEM, tempfile.TemporaryDirectory(
+        prefix="cryodrgn_chimerax_log_"
+    ) as log_dir:
         for attempt_idx, xvfb in enumerate(attempts):
-            proc = _chimerax_subprocess(cx, joined, xvfb=xvfb)
+            log_path = os.path.join(log_dir, f"start_{attempt_idx}.html")
+            proc = _chimerax_subprocess(cx, cmds, xvfb=xvfb, log_path=log_path)
             last_out, last_err = proc.stdout or "", proc.stderr or ""
             last_code = int(proc.returncode)
+            said = _chimerax_errors(last_err, log_path)
             # Some ChimeraX builds return 0 after a LimitationError on ``save``.
             opengl_missing = _chimerax_opengl_unavailable(last_out, last_err)
             ok = last_code == 0 and not opengl_missing
@@ -304,6 +480,15 @@ def run_chimerax_cmds(cmds: list[str]) -> tuple[str, str]:
             if opengl_missing and last_code == 0:
                 last_code = 70
             break
+
+    if last_code == 0:
+        missing = [os.path.basename(p) for p in images if not os.path.isfile(p)]
+        if missing:
+            raise RuntimeError(
+                f"ChimeraX drew no image ({', '.join(missing[:3])}"
+                f"{' and more' if len(missing) > 3 else ''}).\n"
+                + ("\n".join(said) or "ChimeraX said nothing about it.")
+            )
 
     if last_code != 0:
         hint = ""
@@ -527,18 +712,74 @@ def _chimerax_content_crop(img: np.ndarray, *, margin_frac: float = 0.03) -> np.
     return img[y0:y1, x0:x1]
 
 
+# Kept in an image (a PNG's text, a GIF's comment) whose volume shows nothing at its
+# contour level: ChimeraX drew a frame of one colour (``shows_nothing``).
+_NOTHING_SHOWN = "cryodrgn: the volume shows nothing at this contour level"
+
+
+def _frame_of_one_colour(png: str) -> bool:
+    """Whether ChimeraX's own frame is of one colour: its volume shows nothing."""
+    from PIL import Image
+
+    with Image.open(png) as im:
+        grey = np.asarray(im.convert("L"), dtype=np.float32)
+
+    return float(grey.std()) < 0.5
+
+
+def shows_nothing(image: str | bytes) -> bool:
+    """Whether an image or GIF of the renders here (a file, or its bytes) shows a volume
+    that shows nothing at its contour level (every piece smaller than the dust ChimeraX
+    hides, or the level above the map's maximum): ChimeraX drew it white, and the image
+    says so.
+    """
+    from PIL import Image
+
+    src = io.BytesIO(image) if isinstance(image, (bytes, bytearray)) else image
+    with Image.open(src) as im:
+        said = im.info.get("Comment") or im.info.get("comment") or ""
+
+    if isinstance(said, bytes):
+        said = said.decode("utf-8", "replace")
+
+    return _NOTHING_SHOWN in said
+
+
+def nothing_shown_warning(
+    names: Sequence[object], *, noun: str | None = "Volume"
+) -> str | None:
+    """What a page says of the volumes ``names`` (each after ``noun``, when given) whose
+    frames are white (``shows_nothing``): ``None`` when there are none.
+    """
+    white = [str(name) for name in names]
+    if not white:
+        return None
+
+    if len(white) == 1:
+        named = f"{noun} {white[0]}" if noun else white[0]
+
+        return f"{named} shows nothing at this contour level: its frame is white."
+
+    listed = ", ".join(white[:-1]) + " and " + white[-1]
+    named = f"{noun}s {listed}" if noun else listed
+
+    return f"{named} show nothing at this contour level: their frames are white."
+
+
 def _mpl_retrim_png(
     out_png: str,
     dpi: int,
     *,
     corner_label: str | None = None,
     crop_content: bool = False,
+    nothing_shown: bool = False,
 ) -> None:
     """Re-save ``out_png`` with matplotlib for uniform framing.
 
     Pads to a centered square and fills the figure edge-to-edge (no subplot
     margins) so GIF and volume-viewer frames stay aligned across rotation
-    angles and across volumes that share a camera matrix.
+    angles and across volumes that share a camera matrix. ``nothing_shown`` is
+    kept in the file (``shows_nothing``).
     """
     import matplotlib.pyplot as plt
     import numpy as np
@@ -599,7 +840,9 @@ def _mpl_retrim_png(
                 alpha=0.92,
             ),
         )
-    fig.savefig(out_png, dpi=dpi, bbox_inches=None, pad_inches=0)
+
+    metadata = {"Comment": _NOTHING_SHOWN} if nothing_shown else None
+    fig.savefig(out_png, dpi=dpi, bbox_inches=None, pad_inches=0, metadata=metadata)
     plt.close(fig)
 
 
@@ -713,8 +956,56 @@ _CHIMERAX_VOLUME_DISPLAY_POLISH: tuple[str, ...] = (
     "surface dust all size 10",
     "lighting soft",
 )
-# ChimeraX ``view #1 pad`` fraction for landscape cycle stills (zoom-to-fit in frame).
+# ChimeraX ``view pad`` fraction for landscape cycle stills (zoom-to-fit in frame).
+# The view commands name no model: ``view #1 orient`` and ``view #1 pad`` fail when the
+# volume shows nothing at its level (every piece smaller than the dust ChimeraX hides,
+# or the level above the map's maximum), and the commands after them, the save among
+# them, never run. Without a model they never fail, and draw the same images. For the
+# same reason there is no ``volume center #1``: its centre is used only with a
+# ``symmetry`` given too, and it fails on a map that shows nothing at the level
+# ChimeraX opens it at (a map of zeros): "Center argument has no object bounds".
 _LANDSCAPE_CYCLE_VIEW_PAD = 0.05
+
+# Without a model, ``view orient`` leaves ChimeraX turning the view about its "front
+# center": for a map longer along the line of sight than across it, the front of the
+# map at the middle of the window, so that a turning map swings out of its frames.
+# ``view #1 orient`` turned it about the centre of what is shown. These commands do so
+# without a model, and never fail: zoomed out (for maps up to 170 times as long along
+# the line of sight as across), the front centre is the centre of what is shown;
+# ``cofr`` works it out (``zoom`` worked one out before it), ``cofr fixed`` keeps it.
+# The view is set back after them: the camera asked for again, or the one ``view
+# orient`` gave, saved as a named view (a fit would not move a camera when nothing is
+# shown).
+_CHIMERAX_PIVOT_AT_CENTRE: tuple[str, ...] = (
+    "zoom 0.01",
+    "cofr frontCenter",
+    "cofr",
+    "cofr fixed",
+)
+_CHIMERAX_FITTED_VIEW = "cryodrgn_fitted"
+
+
+def _chimerax_view_cmds(
+    view_matrix_camera: str | None,
+    view_turns: Sequence[tuple[str, float]] | None,
+) -> list[str]:
+    """Set the view: the camera asked for, else the standard view turned by
+    ``view_turns``. Turns after it are about the centre of what is shown.
+    """
+    if view_matrix_camera:
+        # VTK exports an absolute camera matrix; skip ``view orient`` so it is not
+        # composed on top of a default orientation (which would mismatch the VTK view).
+        camera = f"view matrix camera {view_matrix_camera} "
+
+        return [camera, *_CHIMERAX_PIVOT_AT_CENTRE, camera]
+
+    fitted = _CHIMERAX_FITTED_VIEW
+    cmds = ["view orient ", f"view name {fitted} ", *_CHIMERAX_PIVOT_AT_CENTRE]
+    cmds.append(f"view {fitted} ")
+    for axis, degrees in normalize_chimerax_view_turns(view_turns):
+        cmds.append(f"turn {axis} {degrees} ")
+
+    return cmds
 
 
 def chimerax_render_cmds(
@@ -739,7 +1030,6 @@ def chimerax_render_cmds(
     cmds = [
         f"open {qvol} name {vol_name} ",
         "set bgColor white ",
-        "volume center #1",
         f"volume color {vc} ",
     ]
     if volume_level is not None and np.isfinite(float(volume_level)):
@@ -747,19 +1037,11 @@ def chimerax_render_cmds(
     else:
         cmds.append(f"volume #1 sdLevel {_DEFAULT_CHIMERAX_SD_LEVEL:g} ")
     cmds.extend(_CHIMERAX_VOLUME_DISPLAY_POLISH)
-    if view_matrix_camera:
-        # VTK exports an absolute camera matrix; skip ``view orient`` so it is not composed
-        # on top of a default orientation (which would mismatch the VTK view).
-        cmds.append(f"view matrix camera {view_matrix_camera} ")
-    else:
-        cmds.append("view #1 orient ")
-        for axis, degrees in normalize_chimerax_view_turns(view_turns):
-            cmds.append(f"turn {axis} {degrees} ")
+    cmds += _chimerax_view_cmds(view_matrix_camera, view_turns)
     if turn_y is not None:
         cmds.append(f"turn y {turn_y} ")
-        cmds.append("volume center #1")
     if fit_volume_in_view:
-        cmds.append(f"view #1 pad {_LANDSCAPE_CYCLE_VIEW_PAD:g} ")
+        cmds.append(f"view pad {_LANDSCAPE_CYCLE_VIEW_PAD:g} ")
     if report_view_matrix:
         cmds.append("view matrix ")
         if view_matrix_log_path:
@@ -781,7 +1063,7 @@ def render_static_png(
     report_view_matrix: bool = False,
     fit_volume_in_view: bool = False,
 ) -> str | None:
-    """Single ChimeraX view after ``volume center`` and optional base-view turns."""
+    """Single ChimeraX view, with optional base-view turns."""
     matrix_log = os.path.splitext(out_png)[0] + "_view_matrix.html"
     cmds = _chimerax_render_cmds(
         mrc_path,
@@ -797,8 +1079,14 @@ def render_static_png(
         view_matrix_log_path=matrix_log if report_view_matrix else None,
         fit_volume_in_view=fit_volume_in_view,
     )
-    out, err = run_chimerax_cmds(cmds)
-    _mpl_retrim_png(out_png, dpi, corner_label=corner_label, crop_content=True)
+    out, err = run_chimerax_cmds(cmds, images=[out_png])
+    _mpl_retrim_png(
+        out_png,
+        dpi,
+        corner_label=corner_label,
+        crop_content=True,
+        nothing_shown=_frame_of_one_colour(out_png),
+    )
     if report_view_matrix:
         try:
             return _extract_chimerax_view_matrix_text(out, err, matrix_log)
@@ -876,7 +1164,11 @@ def render_static_pngs_parallel(
         return int(idx), out_png, vm
 
     seed_idx, seed_png, seed_vm = _render_task(ordered[0], report_view_matrix=True)
-    shared_camera = _view_matrix_camera_from_report(seed_vm)
+    # A first volume that shows nothing leaves ChimeraX's camera where it was, perhaps
+    # never fitted to a map: then each volume is oriented on its own.
+    shared_camera = (
+        None if shows_nothing(seed_png) else _view_matrix_camera_from_report(seed_vm)
+    )
     pairs: list[tuple[int, str]] = [(seed_idx, seed_png)]
     rest = ordered[1:]
     if not rest:
@@ -896,7 +1188,8 @@ def render_static_pngs_parallel(
         try:
             from joblib import Parallel, delayed
 
-            pairs.extend(Parallel(n_jobs=n_jobs)(delayed(_one)(t) for t in rest))
+            task = delayed(_carrying_chimerax_environ(_one))
+            pairs.extend(Parallel(n_jobs=n_jobs)(task(t) for t in rest))
         except ImportError:
             pairs.extend(_one(t) for t in rest)
     pairs.sort(key=lambda x: x[0])
@@ -912,6 +1205,7 @@ def _assemble_rotation_pngs_to_gif(
     gif_frames: int,
     *,
     gif_duration_s: float = GIF_DURATION_S,
+    nothing_shown: bool = False,
 ) -> None:
     from PIL import Image
 
@@ -924,6 +1218,7 @@ def _assemble_rotation_pngs_to_gif(
         append_images=images[1:],
         duration=frame_ms,
         loop=0,
+        comment=_NOTHING_SHOWN.encode() if nothing_shown else b"",
     )
     for im in images:
         im.close()
@@ -946,17 +1241,11 @@ def chimerax_rotation_session_cmds(
     cmds: list[str] = [
         f"open {qvol} name {vol_name} ",
         "set bgColor white ",
-        "volume center #1",
         f"volume color {vc} ",
         *_CHIMERAX_VOLUME_DISPLAY_POLISH,
     ]
     matrix_log: str | None = None
-    if view_matrix_camera:
-        cmds.append(f"view matrix camera {view_matrix_camera} ")
-    else:
-        cmds.append("view #1 orient ")
-        for axis, degrees in normalize_chimerax_view_turns(view_turns):
-            cmds.append(f"turn {axis} {degrees} ")
+    cmds += _chimerax_view_cmds(view_matrix_camera, view_turns)
     for i, (png, rot, frame_color) in enumerate(frame_pngs):
         if frame_color:
             cmds.append(f"volume color {chimerax_volume_color_spec(frame_color)} ")
@@ -966,7 +1255,6 @@ def chimerax_rotation_session_cmds(
             if matrix_log:
                 cmds.append(f"log save {shlex.quote(matrix_log)} ")
         cmds.append(f"turn y {float(rot)} ")
-        cmds.append("volume center #1")
         qpng = shlex.quote(png)
         cmds.append(f"save {qpng} width {dpi * 5} height {dpi * 5} ")
     cmds.append("exit")
@@ -1001,17 +1289,11 @@ def chimerax_multi_volume_rotation_session_cmds(
         cmds.extend(
             [
                 f"open {qvol} name {vol.vol_name} ",
-                "volume center #1",
                 f"volume color {vc} ",
                 *_CHIMERAX_VOLUME_DISPLAY_POLISH,
-                "view #1 orient ",
+                *_chimerax_view_cmds(vol.view_matrix_camera, vol.view_turns),
             ]
         )
-        if vol.view_matrix_camera:
-            cmds.append(f"view matrix camera {vol.view_matrix_camera} ")
-        else:
-            for axis, degrees in normalize_chimerax_view_turns(vol.view_turns):
-                cmds.append(f"turn {axis} {degrees} ")
         for fi, (png, rot, frame_color) in enumerate(vol.frame_pngs):
             if frame_color:
                 cmds.append(f"volume color {chimerax_volume_color_spec(frame_color)} ")
@@ -1020,7 +1302,6 @@ def chimerax_multi_volume_rotation_session_cmds(
                 cmds.append("view matrix ")
                 cmds.append(f"log save {shlex.quote(matrix_log)} ")
             cmds.append(f"turn y {float(rot)} ")
-            cmds.append("volume center #1")
             qpng = shlex.quote(png)
             cmds.append(f"save {qpng} width {dpi * 5} height {dpi * 5} ")
         if vi < len(volumes) - 1:
@@ -1126,8 +1407,9 @@ def render_rotating_gif_single_session(
             view_matrix_camera=view_matrix_camera,
             report_view_matrix=report_view_matrix,
         )
-        out, err = run_chimerax_cmds(cmds)
         paths = [p for p, _, _ in frame_pngs]
+        out, err = run_chimerax_cmds(cmds, images=paths)
+        nothing_shown = _frame_of_one_colour(paths[0])
         _retrim_rotation_pngs(
             paths,
             dpi,
@@ -1140,7 +1422,11 @@ def render_rotating_gif_single_session(
             else None
         )
         _assemble_rotation_pngs_to_gif(
-            paths, out_gif, gif_frames, gif_duration_s=loop_duration_s
+            paths,
+            out_gif,
+            gif_frames,
+            gif_duration_s=loop_duration_s,
+            nothing_shown=nothing_shown,
         )
         return view_matrix
     finally:
@@ -1258,15 +1544,19 @@ def render_multi_volume_rotate_session(
                 )
             )
         cmds, matrix_log = chimerax_multi_volume_rotation_session_cmds(volumes, dpi)
-        out, err = run_chimerax_cmds(cmds)
+        all_pngs = [png for _, _, fps in plans for png, _, _ in fps]
+        out, err = run_chimerax_cmds(cmds, images=all_pngs)
         if matrix_log:
             view_matrix = _extract_chimerax_view_matrix_text(out, err, matrix_log)
-        all_pngs = [png for _, _, fps in plans for png, _, _ in fps]
+
+        nothing_shown = [_frame_of_one_colour(fps[0][0]) for _, _, fps in plans]
         _retrim_rotation_pngs(all_pngs, dpi, landscape=True)
         results: list[tuple[int, str | None]] = []
         for i, (vol_key, out_gif, frame_pngs) in enumerate(plans):
             paths = [p for p, _, _ in frame_pngs]
-            _assemble_rotation_pngs_to_gif(paths, out_gif, gif_frames)
+            _assemble_rotation_pngs_to_gif(
+                paths, out_gif, gif_frames, nothing_shown=nothing_shown[i]
+            )
             vm_out: str | None = None
             if volumes[i].report_view_matrix and view_matrix:
                 vm_out = view_matrix
@@ -1313,8 +1603,9 @@ def render_landscape_rotate_gifs(
                 try:
                     from joblib import Parallel, delayed
 
+                    task = delayed(_carrying_chimerax_environ(_render_group))
                     batch_results = Parallel(n_jobs=len(groups))(
-                        delayed(_render_group)(g) for g in groups
+                        task(g) for g in groups
                     )
                 except ImportError:
                     batch_results = [_render_group(g) for g in groups]
@@ -1328,7 +1619,9 @@ def render_landscape_rotate_gifs(
         try:
             from joblib import Parallel, delayed
 
-            return Parallel(n_jobs=n_jobs)(delayed(_one)(s) for s in specs)
+            task = delayed(_carrying_chimerax_environ(_one))
+
+            return Parallel(n_jobs=n_jobs)(task(s) for s in specs)
         except ImportError:
             return [_one(s) for s in specs]
     return []
@@ -1379,7 +1672,7 @@ def render_landscape_cycle_static_views(
     """Render cycle-mode static PNGs in parallel (one ChimeraX process per volume).
 
     Every volume uses the batch view direction (shared ``view_turns`` or pinned
-    camera matrix) and then ``view #1 pad`` so the map fits the image. Zoom is
+    camera matrix) and then ``view pad`` so the map fits the image. Zoom is
     per volume so no frame is clipped when map sizes differ across the cycle.
     """
     views = list(views)
@@ -1414,9 +1707,8 @@ def render_landscape_cycle_static_views(
         try:
             from joblib import Parallel, delayed
 
-            pairs = Parallel(n_jobs=n_jobs)(
-                delayed(_one)(i, v) for i, v in enumerate(views)
-            )
+            task = delayed(_carrying_chimerax_environ(_one))
+            pairs = Parallel(n_jobs=n_jobs)(task(i, v) for i, v in enumerate(views))
         except ImportError:
             pairs = [_one(i, v) for i, v in enumerate(views)]
     pairs.sort(key=lambda x: x[0])

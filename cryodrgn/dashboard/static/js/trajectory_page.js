@@ -129,6 +129,8 @@
       || (typeof window.cryoIsErrorMessage === "function" && window.cryoIsErrorMessage(s));
     el.textContent = isErr ? s : "";
     el.hidden = !isErr;
+    // The warning of white frames still shown comes back.
+    if (!isErr) refreshChimeraxWarning();
   }
   var trajVolColumn = document.getElementById("traj-vol-column");
   var trajModeDirectRadio = document.getElementById("traj-mode-direct");
@@ -2787,6 +2789,7 @@
           updateGenerateVolumesButtonLabel();
           clearVolumeViewerJobStatus();
           updateGenerateVolumesButtonLabel();
+          refreshChimeraxWarning();
         },
         onRenderError: function(res) {
           clearPendingCombinedRenderAfterDecode();
@@ -7857,6 +7860,92 @@
     chimeraxRedrawFailureText = null;
   }
 
+  // The server's mark in a ChimeraX image (a PNG's text) whose volume shows nothing at
+  // the contour level: ChimeraX drew its frame white.
+  var CHIMERAX_NOTHING_SHOWN = "cryodrgn: the volume shows nothing at this contour level";
+
+  function chimeraxImageShowsNothing(src) {
+    if (!src) return false;
+    var b64 = String(src);
+    if (b64.slice(0, 5) === "data:") b64 = b64.slice(b64.indexOf(",") + 1);
+    try {
+      return atob(b64).indexOf(CHIMERAX_NOTHING_SHOWN) !== -1;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  // What chimeraxImageShowsNothing found, for the images shown last only: the viewer
+  // asks again at each step of its slider.
+  var chimeraxNothingShownSeen = new Map();
+
+  function listedNames(names) {
+    if (names.length < 2) return names.join("");
+    return names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
+  }
+
+  /**
+   * What the error line says of the white ChimeraX frames at the slider's ready ticks:
+   * by the labels the ticks show ("PC1 vol2"), else by place ("Volume 3").
+   */
+  function chimeraxWhiteFramesWarning(images) {
+    var labels = trajVolDisplay._volumeNavLabels();
+    var seen = new Map();
+    var names = [];
+    (images || []).forEach(function(img, i) {
+      if (!img) return;
+      var white = chimeraxNothingShownSeen.has(img)
+        ? chimeraxNothingShownSeen.get(img)
+        : chimeraxImageShowsNothing(img);
+      seen.set(img, white);
+      if (!white || !trajVolDisplay._slotTickReadyAt(i)) return;
+      names.push(String(labels[i] || i + 1).replace(/\s+/g, " ").trim());
+    });
+    chimeraxNothingShownSeen = seen;
+    if (!names.length) return "";
+    var places = names.every(function(name) { return /^\d+$/.test(name); });
+    var listed = places
+      ? (names.length === 1 ? "Volume " : "Volumes ") + listedNames(names)
+      : listedNames(names.map(function(name) {
+        return /^\d+$/.test(name) ? "volume " + name : name;
+      }));
+    listed = listed.charAt(0).toUpperCase() + listed.slice(1);
+    return names.length === 1
+      ? listed + " shows nothing at this contour level: its frame is white."
+      : listed + " show nothing at this contour level: their frames are white.";
+  }
+
+  // The text node of the error line that holds the warning of the white frames shown.
+  var chimeraxWarningText = null;
+
+  /**
+   * The error line names the ChimeraX frames shown that are white (volumes that show
+   * nothing at the contour level), as the slider's ticks name them: each time the
+   * viewer shows its frames (a drawing, a reorder of the path, a step of the slider), at
+   * a change of viewer, and after a message that reports no failure (it clears the line).
+   * The warning takes the place of no other message, a failure among them, and goes when
+   * no frame shown is white.
+   */
+  function refreshChimeraxWarning() {
+    var el = document.getElementById("traj-error-status");
+    if (!el || !trajVolDisplay) return;
+    var ours = !!chimeraxWarningText && el.firstChild === chimeraxWarningText;
+    var words = currentVolumeRenderBackend() === "chimerax"
+      ? chimeraxWhiteFramesWarning(trajVolDisplay.chimeraxImages)
+      : "";
+    if (words && ours && el.textContent === words) return;
+    if (words && (ours || el.hidden || !el.textContent)) {
+      showTrajError(words, true);
+      chimeraxWarningText = el.firstChild;
+      return;
+    }
+    if (ours) {
+      el.textContent = "";
+      el.hidden = true;
+    }
+    chimeraxWarningText = null;
+  }
+
   /**
    * A ChimeraX redraw that failed: the viewer shows again the images the redraw took off
    * it, as they were shown (whatever the session holds by now); its badge goes, the
@@ -7987,6 +8076,7 @@
         } else {
           setTrajStatus("ChimeraX returned no displayable images.", false);
         }
+        refreshChimeraxWarning();
       })
       .catch(function(err) {
         if (myRedraw !== cacheRedrawSeq) return;
@@ -9947,6 +10037,7 @@
         setManualInterpolatedTrajectoryStatus({ chimeraxReady: shown });
       }
       updateGenerateVolumesButtonLabel();
+      refreshChimeraxWarning();
 
       notifyPipelineComplete({
         images: imgs.slice(),
@@ -10599,6 +10690,7 @@
     syncTrajVolumeColorCovariateControl();
     if (backend !== "chimerax") {
       trajVolDisplay.setChimeraxRendering(false);
+      refreshChimeraxWarning();
     }
     if ((backend === "vtk" || backend === "chimerax") && !canUseVtkOrChimeraxBackend()) {
       ensureSliceBackendWhenVolumesMissing();
@@ -10666,6 +10758,7 @@
         trajVolDisplay.setChimeraxRendering(false);
       }
       applyVolumePayloadDisplay(cxPayload, "chimerax");
+      refreshChimeraxWarning();
       syncTrajChimeraxViewControls();
       syncGenerateVolumesButtonVisibility();
       return;
@@ -10946,6 +11039,9 @@
     },
     onChimeraxIsoChange: function(level) {
       requestTrajChimeraxViewRerender("Updating ChimeraX isosurface…");
+    },
+    onChimeraxShown: function() {
+      refreshChimeraxWarning();
     },
     onResetViewClick: resetTrajectoryVolumeView,
     canResetView: trajectoryResetViewEnabled
@@ -23786,6 +23882,7 @@
       }
       syncManualVolumeScatterHighlight();
       syncTrajGlyphOverlay();
+      refreshChimeraxWarning();
       return;
     }
     var vols = ensureSparseSlotArray(payload.volumes || [], n);
@@ -23809,6 +23906,7 @@
     }
     syncManualVolumeScatterHighlight();
     syncTrajGlyphOverlay();
+    refreshChimeraxWarning();
   }
 
   function buildVolumeColumn(n) {

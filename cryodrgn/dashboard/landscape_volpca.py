@@ -35,6 +35,7 @@ from cryodrgn.dashboard.chimerax_animation import (
     chimerax_volume_color_spec,
     format_chimerax_view_matrix_display,
     render_landscape_cycle_static_views,
+    shows_nothing,
 )
 from cryodrgn.dashboard.particle_explorer import montage_cell_label
 from cryodrgn.dashboard.palette_config import normalize_continuous_palette
@@ -1302,6 +1303,9 @@ def generate_landscape_volume_animations(
                     "path": out_gif,
                     "label": label_for_vol[int(v)],
                     "preview_overlay": _rotate_each_preview_overlay(int(v)),
+                    "nothing_shown": (
+                        [label_for_vol[int(v)]] if shows_nothing(out_gif) else []
+                    ),
                 }
             )
 
@@ -1353,6 +1357,9 @@ def generate_landscape_volume_animations(
                 )
         png_sequence = [png_by_vol[int(v)] for v in cyc_vols]
         tmp_cycle_pngs = [v.out_png for v in cycle_views]
+        white = [
+            label_for_vol[int(v)] for v in cyc_vols if shows_nothing(png_by_vol[int(v)])
+        ]
 
         if len(cyc_vols) == 1:
             v0 = cyc_vols[0]
@@ -1375,6 +1382,7 @@ def generate_landscape_volume_animations(
                         "badge_background": _label_hex(int(v0)),
                         **_cov_preview_fields(int(v0)),
                     },
+                    "nothing_shown": white,
                 }
             )
         else:
@@ -1425,6 +1433,7 @@ def generate_landscape_volume_animations(
                     "path": out_gif,
                     "label": ", ".join(label_for_vol[int(v)] for v in cyc_vols),
                     "preview_overlay": cyc_preview,
+                    "nothing_shown": white,
                 }
             )
         for tpath in tmp_cycle_pngs:

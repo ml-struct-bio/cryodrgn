@@ -1160,6 +1160,8 @@
       var doneMsg = !isNaN(ds)
         ? ("Finished animating in " + Math.round(ds) + " s.")
         : "Finished animating.";
+      // Volumes that show nothing at the contour level: their frames are white.
+      if (j.warning) doneMsg += " " + j.warning;
       setAnimateStatus(doneMsg, false, false);
       if (!j.items || !j.items.length) {
         syncPreviewRegion();

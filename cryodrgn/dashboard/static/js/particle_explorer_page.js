@@ -2294,18 +2294,23 @@
     loadAllImagesInChunks();
   });
 
-  function postVolumeStatic() {
+  // ``key``: the grid asked for. A reply for a grid the user has left by then is not
+  // shown, nor said anything of.
+  function postVolumeStatic(key) {
     return fetch(pageCfg.urls.apiExplorerVolumeMedia, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         rows: lastMontageRows.slice(),
+        // The cells' labels, by which the reply names a volume that shows nothing.
+        labels: labels.slice(0, lastMontageRows.length),
         mode: "static",
         chimerax_cpus: EXPLORER_CHIMERAX_CPUS,
       }),
     })
       .then(jsonReply)
       .then(function(res) {
+        if (montageRowsOrderKey() !== key) return null;
         if (!res.ok) {
           if (res.j.need_chimerax) {
             window.alert(res.j.error || "Set CHIMERAX_PATH to your ChimeraX executable and try again.");
@@ -2328,6 +2333,7 @@
         volume_cache_id: cacheId,
         cell_index: cellIndex,
         rows: lastMontageRows.slice(),
+        labels: labels.slice(0, lastMontageRows.length),
         chimerax_cpus: EXPLORER_CHIMERAX_CPUS,
       }),
     })
@@ -2346,6 +2352,16 @@
       });
   }
 
+  /** The words of the replies' warnings, in one sentence for the cells ``names``. */
+  function nothingShownWarning(names) {
+    if (!names.length) return "";
+    if (names.length === 1) {
+      return "Volume " + names[0] + " shows nothing at this contour level: its frame is white.";
+    }
+    return "Volumes " + names.slice(0, -1).join(", ") + " and " + names[names.length - 1]
+      + " show nothing at this contour level: their frames are white.";
+  }
+
   function runVolumeAnimateSequential() {
     var key = montageRowsOrderKey();
     if (!volumeCacheId || !lastMontageRows.length || volumeStaticKey !== key) return;
@@ -2361,11 +2377,13 @@
     montageDisplayMode = "volumes";
     showVolumesInMontage();
     var i = 0;
+    // The cells whose GIFs the replies say are white: their volumes show nothing.
+    var white = [];
     function step() {
       if (myGen !== volumeAnimateGeneration) return;
       if (i >= n) {
         volumeGifsKey = key;
-        setVolumeStatus("", false);
+        setVolumeStatus(nothingShownWarning(white), false);
         syncVolumeExploreButtons();
         return;
       }
@@ -2380,6 +2398,7 @@
           }
           var url = "data:image/gif;base64," + j.image;
           volumeGifDataUrls[cellIndex] = url;
+          if (j.warning) white.push(labels[cellIndex]);
           var showP;
           if (cellIndex === 0) {
             showP = startMontageGifLeader(cellIndex, url, myGen);
@@ -2425,7 +2444,7 @@
       btnVolumeGenerate.disabled = true;
       if (btnVolumeAnimate) btnVolumeAnimate.disabled = true;
       setVolumeStatus("Decoding volumes and rendering (ChimeraX)…", true);
-      postVolumeStatic()
+      postVolumeStatic(key)
         .then(function(j) {
           if (!j || !j.images || !j.volume_cache_id) {
             syncVolumeExploreButtons();
@@ -2437,10 +2456,11 @@
           volumeGifsKey = null;
           volumeCacheId = j.volume_cache_id;
           showVolumesInMontage();
-          setVolumeStatus("", false);
+          // Volumes that show nothing at the contour level: their frames are white.
+          setVolumeStatus(j.warning || "", false);
         })
         .catch(function() {
-          setVolumeStatus("Request failed.", false);
+          if (montageRowsOrderKey() === key) setVolumeStatus("Request failed.", false);
         })
         .then(function() { syncVolumeExploreButtons(); });
     });

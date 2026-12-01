@@ -24,8 +24,10 @@ from cryodrgn.dashboard.chimerax_animation import (
     LandscapeStaticView,
     chimerax_iso_response_fields,
     normalize_chimerax_view_turns,
+    nothing_shown_warning,
     render_landscape_cycle_static_views,
     resolve_chimerax_volume_level,
+    shows_nothing,
 )
 from cryodrgn.dashboard.particle_explorer import (
     DEFAULT_CHIMERAX_PARALLEL,
@@ -859,20 +861,6 @@ def analyze_volumes_batch_payload(
     return {"ok": True, "volumes": volumes, "target_d": int(target_d)}
 
 
-def _png_is_mostly_blank(path: str, *, min_std: float = 0.5) -> bool:
-    """True when a PNG is essentially uniform (failed/off-screen ChimeraX render)."""
-    try:
-        from PIL import Image
-
-        with Image.open(path) as im:
-            gray = np.asarray(im.convert("L"), dtype=np.float32)
-        if gray.size == 0:
-            return True
-        return float(gray.std()) < min_std
-    except Exception:
-        return True
-
-
 def parse_iso_level_from_request(data: dict) -> float | None:
     """Parse optional ``iso_level`` (map data units) from dashboard JSON."""
     if data.get("iso_level") is None:
@@ -915,7 +903,9 @@ def analyze_volumes_chimerax_batch_payload(
     """Render ChimeraX PNGs from pre-generated analyze ``.mrc`` files (no GPU decode).
 
     Every volume is drawn at one contour level: ``volume_level``, or, when it is
-    ``None``, the level suggested for the first volume, which the reply brings.
+    ``None``, the level suggested for the first volume, which the reply brings. A
+    volume that shows nothing at that level keeps its white frame, and the reply's
+    ``warning`` names it.
     """
     catalog = discover_analyze_volume_catalog(exp)
     by_id = {entry["id"]: entry for entry in catalog}
@@ -949,66 +939,60 @@ def analyze_volumes_chimerax_batch_payload(
         while len(colors) < len(entries):
             colors.append(None)
         colors = colors[: len(entries)]
-    attempts: list[tuple[str | None, list[tuple[str, float]] | None]] = []
-    if view_turns:
-        attempts.append((None, list(view_turns)))
-    elif view_matrix_camera:
-        attempts.append((view_matrix_camera, None))
-        attempts.append((None, None))
-    else:
-        attempts.append((None, None))
-    last_blank_err = (
-        "ChimeraX produced blank volume images. "
-        "Check CHIMERAX_PATH and that analyze .mrc files are valid."
-    )
-    for attempt_idx, (attempt_vm, attempt_turns) in enumerate(attempts):
-        view_matrix_text: str | None = None
-        with tempfile.TemporaryDirectory(
-            prefix="cryodrgn_analyze_cx_png_", dir=session_root()
-        ) as png_dir:
-            views = [
-                LandscapeStaticView(
-                    mrc_path=entry["path"],
-                    out_png=os.path.join(png_dir, f"cell_{i}.png"),
-                    volume_level=level,
-                    volume_color=(colors[i] if colors is not None else None),
-                    view_turns=attempt_turns,
-                    view_matrix_camera=attempt_vm,
-                    report_view_matrix=(i == 0),
-                )
-                for i, entry in enumerate(entries)
-            ]
-            paths, view_matrix_text = render_landscape_cycle_static_views(
-                views, chimerax_cpus=cc
+
+    # Turns from the standard view, or the page's camera. Each volume is then fitted in
+    # its frame (``view pad``), so that the camera cannot miss it.
+    turns = list(view_turns) if view_turns else None
+    camera = None if turns else view_matrix_camera
+    with tempfile.TemporaryDirectory(
+        prefix="cryodrgn_analyze_cx_png_", dir=session_root()
+    ) as png_dir:
+        views = [
+            LandscapeStaticView(
+                mrc_path=entry["path"],
+                out_png=os.path.join(png_dir, f"cell_{i}.png"),
+                volume_level=level,
+                volume_color=(colors[i] if colors is not None else None),
+                view_turns=turns,
+                view_matrix_camera=camera,
+                report_view_matrix=(i == 0),
             )
-            images: list[str] = []
-            blank_count = 0
-            for pth in paths:
-                if _png_is_mostly_blank(pth):
-                    blank_count += 1
-                with open(pth, "rb") as fh:
-                    images.append(base64.standard_b64encode(fh.read()).decode("ascii"))
-            if blank_count == len(paths):
-                if attempt_idx + 1 < len(attempts):
-                    continue
-                raise ValueError(last_blank_err)
-        out: dict = {
-            "ok": True,
-            "images": images,
-            "ids": [str(v) for v in vol_ids],
-        }
-        out.update(
-            iso_fields
-            or chimerax_iso_response_fields(entries[0]["path"], iso_level=volume_level)
+            for i, entry in enumerate(entries)
+        ]
+        paths, view_matrix_text = render_landscape_cycle_static_views(
+            views, chimerax_cpus=cc
         )
-        if view_matrix_text:
-            out["view_matrix"] = view_matrix_text
-        if attempt_turns:
-            out["view_turns"] = [
-                {"axis": axis, "degrees": degrees} for axis, degrees in attempt_turns
-            ]
-        return out
-    raise ValueError(last_blank_err)
+        pngs: list[bytes] = []
+        for pth in paths:
+            with open(pth, "rb") as fh:
+                pngs.append(fh.read())
+
+    out: dict = {
+        "ok": True,
+        "images": [base64.standard_b64encode(b).decode("ascii") for b in pngs],
+        "ids": [str(v) for v in vol_ids],
+    }
+    white = [
+        entry["title"]
+        for entry, png in zip(entries, pngs, strict=True)
+        if shows_nothing(png)
+    ]
+    if white:
+        out["warning"] = nothing_shown_warning(white, noun=None)
+
+    out.update(
+        iso_fields
+        or chimerax_iso_response_fields(entries[0]["path"], iso_level=volume_level)
+    )
+    if view_matrix_text:
+        out["view_matrix"] = view_matrix_text
+
+    if turns:
+        out["view_turns"] = [
+            {"axis": axis, "degrees": degrees} for axis, degrees in turns
+        ]
+
+    return out
 
 
 def _catalog_mrc_path(entry: dict) -> str | None:

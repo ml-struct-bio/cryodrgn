@@ -1075,7 +1075,9 @@ def _pipelined_decode_and_chimerax_pngs(
                 framing_ready.set()
                 raise
             cam = None
-            if vm:
+            # A first volume that shows nothing leaves ChimeraX's camera where it was,
+            # perhaps never fitted to a map: then each volume is oriented on its own.
+            if vm and not cx.shows_nothing(out_png):
                 try:
                     cam = chimerax_view_matrix_camera_arg(vm)
                 except ValueError:

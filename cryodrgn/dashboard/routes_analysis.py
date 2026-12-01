@@ -35,6 +35,8 @@ from cryodrgn.dashboard.chimerax_animation import (
     chimerax_iso_response_fields,
     chimerax_view_matrix_camera_arg,
     format_chimerax_view_matrix_display,
+    nothing_shown_warning,
+    shows_nothing,
 )
 from cryodrgn.dashboard.particle_explorer import (
     DEFAULT_CHIMERAX_PARALLEL,
@@ -813,6 +815,18 @@ def api_trajectory_volumes():
             # results back onto the full slider index space.
             if slot_indices and len(slot_indices) == len(blobs):
                 payload["slot_indices"] = [int(i) for i in slot_indices]
+
+            # By its place on the decoded path. The trajectory creator names white
+            # frames by the slots it shows them in, which a reorder changes.
+            slots = payload.get("slot_indices") or range(len(blobs))
+            white = [
+                slot + 1
+                for slot, png in zip(slots, blobs, strict=True)
+                if shows_nothing(png)
+            ]
+            if white:
+                payload["warning"] = nothing_shown_warning(white)
+
             mrc_path = primary_mrc_path_from_volume_cache(cache_token)
             if mrc_path:
                 payload.update(
@@ -947,6 +961,14 @@ def api_trajectory_volumes():
                 ]
             payload["volume_cache_id"] = cache_token
             payload["render_backend"] = "chimerax"
+            white = [
+                int(slot) + 1
+                for slot, png in zip(decode_slot_indices, blobs, strict=True)
+                if shows_nothing(png)
+            ]
+            if white:
+                payload["warning"] = nothing_shown_warning(white)
+
             mrc_path = primary_mrc_path_from_volume_cache(cache_token)
             if mrc_path:
                 payload.update(
@@ -1174,7 +1196,7 @@ def api_landscape_volpca_generate_animations():
 
     try:
         t0 = time.perf_counter()
-        token, _files, rendered_vol_indices = generate_landscape_volume_animations(
+        token, files, rendered_vol_indices = generate_landscape_volume_animations(
             landscape_dir,
             vol_indices,
             exp=e,
@@ -1195,6 +1217,8 @@ def api_landscape_volpca_generate_animations():
             None,
         )
         elapsed_s = time.perf_counter() - t0
+        white = [label for f in files for label in f.get("nothing_shown", ())]
+        warning = {"warning": nothing_shown_warning(white)} if white else {}
         return jsonify(
             ok=True,
             token=token,
@@ -1204,6 +1228,7 @@ def api_landscape_volpca_generate_animations():
             rendered_vol_indices=rendered_vol_indices,
             batch_mode=mode,
             view_matrix=view_matrix,
+            **warning,
         )
     except ChimeraxUnavailableError as err:
         return jsonify(error=str(err), need_chimerax=True), 503

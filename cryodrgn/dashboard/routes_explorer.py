@@ -56,6 +56,7 @@ from cryodrgn.dashboard.particle_explorer import (
     explorer_rotation_gif_frames,
     explorer_volumes_eligible,
     generate_montage_volume_pngs,
+    montage_cell_label,
     volume_cell_gif_from_cache,
 )
 from cryodrgn.dashboard.plots import (
@@ -82,6 +83,8 @@ from cryodrgn.dashboard.preload import (
 from cryodrgn.dashboard.chimerax_animation import (
     ChimeraxUnavailableError,
     chimerax_view_matrix_camera_arg,
+    nothing_shown_warning,
+    shows_nothing,
 )
 from cryodrgn.dashboard.volume_slice_viewer import (
     analyze_volume_by_id_payload,
@@ -479,6 +482,19 @@ def volume_viewer_page():
     return _redirect("trajectory_creator_page")
 
 
+def _cell_names(data: dict, n: int) -> list[str]:
+    """The page's labels of the grid's ``n`` cells (``labels``, in the order of its
+    rows), else the montage's: past 26 cells the page labels a cell by its row letter
+    and column number.
+    """
+    raw = data.get("labels")
+    if isinstance(raw, list) and len(raw) == n:
+        if all(isinstance(label, str) and label for label in raw):
+            return list(raw)
+
+    return [montage_cell_label(i) for i in range(n)]
+
+
 def api_explorer_volume_media():
     """Decode montage cells to PNG or per-cell rotating GIF (ChimeraX).
 
@@ -503,12 +519,16 @@ def api_explorer_volume_media():
             cc = int(data.get("chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL))
             blobs, cache_token = generate_montage_volume_pngs(e, rows, chimerax_cpus=cc)
             b64s = [base64.standard_b64encode(b).decode("ascii") for b in blobs]
+            names = _cell_names(data, len(rows))
+            white = [names[i] for i, png in enumerate(blobs) if shows_nothing(png)]
+            warning = {"warning": nothing_shown_warning(white)} if white else {}
             return jsonify(
                 ok=True,
                 format="png",
                 images=b64s,
                 rows=rows,
                 volume_cache_id=cache_token,
+                **warning,
             )
         if mode in ("animate", "gif"):
             cache_id = data.get("volume_cache_id")
@@ -542,12 +562,17 @@ def api_explorer_volume_media():
                 chimerax_cpus=cc,
             )
             b64_one = base64.standard_b64encode(gif_bytes).decode("ascii")
+            names = _cell_names(data, len(rows))
+            name = names[cell_index] if 0 <= cell_index < len(names) else None
+            white = [name] if name and shows_nothing(gif_bytes) else []
+            warning = {"warning": nothing_shown_warning(white)} if white else {}
             return jsonify(
                 ok=True,
                 format="gif",
                 image=b64_one,
                 cell_index=cell_index,
                 rows=rows,
+                **warning,
             )
         return jsonify(error='mode must be "static" or "animate".'), 400
     except ChimeraxUnavailableError as err:

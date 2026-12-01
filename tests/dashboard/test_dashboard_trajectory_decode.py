@@ -1091,28 +1091,6 @@ class TestVolumeRoutes:
             "default_slice_z": 4,
         }
 
-    def test_blank_chimerax_images_are_an_error(
-        self, flask_client_volumes_eligible, monkeypatch
-    ):
-        """ChimeraX can return white images (a wrong display, a broken volume)."""
-        from PIL import Image
-
-        def blank(views, **kwargs):
-            for view in views:
-                Image.new("RGB", (32, 32), (255, 255, 255)).save(view.out_png)
-            return [view.out_png for view in views], None
-
-        monkeypatch.setattr(
-            "cryodrgn.dashboard.volume_slice_viewer.render_landscape_cycle_static_views",
-            blank,
-        )
-        reply = flask_client_volumes_eligible.post(
-            "/api/volume_viewer/analyze_volumes_chimerax_batch",
-            json={"ids": ["pc1:0", "pc1:1"]},
-        )
-        assert reply.status_code == 400
-        assert reply.get_json()["error"].startswith("ChimeraX produced blank volume")
-
     def test_the_3d_viewers_script_is_served(self, flask_client):
         """The VTK viewer is one vendored script, loaded when the viewer is first used."""
         reply = flask_client.get("/static/js/volume_raycast_vtk.bundle.js")

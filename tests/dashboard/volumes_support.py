@@ -1,7 +1,8 @@
 """What the two volume test files share: the run they serve, the stand-ins' readers, and
 the views and cameras ChimeraX was asked for.
 
-For ``test_dashboard_volumes.py`` and ``test_dashboard_volume_requests.py``.
+For ``test_dashboard_volumes.py`` and ``test_dashboard_volume_requests.py``, and
+``drgnai_run`` for ``gpu_suite.py`` too.
 """
 
 import os
@@ -19,6 +20,7 @@ from tests.dashboard.conftest import (
     _dashboard_write_minimal_landscape_full,
     _dashboard_write_minimal_landscape_volpca,
 )
+from tests.dashboard.stand_ins import nothing_shown_map
 
 
 ANALYZE = f"analyze.{DASHBOARD_ANALYZE_EPOCH}"
@@ -48,6 +50,94 @@ def linked_run(src: str, dst: str, *, own=(), without=()) -> str:
         else:
             shutil.copy2(there, here)
     return dst
+
+
+def drgnai_run(
+    src: str,
+    dst: str,
+    *,
+    params: dict,
+    norm: bool = True,
+    device: str = "cpu",
+    analyze_volumes: bool = False,
+    invert: bool = False,
+    apix: float | None = None,
+) -> str:
+    """The run ``src`` as a ``cryodrgn abinit`` (DRGN-AI) run at ``dst``: a DRGN-AI
+    decoder of random weights (``models_ai.HyperVolume(**params)``) in place of its
+    own, saved from ``device`` (a run trained on a GPU saves tensors of that GPU), and
+    the configuration that marks such a run (``data_norm_mean``).
+
+    ``norm`` keeps the run's ``dataset_args.norm``, which abinit does not write (and
+    which ``eval_vol`` reads before ``data_norm_*``, unlike the dashboard). With
+    ``analyze_volumes`` the volumes of the k-means folder are made again by the new
+    decoder, as analyze makes a DRGN-AI run's (``analysis_drgnai.VolumeGenerator``),
+    inverted with ``invert`` and at ``apix`` (by default the source volumes'): else they
+    are the source run's.
+    """
+    import torch
+    import yaml
+
+    from cryodrgn import models_ai
+    from cryodrgn.analysis_drgnai import VolumeGenerator
+    from cryodrgn.lattice import Lattice
+    from cryodrgn.mrcfile import parse_mrc
+
+    weights = f"weights.{DASHBOARD_ANALYZE_EPOCH}.pkl"
+    run = linked_run(src, dst, without=(weights, "config.yaml", ANALYZE))
+    kmeans = next(
+        n
+        for n in sorted(os.listdir(os.path.join(src, ANALYZE)))
+        if n.startswith("kmeans")
+    )
+    linked_run(
+        os.path.join(src, ANALYZE),
+        os.path.join(run, ANALYZE),
+        without=(kmeans,) if analyze_volumes else (),
+    )
+    torch.manual_seed(0)
+    decoder = models_ai.HyperVolume(**params).to(device).eval()
+    checkpoint = {
+        "hypervolume_params": params,
+        "hypervolume_state_dict": decoder.state_dict(),
+        "output_mask_radius": params["resolution"] // 2,
+    }
+    torch.save(checkpoint, os.path.join(run, weights))
+    with open(os.path.join(src, "config.yaml")) as fh:
+        configs = yaml.safe_load(fh)
+    configs.update(data_norm_mean=0.0, data_norm_std=2.0)
+
+    if not norm:
+        configs["dataset_args"].pop("norm", None)
+
+    with open(os.path.join(run, "config.yaml"), "w") as fh:
+        yaml.safe_dump(configs, fh)
+
+    if analyze_volumes:
+        there, here = os.path.join(src, ANALYZE, kmeans), os.path.join(
+            run, ANALYZE, kmeans
+        )
+        made = [n for n in os.listdir(there) if re.fullmatch(r"vol_\d+\.mrc", n)]
+        linked_run(there, here, without=made)
+
+        if apix is None:
+            apix = parse_mrc(os.path.join(there, sorted(made)[0]))[1].apix
+
+        generator = VolumeGenerator(
+            decoder,
+            Lattice(params["resolution"], extent=0.5, device=device),
+            params["z_dim"],
+            invert,
+            checkpoint["output_mask_radius"],
+            data_norm=(0.0, 2.0),
+            apix=apix,
+        )
+        with torch.no_grad():
+            generator.gen_volumes(
+                here, np.loadtxt(os.path.join(there, "z_values.txt"), ndmin=2)
+            )
+
+    return run
 
 
 def run_with_landscape(src: str, dst: str, *, full: bool = False) -> str:
@@ -130,6 +220,24 @@ def unreadable(path: str):
     try:
         with open(path, "wb"):
             pass
+        yield
+    finally:
+        os.replace(kept, path)
+
+
+@contextmanager
+def nothing_to_show(path: str):
+    """The map at ``path`` shows nothing for a while, at any contour level the dashboard
+    asks for (``nothing_shown_map``).
+    """
+    from cryodrgn.mrcfile import parse_mrc, write_mrc
+
+    data, header = parse_mrc(path)
+    empty = nothing_shown_map(np.asarray(data).shape)
+    kept = path + ".kept"
+    os.replace(path, kept)
+    try:
+        write_mrc(path, empty, header=header)
         yield
     finally:
         os.replace(kept, path)

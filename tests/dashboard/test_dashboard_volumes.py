@@ -28,7 +28,7 @@ import pytest
 from cryodrgn.dashboard import particle_explorer, routes_analysis
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
-from tests.dashboard.browser_support import RequestActivity
+from tests.dashboard.browser_support import HeldReplies, RequestActivity
 from tests.dashboard.interface_pages.explorer import ExplorerPage
 from tests.dashboard.interface_pages.trajectory import TrajectoryPage
 from tests.dashboard.stand_ins import (
@@ -49,6 +49,7 @@ from tests.dashboard.volumes_support import (
     camera_of,
     direction,
     latents,
+    nothing_to_show,
     rgb_hex,
     run_with_landscape,
     same_camera,
@@ -262,6 +263,18 @@ class TestVolumeLandscapeAnimations:
             if os.path.exists(saved):
                 os.remove(saved)
 
+        # A volume that shows nothing at its level: its frames are white, and the status
+        # names it.
+        with nothing_to_show(sketch_volume(run_folder, 2)):
+            _, _, state = self.animations(
+                page, lambda: page.click('[data-volsketch-view-axis="z"]')
+            )
+        frames = read_render_frames(state["previews"][0], empty=True)
+        assert [f is None for f in frames] == [False, True, False]
+        assert state["status"].endswith(
+            " s. Volume B shows nothing at this contour level: its frame is white."
+        )
+
         # A volume file that ChimeraX cannot read: its words, where the status was.
         browser_problems.allow(
             r"HTTP 500 POST /api/landscape_volpca/generate_animations"
@@ -333,6 +346,73 @@ class TestExplorerVolumePanel:
         again = explorer.state()["volumes"]
         assert (again["animate"]["enabled"], again["animate_hint"]) == (False, locked)
 
+    def test_a_volume_that_shows_nothing_is_named_under_the_grid(
+        self, browser_page, dashboard, run
+    ):
+        """The particle of the grid's second cell decodes to a map of zeros: its still
+        and its animation are white, and the line under the grid says so.
+        """
+        explorer = ExplorerPage(browser_page, dashboard["url"]).open()
+        explorer.build_cache(25)
+        explorer.set_grid_size(2)
+        explorer.open_volumes_panel()
+        indices = np.asarray(run.all_indices)
+        rows = [int(np.flatnonzero(indices == i)[0]) for i in explorer.grid_images()]
+        dashboard["gpu"].empty = {rows[1]}
+        try:
+            asked = explorer.generate_volumes()["asked"]
+            stills = list(explorer.grid_images().values())
+            said = explorer.state()["volumes"]["status"]
+            animated = explorer.animate_volumes(timeout_ms=90_000)
+            gifs = list(explorer.grid_images().values())
+            said_after = explorer.state()["volumes"]["status"]
+        finally:
+            dashboard["gpu"].empty = set()
+
+        white = [False, True, False, False]
+        warning = "Volume B shows nothing at this contour level: its frame is white."
+        frames = [read_render_frames(src, empty=True) for src in gifs]
+        assert [read_render(src, empty=True) is None for src in stills] == white
+        # The cells' labels go with the requests: the replies name the cells by them.
+        labels = ["A", "B", "C", "D"]
+        assert [asked["labels"]] + [a["asked"]["labels"] for a in animated] == [
+            labels
+        ] * 5
+        assert len(animated) == 4
+        assert all(src.startswith("data:image/gif") for src in gifs)
+        # A GIF keeps one of its frames that are all alike.
+        assert [len(f) == 32 for f in frames] == [not w for w in white]
+        assert [all(frame is None for frame in f) for f in frames] == white
+        assert (said, said_after) == (warning, warning)
+
+    def test_a_reply_for_a_grid_left_says_nothing_under_the_next(
+        self, browser_page, dashboard, run
+    ):
+        """Generate volumes, then another grid before the reply has come: the line
+        under the new grid names no volume of the grid left.
+        """
+        explorer = ExplorerPage(browser_page, dashboard["url"]).open()
+        explorer.build_cache(25)
+        explorer.set_grid_size(2)
+        explorer.open_volumes_panel()
+        indices = np.asarray(run.all_indices)
+        rows = [int(np.flatnonzero(indices == i)[0]) for i in explorer.grid_images()]
+        dashboard["gpu"].empty = {rows[1]}
+        try:
+            with HeldReplies(browser_page, "**/api/explorer_volume_media") as held:
+                explorer.click("#btn-volume-generate")
+                held.wait_for(1)
+                explorer.set_grid_size(1)
+                with browser_page.expect_response(lambda r: "volume_media" in r.url):
+                    held.release()
+
+            explorer.settle(500)
+            said = explorer.state()["volumes"]["status"]
+        finally:
+            dashboard["gpu"].empty = set()
+
+        assert "nothing at this contour level" not in said, said
+
 
 _TRAJECTORY_JS = """() => {
   var $ = function (id) { return document.getElementById(id); };
@@ -342,6 +422,9 @@ _TRAJECTORY_JS = """() => {
   var one_line = function (el) { return el.textContent.replace(/\\s+/g, ' ').trim(); };
   return {
     slots: document.querySelectorAll('.cryo-vslice-volume-slider-tick').length,
+    ticks: Array.from(document.querySelectorAll(
+      '.cryo-vslice-volume-slider-tick .cryo-vslice-volume-slider-tick-label'))
+      .map(one_line),
     decode_button: one_line(decode),
     can_decode: !decode.disabled,
     progress: overlay && !overlay.hidden ? one_line(overlay) : '',
@@ -381,9 +464,20 @@ def at_rest(page) -> dict:
     return page.evaluate(_TRAJECTORY_JS)
 
 
-def slot_images(page) -> list:
+def white_frame_warning(state: dict, slot: int) -> str:
+    """The trajectory creator's warning of one white frame, at ``slot``: named as the
+    slider's tick names it ("PC1 vol2"; a tick that shows only a number, by place).
+    """
+    tick = state["ticks"][slot]
+    name = f"Volume {tick}" if tick.isdigit() else tick[:1].upper() + tick[1:]
+
+    return f"{name} shows nothing at this contour level: its frame is white."
+
+
+def slot_images(page, *, empty: bool = False) -> list:
     """Step through the volume slider with the arrow keys: what ChimeraX drew for each
-    position, as the user sees it there."""
+    position, as the user sees it there (``None`` for a white frame, with ``empty``).
+    """
     slots = page.evaluate(_TRAJECTORY_JS)["slots"]
     page.focus("#traj-vol-volume-slider")
     page.keyboard.press("Home")
@@ -391,9 +485,10 @@ def slot_images(page) -> list:
     for at in range(slots):
         if at:
             page.keyboard.press("ArrowRight")
-        renders.append(
-            read_render(page.wait_for_function(_SLOT_IMAGE_JS, arg=at).json_value())
-        )
+
+        src = page.wait_for_function(_SLOT_IMAGE_JS, arg=at).json_value()
+        renders.append(read_render(src, empty=empty))
+
     return renders
 
 
@@ -690,6 +785,73 @@ class TestTrajectoryCatalogVolumes:
         assert state["error"].startswith("ChimeraX exited with 70.")
         assert "MRC file is truncated." in state["error"]
 
+    def test_a_volume_that_shows_nothing_is_named_in_the_error_line(
+        self, trajectory_page, run_folder
+    ):
+        """PC1·2 shows nothing at the level: its frame is white, and the error line
+        names it as its tick does ("PC1 vol2"). A drawing in which every volume shows
+        takes the words away.
+        """
+        page = trajectory_page
+        rendered(page)
+        saved = os.path.join(run_folder, "z-path.txt")
+        with nothing_to_show(os.path.join(run_folder, ANALYZE, "pc1", "vol_002.mrc")):
+            page.click(TURN.format("y"))
+            state = at_rest(page)
+            images = slot_images(page, empty=True)
+            # A message that reports no failure clears the line: the warning comes back.
+            # ("Save z-path.txt to output folder", under the folded list of latent z.)
+            page.click("#traj-z-panel summary")
+            try:
+                answered(
+                    page,
+                    "/api/trajectory_save_zpath",
+                    lambda: page.click("#btn-save-zpath-workdir"),
+                )
+                after_saving = at_rest(page)
+            finally:
+                if os.path.exists(saved):
+                    os.remove(saved)
+
+        assert state["error"] == white_frame_warning(state, 1)
+        assert after_saving["error"] == state["error"]
+        assert [i is None for i in images] == [k == 1 for k in range(10)]
+        page.click(TURN.format("y"))
+        assert at_rest(page)["error"] == ""
+
+    def test_a_failure_stays_on_the_error_line_beside_a_white_frame(
+        self, trajectory_page, run_folder, browser_problems
+    ):
+        """PC1·2 shows nothing: the error line names it. A turn's second request then
+        fails: the line says why, and the frames given back, the white one among them,
+        do not put the warning in its place.
+        """
+        page = trajectory_page
+        browser_problems.allow(r"HTTP 500 POST " + CATALOG)
+        asked = []
+
+        def second_fails(route):
+            asked.append(route)
+            if len(asked) == 2:
+                route.fulfill(
+                    status=500,
+                    content_type="application/json",
+                    body='{"ok": false, "error": "ChimeraX crashed."}',
+                )
+            else:
+                route.continue_()
+
+        with nothing_to_show(os.path.join(run_folder, ANALYZE, "pc1", "vol_002.mrc")):
+            warned = rendered(page)
+            page.route("**" + CATALOG, second_fails)
+            page.click(TURN.format("x"))
+            failed = at_rest(page)
+            images = slot_images(page, empty=True)
+
+        said = white_frame_warning(warned, 1)
+        assert (warned["error"], failed["error"]) == (said, "ChimeraX crashed.")
+        assert len(asked) >= 2 and [i is None for i in images][1]
+
     @pytest.mark.parametrize(
         "press",
         [
@@ -875,6 +1037,36 @@ class TestTrajectoryDecodedPath:
                 os.path.join(out_dir, f"trajectory_volume_{n:03d}.mrc"), "rb"
             ) as b:
                 assert a.read() == b.read()
+
+    def test_a_decoded_volume_that_shows_nothing_is_named_where_it_is_shown(
+        self, trajectory_page, dashboard
+    ):
+        """The path's second particle decodes to a map that shows nothing: the error
+        line names it as its tick does, and after Reverse at its new place, before any
+        drawing.
+        """
+        page, gpu = trajectory_page, dashboard["gpu"]
+        rows = [52, 14, 0, 89]
+        typed_path(page, rows)
+        gpu.empty = {rows[1]}
+        try:
+            page.click("#btn-generate-volumes")
+            drawn = at_rest(page)
+            images = slot_images(page, empty=True)
+        finally:
+            gpu.empty = set()
+
+        page.click("#btn-reverse-traj")
+        reversed_ = at_rest(page)
+        images_reversed = slot_images(page, empty=True)
+        page.click(TURN.format("y"))
+        turned = at_rest(page)
+
+        assert [i is None for i in images] == [False, True, False, False]
+        assert [i is None for i in images_reversed] == [False, False, True, False]
+        assert drawn["error"] == white_frame_warning(drawn, 1)
+        assert reversed_["error"] == white_frame_warning(reversed_, 2)
+        assert turned["error"] == white_frame_warning(turned, 2)
 
     def test_the_first_drawing_is_at_one_level_the_one_the_slider_shows(
         self, trajectory_page

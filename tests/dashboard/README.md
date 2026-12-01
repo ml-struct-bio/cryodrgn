@@ -57,14 +57,18 @@ Within each file: journeys first, then server replies, then tables.
   and the scenario scripts of `tests/dashboard/js/`
 - `test_dashboard_volumes.py`: decoding volumes and drawing them with ChimeraX, end to end, on every page that does it
 - `test_dashboard_volume_requests.py`: what those pages ask the server for: replies, refusals, who may decode, starting
-  ChimeraX and its failures
+  ChimeraX, its failures and its time limit, and the warning of volumes that show nothing at their contour level
 - `test_dashboard_command_builder.py`: the command builder, in the dashboard and as the published site; the
   `cryodrgn dashboard` command line
 - `test_dashboard_figure_columns.py`: the compact figure format against the JSON one
 - `test_dashboard_controls.py`, `test_dashboard_browser_guard.py`: every control of every page is reachable; the guard
   below works
 - `gpu_suite.py`: not collected by CI; a script run by hand on a machine with one or more GPUs: the pages a GPU makes
-  available, decodes on one GPU, on two and on all of them, and the tests above that need WebGL, in Chromium on the GPU
+  available, decodes on one GPU, on two and on all of them (a DRGN-AI run's too), the 3-D viewer on real WebGL (a box
+  of 160 among it), GPU memory over decodes, and the tests above that need WebGL, in Chromium on the GPU; it prints
+  and keeps a report of the machine and of what the tests recorded
+- `gpu_suite_chimerax.py`: the GPU suite's tier of the real ChimeraX (Xvfb, `--offscreen`, each kind of command list,
+  the time limit), which the script adds where ChimeraX runs
 
 
 ## Shared pieces
@@ -87,7 +91,21 @@ Within each file: journeys first, then server replies, then tables.
   and ChimeraX code runs: for tests of that code. The stand-in GPU is one GPU; with `stand_in_gpu(run, gpus=2)` the
   dashboard shares each decode of several volumes out between joblib's worker processes, as on a machine with two GPUs,
   and `eval_vol` is replaced there too: the dashboard's decode of a share is wrapped in `decode_on_a_stand_in_gpu`,
-  which the workers import.
+  which the workers import. The fake ChimeraX fails as ChimeraX 1.9 does: with `--offscreen` its first failure ends it
+  with 70; in a window a failure ends only its own `--cmd`, it ends with 0, and its words are in its log only. It sets
+  contour levels as ChimeraX 1.9 does (the level it opens a map at; x SDs from zero), and of a volume that shows nothing
+  at its level, or that lies behind the camera, it draws an empty scene in the background colour (white, as the
+  dashboard sets it; `read_render(src, empty=True)` reads such a frame as `None`). `nothing_shown_map` shows nothing at
+  any level the dashboard asks for, in ChimeraX as here; with one stand-in GPU, the particle rows a test puts in
+  `StandInGPU.empty` decode to it. The fake turns the view about ChimeraX's "front center" unless told otherwise, and
+  takes what a volume shows to be three times as long along z as across, so that a turn about its front swings it out
+  of the picture. `FakeChimeraX.hanging()` makes its next starts wait until they are stopped (or end with 75 after a
+  cap); `left_running()` says what is still running. The stand-in `eval_vol` writes the pixel size, box and origin it
+  is given (`downsample`, `crop`) and marks the flip, inversion and low-pass filter it is asked for, which
+  `read_stand_in_volume(...)["options"]` reads back; the stand-in GPU decodes one of analyze's points to analyze's own
+  volume, from which the dashboard works out the options it follows. A file `HOLD_DECODES` in a run's folder holds its
+  decodes (of the GPUs the file names, or all), `FAIL_DECODES` makes them fail, in whichever process they run;
+  `joblib_worker_pids()` lists joblib's workers.
 - **`tests/dashboard/trajectory_support.py`**: asking the trajectory routes from a Flask test client (`ask`, `refused`,
   `path_for`, `only`, `ANCHORS`), for the two route files of the trajectory creator.
 - **`tests/dashboard/trajectory_page_support.py`**: what the five journey files of the trajectory creator share: the
@@ -97,7 +115,9 @@ Within each file: journeys first, then server replies, then tables.
   the fixture run as links, with an analyze folder of its own and a volume landscape of three sketch volumes), the
   routes they ask (`EXPLORER`, `CATALOG`, `TRAJECTORY`, `ANIMATIONS`), what a stand-in image shows (`shown`, `latents`),
   the views and cameras ChimeraX was asked for (`after_turns`, `camera_of`, `same_camera`, `same_direction`,
-  `turns_once_round`), `unreadable` (a volume file empty for a while) and `Brake` (holds the stand-in decode).
+  `turns_once_round`), `unreadable` (a volume file empty for a while), `nothing_to_show` (a map that shows nothing,
+  for a while), `Brake` (holds the stand-in decode) and `drgnai_run` (a run as `cryodrgn abinit` makes it, with a
+  decoder of random weights; the GPU suite's too).
 - **Fixtures** (`conftest.py`): `dashboard_workdir` (a small trained and analysed run, built on the CPU once per run and
   shared by its xdist workers), `dashboard_linked_run(src, dst)` (that run as a folder of links, for a test that changes
   or adds files), `dashboard_live_url` and its siblings (a server on the run), `flask_client` and its siblings,
@@ -149,4 +169,7 @@ the first xdist worker to need it builds it and the others wait for it. `CRYODRG
 it between sessions. `gpu_suite.py` trains it instead on as many GPUs as `-n` asks for (one without `-n`; it stops when
 the machine has fewer), the first time, in `$TMPDIR/cryodrgn_gpu_suite/gpus<N>` (under that variable when it is set).
 It starts Chromium on the GPU (unless `CRYODRGN_TEST_BROWSER_ARGS` is set) and fails when a test skips;
-`CUDA_VISIBLE_DEVICES=0` checks a machine with one GPU.
+`CUDA_VISIBLE_DEVICES=0` checks a machine with one GPU. Where ChimeraX and Xvfb run it adds the tier of the real
+ChimeraX (`--no-chimerax` leaves it out; `--chimerax` makes a machine without them an error). It prints the machine and
+the checkout first, and after the tests what they recorded; the report is kept in `reports/` beside the fixture runs,
+with what changed since the last run on the same host and number of GPUs.

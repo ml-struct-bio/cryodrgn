@@ -1064,6 +1064,10 @@ def dashboard_js(dashboard_js_page) -> DashboardJsSandbox:
 #   CRYODRGN_TEST_BROWSER_ARGS="--use-angle=vulkan --enable-features=Vulkan
 #                               --ignore-gpu-blocklist --enable-gpu"
 BROWSER_ARGS_ENV = "CRYODRGN_TEST_BROWSER_ARGS"
+# Set to 1 by the GPU suite (``gpu_suite.py``), which starts Chromium on the GPU: its
+# WebGL draws every scene, so a test may expect what only a GPU shows (the control
+# census then excuses no control under Plotly's "WebGL is not supported" box).
+BROWSER_ON_A_GPU_ENV = "CRYODRGN_TEST_BROWSER_ON_A_GPU"
 
 
 def _playwright_chromium_launch_kwargs() -> dict:

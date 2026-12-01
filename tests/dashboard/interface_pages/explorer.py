@@ -883,15 +883,18 @@ class ExplorerPage(ColourLegend, FileDialog, DashboardPage):
         return self.replies(_VOLUME_MEDIA)[before:]
 
     def _wait_volumes(self, kind: str, *, timeout_ms: int | None = None) -> None:
-        """Until the panel is done: every cell shows a ``kind`` image (png, gif) and the
-        status line is empty, or the status line says what went wrong. While the
-        animations come it counts them ("GIF 2 / 4…"), and the page makes "Generate
-        volumes" usable again before they are all there.
+        """Until the panel is done: every cell shows a ``kind`` image (png, gif), or the
+        status line says what went wrong. It may name volumes that show nothing at the
+        contour level, the images all there. While the animations come it counts them
+        ("GIF 2 / 4…"), and the page makes "Generate volumes" usable again before they
+        are all there.
         """
         done = (
-            "!s.volumes.working && (s.volumes.status === ''"
-            f" ? s.grid.cells.every(function (c) {{ return c.kind === '{kind}'; }})"
-            " : !/^GIF \\d+ \\/ \\d+/.test(s.volumes.status))"
+            "!s.volumes.working && ("
+            f"s.grid.cells.every(function (c) {{ return c.kind === '{kind}'; }})"
+            " || (s.volumes.status !== ''"
+            " && !/^GIF \\d+ \\/ \\d+/.test(s.volumes.status)"
+            " && !/nothing at this contour level/.test(s.volumes.status)))"
         )
         self.page.wait_for_function(
             f"() => {{ var s = ({self.STATE_JS})(); return {done}; }}",

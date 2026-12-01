@@ -6,11 +6,15 @@ dispatched event), and still cannot be used. These tests look at each page as th
 browser lays it out.
 """
 
+import os
 from urllib.parse import urlsplit
 
 import pytest
 
-from tests.dashboard.conftest import playwright_route_volume_viewer_render_stub
+from tests.dashboard.conftest import (
+    BROWSER_ON_A_GPU_ENV,
+    playwright_route_volume_viewer_render_stub,
+)
 from tests.dashboard.interface_pages import DashboardPage
 
 # Every visible, enabled control with the point a click would land on, after scrolling
@@ -84,6 +88,7 @@ def census(request, playwright_browser, dashboard_volumes_eligible_live_url):
     from playwright.sync_api import Error as PlaywrightError
 
     found = {"page": request.param, "unreachable": [], "counted": 0, "hosts": set()}
+    on_a_gpu = os.environ.get(BROWSER_ON_A_GPU_ENV) == "1"
     for width, height in WINDOW_SIZES:
         context = playwright_browser.new_context(
             viewport={"width": width, "height": height}
@@ -103,8 +108,11 @@ def census(request, playwright_browser, dashboard_volumes_eligible_live_url):
             found["counted"] += len(controls)
             for control in controls:
                 # Without WebGL (the tests' software renderer loses it), Plotly lays a
-                # "WebGL is not supported" box over a 3-D plot and its own toolbar.
-                if control["ok"] or control["under"].startswith("div.no-webgl"):
+                # "WebGL is not supported" box over a 3-D plot and its own toolbar. In
+                # Chromium on a GPU every plot draws: nothing is excused there.
+                if control["ok"] or (
+                    control["under"].startswith("div.no-webgl") and not on_a_gpu
+                ):
                     continue
                 # The page judged from one scroll position. A trial click makes the
                 # checks of a real one (visible, enabled, at rest, hit by the pointer)

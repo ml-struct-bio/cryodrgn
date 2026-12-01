@@ -36,9 +36,12 @@ import io
 import json
 import os
 import re
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from contextlib import contextmanager
 from functools import partial
@@ -61,6 +64,17 @@ from tests.dashboard.conftest import (
 _MAGIC = 7340.0
 _Z_OFFSET = 128.0
 _Z_SCALE = 65536.0
+
+
+def nothing_shown_map(shape) -> np.ndarray:
+    """A map of which ChimeraX 1.9 shows nothing at a level above zero, at 2 SDs or at
+    the level it opens the map at (``nov30_b1_b6/smoke_cx/rev``): zeros, but for -1 at
+    every hundredth value. (A map of zeros at 2 SDs shows the faces of its box.)
+    """
+    vol = np.zeros(shape, dtype=np.float32)
+    vol.reshape(-1)[::100] = -1.0
+
+    return vol
 
 
 def _fake_volume(z: np.ndarray, row: int, size: int) -> np.ndarray:
@@ -292,18 +306,21 @@ def stand_in_volume_renders(view: str | None = "camera 1,0,0,0,0,1,0,0,0,0,1,0")
 
 
 class StandInGPU:
-    """The stand-in GPU of ``stand_in_gpu``: the run's latent dimension, and a brake.
+    """The stand-in GPU of ``stand_in_gpu``: the run's latent dimension, a brake, and
+    particles whose volumes come out empty.
 
     ``hold``, when a test sets it, is called with each volume's position in its batch
     before that volume is decoded. A test makes the decode wait there (never for ever)
-    to see what the dashboard shows meanwhile. With two stand-in GPUs or more the brake
-    is not used: those decodes run ``decode_on_a_stand_in_gpu``, mostly in joblib's
-    worker processes.
+    to see what the dashboard shows meanwhile. The volumes of the particle rows in
+    ``empty`` are maps that show nothing at any contour level the dashboard asks for
+    (``nothing_shown_map``). With two stand-in GPUs or more neither is used: those
+    decodes run ``decode_on_a_stand_in_gpu``, mostly in joblib's worker processes.
     """
 
     def __init__(self, zdim: int) -> None:
         self.zdim = zdim
         self.hold = None
+        self.empty: set[int] = set()
 
 
 def _fake_gen_volumes(
@@ -313,20 +330,37 @@ def _fake_gen_volumes(
 
     It reads the z file the dashboard wrote and writes one stand-in volume per line,
     named as ``eval_vol`` names them. Each file appears complete, under its final name.
-    With ``mark_device`` each volume also carries, in its last voxel, the GPU it was
-    asked to be decoded on (``device``) plus one, so that a volume decoded otherwise
-    reads as no GPU's.
+    It takes eval_vol's options as eval_vol does where a header shows them: the pixel
+    size, the box of ``downsample`` and of ``crop`` (which moves the origin). The others
+    it marks (``read_stand_in_volume``). With ``mark_device`` each volume also carries,
+    in its last voxel, the GPU it was asked to be decoded on (``device``) plus one, so
+    that a volume decoded otherwise reads as no GPU's.
     """
 
     def gen_volumes(
-        weights, config, zfile, outdir, *, vol_start_index=1, device=None, **_kwargs
+        weights,
+        config,
+        zfile,
+        outdir,
+        *,
+        vol_start_index=1,
+        device=None,
+        Apix=None,
+        flip=False,
+        downsample=None,
+        invert=None,
+        low_pass=None,
+        crop=None,
     ):
         from cryodrgn import utils
         from cryodrgn.mrcfile import write_mrc
 
+        apix = 1.0 if Apix is None else float(Apix)
+
         for needed in (weights, config, zfile):
             if not os.path.isfile(needed):
                 raise FileNotFoundError(needed)
+        _held_or_failed(os.path.dirname(weights), device)
         epoch = re.search(r"weights\.(\d+)\.pkl$", weights).group(1)
         z_path = os.path.join(os.path.dirname(weights), f"z.{epoch}.pkl")
         z_all = np.asarray(utils.load_pkl(z_path), dtype=np.float64)
@@ -335,18 +369,104 @@ def _fake_gen_volumes(
                 gpu.hold(i)
             gap = np.abs(z_all - z).max(axis=1)
             row = int(np.argmin(gap)) if float(gap.min()) < 1e-6 else -1
-            volume = _fake_volume(z, row, volume_size)
+            volume = _fake_volume(z, row, int(downsample or volume_size))
 
+            if gpu is not None and row in gpu.empty:
+                volume = nothing_shown_map(volume.shape)
+
+            flat = volume.reshape(-1)
+            flat[-2] = float(bool(flip)) + 2.0 * float(bool(invert))
+            flat[-3] = float(low_pass or 0.0)
             if mark_device:
-                volume.reshape(-1)[-1] = 1.0 + float(device)
+                flat[-1] = 1.0 + float(device)
+
+            origin = {}
+
+            if crop:  # what names the volume and the marks are kept
+                cut = (volume.shape[0] - int(crop)) // 2
+                end = cut + int(crop)
+                head, marks = flat[: 2 + len(z)].copy(), flat[-3:].copy()
+                volume = np.ascontiguousarray(volume[cut:end, cut:end, cut:end])
+                volume.reshape(-1)[: 2 + len(z)] = head
+                volume.reshape(-1)[-3:] = marks
+                origin = dict(xorg=cut * apix, yorg=cut * apix, zorg=cut * apix)
 
             part = os.path.join(outdir, f".part_{i}.mrc")
-            write_mrc(part, volume)
+            write_mrc(part, volume, Apix=apix, **origin)
             os.replace(
                 part, os.path.join(outdir, f"vol_{i + int(vol_start_index):03d}.mrc")
             )
 
     return gen_volumes
+
+
+# Files a test puts in a run's folder to hold or fail the stand-in GPU's decodes of that
+# run, in whichever process they run (joblib's workers get no ``StandInGPU``).
+HOLD_DECODES = "stand_in_hold"
+FAIL_DECODES = "stand_in_fail"
+
+
+def _held_or_failed(folder: str, device, cap_s: float = 60.0) -> None:
+    """A decode of the run in ``folder`` raises while ``FAIL_DECODES`` is there, and
+    waits while ``HOLD_DECODES`` is (at most ``cap_s``) when it names the GPU of the
+    decode (or none), after saying so with a file of its own (``held_<pid>``) beside it.
+    """
+    if os.path.exists(os.path.join(folder, FAIL_DECODES)):
+        raise RuntimeError("the stand-in GPU failed this decode")
+
+    hold = os.path.join(folder, HOLD_DECODES)
+    try:
+        with open(hold) as fh:
+            named = fh.read().split()
+    except OSError:
+        return
+
+    if not named or str(device) in named:
+        open(os.path.join(folder, f"held_{os.getpid()}_{time.time_ns()}"), "w").close()
+        ends = time.monotonic() + cap_s
+        while os.path.exists(hold) and time.monotonic() < ends:
+            time.sleep(0.02)
+
+
+def joblib_worker_pids() -> list:
+    """joblib's (loky's) worker processes of this process, running now: not loky's
+    resource tracker, which is a child of this process too.
+    """
+    out = []
+    for name in os.listdir("/proc") if os.path.isdir("/proc") else ():
+        try:
+            with open(f"/proc/{name}/stat") as stat:
+                parent = int(stat.read().rsplit(")", 1)[1].split()[1])
+            with open(f"/proc/{name}/cmdline", "rb") as cmd:
+                command = cmd.read()
+        except (OSError, ValueError, IndexError):
+            continue
+
+        if parent == os.getpid() and b"LokyProcess" in command:
+            out.append(int(name))
+
+    return sorted(out)
+
+
+# The thread counts joblib gives its workers unless this process sets them, worked out
+# from the CPUs and the jobs of each call: loky replaces its workers for other counts.
+THREAD_VARIABLES = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMBA_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+# A known defect: what the decode workers suffer from a render between two decodes.
+RENDER_ENDS_DECODE_WORKERS = (
+    "renders and decodes share joblib's one pool of workers, which loky replaces for a "
+    "render on more CPUs than the decode had GPUs (its queue is too small) or with "
+    "other thread counts: the next decode on several GPUs starts torch, cryodrgn and "
+    "CUDA in new workers"
+)
 
 
 def decode_on_a_stand_in_gpu(
@@ -370,20 +490,58 @@ def decode_on_a_stand_in_gpu(
 
 
 def read_stand_in_volume(mrc_path: str, zdim: int) -> dict:
-    """What a volume of ``decode_on_a_stand_in_gpu`` holds: its row of the run (-1 for a
-    point between particles), its latent vector, and the stand-in GPU it was decoded on
-    (None for a volume no stand-in GPU marked).
+    """What a volume of the stand-in GPU holds: its row of the run (-1 for a point
+    between particles), its latent vector, the stand-in GPU it was decoded on (None for
+    a volume no stand-in GPU marked: ``decode_on_a_stand_in_gpu`` marks them), and the
+    options of eval_vol it was decoded with (``options``: ``apix``, ``box``, ``origin``
+    in voxels, ``flip``, ``invert``, ``low_pass``).
     """
     from cryodrgn.mrcfile import parse_mrc
 
-    flat = np.asarray(parse_mrc(mrc_path)[0], dtype=np.float32).reshape(-1)
-    mark = float(flat[-1])
+    data, header = parse_mrc(mrc_path)
+    flat = np.asarray(data, dtype=np.float32).reshape(-1)
+    mark, flags, low_pass = float(flat[-1]), int(flat[-2]), float(flat[-3])
 
     return {
         "row": int(flat[1]),
         "z": flat[2 : 2 + zdim].astype(np.float64),
         "gpu": int(mark) - 1 if mark >= 1 else None,
+        "options": {
+            "apix": header.apix,
+            "box": int(header.fields["nx"]),
+            "origin": round(header.origin[0] / header.apix),
+            "flip": bool(flags & 1),
+            "invert": bool(flags & 2),
+            "low_pass": low_pass or None,
+        },
     }
+
+
+def _decode_analyzes_point(run, z, *, apix, downsample):
+    """Stand-in for ``particle_explorer._decode_raw_volume`` (a decode of one of
+    analyze's points on a GPU, which the dashboard compares with analyze's volume of
+    it): analyze's volume itself, the one of the run's analyze folder at the point
+    ``z``, as eval_vol makes it with no option but the pixel size.
+    """
+    from cryodrgn.mrcfile import parse_mrc
+
+    analyze_dir = os.path.join(run.workdir, f"analyze.{run.epoch}")
+    for folder in sorted(os.listdir(analyze_dir)):
+        listed = os.path.join(analyze_dir, folder, "z_values.txt")
+
+        if not os.path.isfile(listed):
+            continue
+
+        for i, point in enumerate(np.loadtxt(listed, ndmin=2)):
+            if np.array_equal(point, z):
+                names = sorted(
+                    n for n in os.listdir(os.path.dirname(listed)) if n.endswith(".mrc")
+                )
+                data = parse_mrc(os.path.join(os.path.dirname(listed), names[i]))[0]
+
+                return np.asarray(data, dtype=np.float32)
+
+    raise FileNotFoundError(f"no volume of analyze's at {z}")
 
 
 @contextmanager
@@ -392,7 +550,10 @@ def stand_in_gpu(workdir: str, *, gpus: int = 1):
 
     Only ``cryodrgn eval_vol`` and the questions "is there a GPU?" and "how many?" are
     replaced. What the dashboard does around them is the real code: whether the run can
-    decode at all, the z file, the decode progress, the volume cache. With ``gpus`` more
+    decode at all, the options analyze made the run's volumes with (worked out from
+    analyze's volume of one point and the stand-in GPU's decode of it, which is that
+    volume: ``_decode_analyzes_point``), the z file, the decode progress, the volume
+    cache. With ``gpus`` more
     than one, the dashboard shares each decode of several volumes out between joblib's
     worker processes, one share a stand-in GPU, as on a machine with that many GPUs.
     ``eval_vol`` is replaced there too: the dashboard's decode of a share
@@ -414,6 +575,7 @@ def stand_in_gpu(workdir: str, *, gpus: int = 1):
         for module in (particle_explorer, routes_analysis):
             mp.setattr(module, "cuda_gpu_count_for_decode", lambda: gpus)
         mp.setattr(analysis, "gen_volumes", _fake_gen_volumes(size, gpu))
+        mp.setattr(particle_explorer, "_decode_raw_volume", _decode_analyzes_point)
         # Set either way, so that a context decodes as it says inside another one.
         each_share = _dashboards_decode_worker
 
@@ -432,10 +594,14 @@ _RENDER_CELLS = 20
 _FAKE_CHIMERAX_SOURCE = r'''#!@PYTHON@ -IS
 """A stand-in for the ChimeraX executable (written by tests/dashboard/stand_ins.py).
 
-usage: chimerax [--offscreen] --cmd "<command> ; <command> ; ... ; exit"
+usage: chimerax [--offscreen] --exit --cmd "<command> ; ..." [--cmd "<command> ; ..."]
 
 It runs the commands the dashboard sends and saves real PNG files that spell out what
-it was asked to draw. Anything else is refused, as ChimeraX refuses a command.
+it was asked to draw. Anything else is refused, as ChimeraX refuses a command. It ends
+as ChimeraX 1.9 does: with --offscreen at the first failure, with status 70; in a window
+once every --cmd ran, a failure ending only its own --cmd, with status 0 and its words
+only in the log it saves. It is never started without --exit (ChimeraX would stay open
+in a window after a failure).
 """
 import hashlib
 import json
@@ -458,6 +624,7 @@ COLOURS = {
 }
 IDENTITY = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 FIT_SLOPE = math.tan(math.radians(15.0))  # half of a 30 degree field of view
+LONG = 3.0  # what a volume shows is this many times as long along z as across
 
 
 class UserError(Exception):
@@ -563,8 +730,30 @@ class Volume:
         self.centre = [size * (0.5 + 0.02 * (digest[5 + k] - 128) / 128.0) for k in range(3)]
         self.radius = size * (0.2 + 0.2 * digest[8] / 255.0)
         self.rgba, self.named = [178, 178, 178, 255], False
-        self.level, self.sd_level = 0.0, False
+        # Until a ``volume`` command sets its level, the map is at the level ChimeraX
+        # opens it at (``opening``).
+        self.level, self.sd_level, self.opening = 0.0, False, True
         self.saves = 0
+        values = struct.unpack_from("<%df" % count, data, 0)
+        self.max = max(values)
+        self.mean = sum(values) / count
+        square = sum(v * v for v in values) / count
+        self.sd = math.sqrt(max(square - self.mean**2, 0.0))
+        # The opening level is the 99th percentile of the map's values, rounded up: a
+        # map 1% or more of which holds its largest value (zeros, say) shows nothing.
+        self.opening_shows = values.count(self.max) < 0.01 * count
+
+    def shows_something(self):
+        """Whether anything of the map reaches its contour level, as in ChimeraX 1.9: a
+        level of x SDs is x times the SD, from zero, and a map of zeros at a level of
+        zero shows the faces of its box.
+        """
+        if self.opening:
+            return self.opening_shows
+
+        level = self.level * self.sd if self.sd_level else self.level
+
+        return self.max >= level
 
     def number_in_name(self):
         digits = "".join(ch for ch in self.name if ch.isdigit())
@@ -577,8 +766,12 @@ class Session:
         self.volume = None
         self.rotation, self.position = IDENTITY, [0.0, 0.0, 0.0]
         self.by_matrix, self.pad = False, 0.0
+        # The centre of rotation, as ChimeraX keeps it: worked out by its method only
+        # when it is asked for after a change (``stale``), and kept until the next.
+        self.pivot_method, self.pivot, self.stale = "front center", [0.0] * 3, True
+        self.views = {}  # named views: camera rotation and position
         self.dust, self.lighting, self.background = False, "", [0, 0, 0, 255]
-        self.log, self.saved = [], []
+        self.log, self.saved, self.errors = [], [], []
 
     # -- what ChimeraX says -----------------------------------------------------------
 
@@ -587,20 +780,71 @@ class Session:
         if self.offscreen:  # a window keeps its log to itself
             sys.stdout.write("INFO:\n%s\n" % text)
 
+    def something_shown(self):
+        return self.volume is not None and self.volume.shows_something()
+
     def shown(self):
-        if self.volume is None:
+        """The volume, when anything of it is shown: else ChimeraX's words."""
+        if not self.something_shown():
             raise UserError("No displayed objects specified.")
+
         return self.volume
+
+    def fail(self, err):
+        """ChimeraX's words for a failure, which a window keeps in its log."""
+        self.errors.append(str(err))
+        self.log.append('<font color="crimson"><b>%s<br>\n</b></font>' % err)
 
     # -- the view ---------------------------------------------------------------------
 
     def fit(self, pad):
+        """Fit what is shown in the window."""
         vol = self.shown()
         back = apply(self.rotation, [0.0, 0.0, vol.radius * (1.0 + pad) / FIT_SLOPE])
         self.position = [c + b for c, b in zip(vol.centre, back)]
+        if self.pivot_method in ("front center", "center of view"):
+            self.stale = True
+
+    def view_direction(self):
+        return [-v for v in apply(self.rotation, [0.0, 0.0, 1.0])]
+
+    def depth(self, point):
+        """How far ``point`` lies in front of the camera, along its line of sight."""
+        ahead = self.view_direction()
+
+        return sum((p - c) * a for p, c, a in zip(point, self.position, ahead))
+
+    def front_centre(self):
+        """ChimeraX's "front center": the centre of what is shown when the view is
+        zoomed out (as wide there as its longest side), else the front of it at the
+        middle of the window. What a volume shows is a box ``LONG`` times as long along
+        z as across: the fit, along z, is zoomed in.
+        """
+        if not self.something_shown():
+            return None
+
+        vol, ahead = self.volume, self.view_direction()
+        half = [vol.radius, vol.radius, LONG * vol.radius]
+        if 2.0 * self.depth(vol.centre) * FIT_SLOPE >= 2.0 * max(half):
+            return list(vol.centre)
+
+        reach = min(h / abs(a) for h, a in zip(half, ahead) if abs(a) > 1e-9)
+        at = self.depth(vol.centre) - reach
+
+        return [c + at * a for c, a in zip(self.position, ahead)]
+
+    def centre_of_rotation(self):
+        if self.stale:
+            self.stale = False
+            if self.pivot_method == "front center":
+                self.pivot = self.front_centre() or self.pivot
+            elif self.pivot_method == "center of view" and self.something_shown():
+                self.pivot = list(self.volume.centre)  # between its clip planes
+
+        return self.pivot
 
     def turn(self, axis, degrees):
-        centre = self.volume.centre if self.volume else [0.0, 0.0, 0.0]
+        centre = self.centre_of_rotation()
         step = rotation(axis, -degrees)
         about = matmul(matmul(self.rotation, step), transposed(self.rotation))
         arm = apply(about, [p - c for p, c in zip(self.position, centre)])
@@ -635,6 +879,9 @@ class Session:
             "Opened %s as #1, grid size %d,%d,%d, pixel %.3g, step 1, values float32"
             % ((vol.name or os.path.basename(args[0]),) + vol.grid + (vol.pixel,))
         )
+        if vol.shows_something():  # the camera looks at a map it opens, if it can
+            self.rotation = IDENTITY
+            self.fit(0.05)
 
     def cmd_close(self, args, text):
         if args not in ([], ["#1"]):
@@ -649,13 +896,21 @@ class Session:
     def cmd_volume(self, args, text):
         if self.volume is None:
             raise UserError("No volumes specified")
-        if args == ["center", "#1"]:
-            return
+
         if len(args) == 2 and args[0] == "color":
             self.volume.rgba, self.volume.named = colour(args[1])
         elif len(args) == 3 and args[0] == "#1" and args[1] in ("level", "sdLevel"):
             self.volume.level = number(args[2], args[1])
             self.volume.sd_level = args[1] == "sdLevel"
+            self.volume.opening = False
+            self.stale = True  # another surface
+        elif args == ["center", "#1"]:
+            # Its centre is used only with ``symmetry``; it is the centre of what is
+            # shown, and there is none when nothing is.
+            if not self.something_shown():
+                raise UserError(
+                    'Invalid "center" argument: Center argument has no object bounds'
+                )
         else:
             raise UserError("Unknown command: %s" % text)
 
@@ -683,11 +938,77 @@ class Session:
             self.position = [values[4 * i + 3] for i in range(3)]
             self.by_matrix, self.pad = True, 0.0
         elif args in (["#1", "orient"], ["orient"]):
-            self.rotation, self.by_matrix, self.pad = IDENTITY, False, 0.0
-            self.fit(0.05)
-        elif args[:2] == ["#1", "pad"] and len(args) == 3:
-            self.pad = number(args[2], "pad")
-            self.fit(self.pad)
+            self.by_matrix, self.pad = False, 0.0
+            self.view(args[0] == "#1", 0.05, orient=True)
+        elif args[:-1] in (["#1", "pad"], ["pad"]) and len(args) in (2, 3):
+            pad = number(args[-1], "pad")
+            self.view(args[0] == "#1", pad)
+            self.pad = pad
+        elif args[:2] == ["cofr", "false"] and len(args) in (2, 4):
+            if len(args) == 4 and args[2] != "pad":
+                raise UserError("Unknown command: %s" % text)
+
+            # A fit that leaves the centre of rotation as it is.
+            if self.something_shown():
+                self.fit(number(args[3], "pad") if len(args) == 4 else 0.05)
+        elif len(args) == 2 and args[0] == "name":
+            reserved = ("clip", "cofr", "delete", "frames", "initial", "list")
+            reserved += ("matrix", "orient", "zalign", "pad", "position")
+            if any(word.startswith(args[1]) for word in reserved):
+                raise UserError('view name "%s" conflicts with a view option' % args[1])
+
+            self.views[args[1]] = (self.rotation, list(self.position), self.by_matrix)
+        elif len(args) == 1 and args[0] in self.views:
+            rotation, position, self.by_matrix = self.views[args[0]]
+            self.rotation, self.position = rotation, list(position)
+        else:
+            raise UserError("Unknown command: %s" % text)
+
+    def view(self, model, pad, *, orient=False):
+        """``view`` with ``#1`` (``model``): what is shown must fit, and the centre of
+        rotation is its centre. Without, a fit of what is shown, if anything is (else
+        the camera stays as it was, ``orient`` or not), and the front center.
+        """
+        if model or self.something_shown():
+            if orient:
+                self.rotation = IDENTITY
+
+            self.fit(pad)
+
+        self.pivot_method = "center of view" if model else "front center"
+        self.stale = True
+
+    def cmd_zoom(self, args, text):
+        if len(args) != 1:
+            raise UserError("Expected: zoom <factor>")
+
+        factor = number(args[0], "factor")
+        if factor <= 0:
+            raise UserError("zoom factor must be positive")
+
+        # ChimeraX moves the camera toward or away from the centre of rotation, which it
+        # works out for that.
+        pivot, ahead = self.centre_of_rotation(), self.view_direction()
+        step = (1.0 - 1.0 / factor) * self.depth(pivot)
+        self.position = [c + step * a for c, a in zip(self.position, ahead)]
+
+    def cmd_cofr(self, args, text):
+        methods = {
+            "frontCenter": "front center",
+            "centerOfView": "center of view",
+            "fixed": "fixed",
+        }
+        if not args:
+            point = self.centre_of_rotation()
+            self.say(
+                "Center of rotation: %.5g %.5g %.5g  %s"
+                % (tuple(point) + (self.pivot_method,))
+            )
+        elif len(args) == 1 and args[0] in methods:
+            self.pivot_method, self.stale = methods[args[0]], True
+        elif len(args) == 1 and len(args[0].split(",")) == 3:
+            self.pivot = [number(v, "pivot") for v in args[0].split(",")]
+            self.pivot_method, self.stale = "fixed", False
         else:
             raise UserError("Unknown command: %s" % text)
 
@@ -706,7 +1027,11 @@ class Session:
         if self.offscreen:  # as ChimeraX 1.9 answers without its window
             sys.stdout.write("WARNING:\nno log tool to save\n")
             return
-        body = "".join("<div>%s</div>\n" % line for line in self.log)
+
+        body = "".join(
+            line if line.startswith("<font") else "<div>%s</div>\n" % line
+            for line in self.log
+        )
         with open(args[1], "w") as fh:
             fh.write("<html><body>\n<h1>ChimeraX Log</h1>\n%s</body></html>\n" % body)
 
@@ -742,8 +1067,12 @@ class Session:
     def cells(self, width, height):
         """The colours of the picture's cells, row by row: what is drawn, as data."""
         vol = self.volume
-        if vol is None:
+        if vol is None or not vol.shows_something():
             return None  # an empty scene
+
+        if self.depth(vol.centre) <= 0.0:
+            return None  # behind the camera
+
         flags = (
             (1 if self.offscreen else 0)
             | (2 if self.pad else 0)
@@ -802,59 +1131,144 @@ def picture(width, height, background, cells):
     )
 
 
+FLAGS = ("--offscreen", "--exit", "--nogui", "--nostatus", "--silent")
+
+
+def arguments(argv):
+    """The flags and the --cmd texts, in order; None when ChimeraX would refuse them."""
+    flags, cmds, i = set(), [], 0
+    while i < len(argv):
+        if argv[i] in FLAGS:
+            flags.add(argv[i])
+            i += 1
+        elif argv[i] == "--cmd" and i + 1 < len(argv):
+            cmds.append(argv[i + 1])
+            i += 2
+        else:
+            return None
+
+    return flags, cmds
+
+
+def record(fields):
+    name = os.path.join(HERE, "launches", "%020d_%d" % (time.time_ns(), os.getpid()))
+    with open(name + ".part", "w") as fh:
+        json.dump(fields, fh)
+
+    os.replace(name + ".part", name + ".json")
+
+
+def hang(fields):
+    """A start told to hang (``FakeChimeraX.hanging``): it says so at once, starts a
+    helper that holds its output open, as ChimeraX's own helpers do, and waits to be
+    stopped.
+    """
+    import subprocess
+
+    claimed = None
+    folder = os.path.join(HERE, "hang")
+    for token in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        try:
+            os.remove(os.path.join(folder, token))
+        except OSError:
+            continue  # another start took it
+
+        claimed = token
+        break
+
+    if claimed is None:
+        return
+
+    cap = float(claimed.split("_")[-1])
+    sleep = "import time; time.sleep(%r)" % cap
+    helper = subprocess.Popen([sys.executable, "-c", sleep])
+    record(dict(fields, hung=True, pid=os.getpid(), helpers=[helper.pid]))
+    time.sleep(cap)
+    sys.exit(75)
+
+
 def main(argv):
     started = time.time()
-    offscreen = "--offscreen" in argv
-    rest = [a for a in argv if a != "--offscreen"]
-    if len(rest) != 2 or rest[0] != "--cmd":
-        sys.stderr.write('usage: chimerax [--offscreen] --cmd "<commands>"\n')
+    parsed = arguments(argv)
+    offscreen = bool(parsed) and "--offscreen" in parsed[0]
+    display = os.environ.get("DISPLAY", "")
+    fields = {
+        "argv": argv,
+        "offscreen": offscreen,
+        "exit": bool(parsed) and "--exit" in parsed[0],
+        "display": display,
+        "cmds": [],
+        "commands": [],
+        "saved": [],
+        "errors": [],
+        "error": "",
+        "status": 0,
+        "hung": False,
+        "pid": os.getpid(),
+        "helpers": [],
+    }
+
+    if parsed is None or not parsed[1] or not fields["exit"]:
+        why = "started without --exit" if parsed and parsed[1] else "usage"
+        sys.stderr.write('usage: chimerax [--offscreen] --exit --cmd "<commands>"\n')
+        record(dict(fields, error=why, status=2, seconds=time.time() - started))
+
         return 2
+
+    if not offscreen and not display:  # as Qt answers: no window, no ChimeraX
+        why = "could not connect to display"
+        sys.stderr.write("qt.qpa.xcb: %s\n" % why)
+        record(dict(fields, error=why, status=1, seconds=time.time() - started))
+
+        return 1
+
+    cmds = [[c.strip() for c in text.split(";") if c.strip()] for text in parsed[1]]
+    fields["cmds"] = cmds
+    fields["commands"] = [c for group in cmds for c in group]
+    hang(fields)
     try:
         with open(os.path.join(HERE, "options.json")) as fh:
             options = json.load(fh)
     except (OSError, ValueError):
         options = {}
-    display = os.environ.get("DISPLAY", "")
+
     session = Session(offscreen, bool(options.get("opengl", True)))
-    commands = [c.strip() for c in rest[1].split(";") if c.strip()]
-    status, error = 0, ""
     if not offscreen:
         sys.stdout.write("UCSF ChimeraX version: 1.9 (a stand-in for tests)\n")
     elif not session.opengl:
         sys.stdout.write("NOTE: Offscreen rendering is not available.\n")
-    try:
-        if not offscreen and not display:
-            raise UserError("could not connect to display")
-        for text in commands:
-            session.run(text)
-        # ChimeraX would stay open here and never return: no test can wait for that.
-        raise UserError("the commands do not end with exit")
-    except Exit:
-        pass
-    except UserError as err:
-        # ChimeraX 1.9 with --offscreen ends like this, with status 70. In a window it
-        # stays open instead, and the dashboard waits for ever: that is not modelled.
-        status, error = 70, str(err)
-        if offscreen:
-            sys.stdout.write("ERROR:\n%s\n" % error)
-        sys.stderr.write(
-            "Traceback (most recent call last):\n"
-            '  File "chimerax/core/commands/cli.py", in run\n'
-            "chimerax.core.errors.%s: %s\n" % (err.kind, error)
-        )
-    record = {
-        "offscreen": offscreen,
-        "display": display,
-        "commands": commands,
-        "saved": session.saved,
-        "error": error,
-        "status": status,
-        "seconds": time.time() - started,
-    }
-    name = os.path.join(HERE, "launches", "%020d_%d" % (time.time_ns(), os.getpid()))
-    with open(name + ".part", "w") as fh:
-        json.dump(record, fh)
-    os.replace(name + ".part", name + ".json")
+
+    status = 0
+    for group in cmds:
+        try:
+            for text in group:
+                session.run(text)
+        except Exit:
+            pass  # with --exit, the --cmd arguments after it still run
+        except UserError as err:
+            session.fail(err)
+
+            if offscreen:  # ChimeraX 1.9 without a window ends at once, with 70
+                sys.stderr.write(
+                    "Traceback (most recent call last):\n"
+                    '  File "chimerax/core/commands/cli.py", in run\n'
+                    "chimerax.core.errors.%s: %s\n" % (err.kind, err)
+                )
+                sys.stdout.write("ERROR:\n%s\n" % err)
+                status = 70
+                break
+
+            # In a window the failure ends its own --cmd only, and ChimeraX's words go
+            # to its log alone: the next --cmd runs.
+    fields.update(
+        saved=session.saved,
+        errors=session.errors,
+        error=session.errors[0] if session.errors else "",
+        status=status,
+        seconds=time.time() - started,
+    )
+    record(fields)
+
     return status
 
 
@@ -865,18 +1279,29 @@ sys.exit(main(sys.argv[1:]))
 def write_fake_chimerax(folder: str, zdim: int, *, opengl: bool = True) -> str:
     """Write the fake ChimeraX executable into ``folder`` and return its path.
 
-    The program takes what the dashboard sends (``[--offscreen] --cmd "a ; b ; exit"``),
-    keeps a camera as ChimeraX does (``view #1 orient``, ``turn``, ``view #1 pad``,
-    ``view matrix camera``; ``view matrix`` prints it) and saves each image as a PNG of
-    the size asked for, which ``read_render`` reads back. A command it does not know, a
-    bad argument or a volume file that is not a float32 MRC map ends it there, as
-    ChimeraX 1.9 ends with ``--offscreen``: an error on stderr, exit status 70, and no
-    image for that ``save`` or any later one. (In a window, ChimeraX stays open instead
-    and the dashboard waits for ever, which no test can wait for.) With
-    ``opengl=False`` it cannot draw with ``--offscreen``, like a ChimeraX without
-    OSMesa: ``save`` then fails with its ``LimitationError``, while it still draws when
-    started without ``--offscreen`` on a display. Every start leaves a record
-    (``FakeChimeraX.launches``).
+    The program takes what the dashboard sends (``[--offscreen] --exit --cmd "a ; b"``,
+    and in a window ``--cmd "log save <file>"``), keeps a camera as ChimeraX does
+    (``view orient``, ``turn``, ``zoom``, ``view pad``, ``view matrix camera``, named
+    views, ``cofr``; ``view matrix`` prints it) and saves each image as a PNG of the
+    size asked for, which ``read_render`` reads back. It sets contour levels as
+    ChimeraX 1.9 does (the level it opens a map at, x SDs from zero), and of a volume
+    that shows nothing at its level, or that lies behind the camera, it draws an empty
+    scene in the background colour (white, as the dashboard sets it): ``view #1 orient``
+    and ``view #1 pad`` then fail, "No displayed objects specified.", and without a
+    model they leave the camera where it was. It turns the view about ChimeraX's "front
+    center" unless told otherwise (``cofr``), and takes what a volume shows to be a box
+    three times as long along z as across, about whose front ChimeraX turns a fitted
+    view. A command it does not know, a bad argument or a volume file that is not a
+    float32 MRC map fails as in ChimeraX 1.9. With ``--offscreen`` the first failure
+    ends it: an error on stderr, exit status 70, and no image for that ``save`` or any
+    later one. In a window a failure ends only its own ``--cmd``, the program ends with
+    0 when all have run, and its words are only in the log that ``log save`` writes.
+    Started without ``--exit`` it refuses to run, as a ChimeraX in a window would stay
+    open; in a window without a display it does not start. With ``opengl=False`` it
+    cannot draw with ``--offscreen``, like a ChimeraX without OSMesa: ``save`` then
+    fails with its ``LimitationError``, while it still draws when started without
+    ``--offscreen`` on a display. Every start leaves a record
+    (``FakeChimeraX.launches``); ``FakeChimeraX.hanging`` makes starts that hang.
     """
     path = os.path.join(folder, "chimerax")
     source = _FAKE_CHIMERAX_SOURCE
@@ -905,8 +1330,13 @@ class FakeChimeraX:
         self._folder = os.path.dirname(path)
 
     def launches(self) -> list:
-        """One record per start of the program, oldest first: ``offscreen``, ``display``,
-        ``commands``, ``saved`` (the images it wrote), ``error`` and exit ``status``."""
+        """One record per start of the program, oldest first: ``argv``, ``offscreen``,
+        ``exit`` (started with ``--exit``), ``display``, ``cmds`` (the commands of each
+        ``--cmd``), ``commands`` (all of them), ``saved`` (the images it wrote),
+        ``errors`` (ChimeraX's words for each failure), ``error`` (the first), exit
+        ``status`` and ``seconds``; a start of ``hanging`` says ``hung``, its ``pid``
+        and its ``helpers``.
+        """
         folder = os.path.join(self._folder, "launches")
         records = []
         for name in sorted(os.listdir(folder)):
@@ -926,6 +1356,55 @@ class FakeChimeraX:
         """Whether the program can draw with ``--offscreen`` (see ``write_fake_chimerax``)."""
         with open(os.path.join(self._folder, "options.json"), "w") as fh:
             json.dump({"opengl": bool(opengl)}, fh)
+
+    @contextmanager
+    def hanging(self, starts: int = 1, *, cap_s: float = 60.0):
+        """The next ``starts`` starts of the program, in any process, do not end by
+        themselves, as a ChimeraX left open: each says so in its record at once
+        (``hung``, ``pid``, its ``helpers``), starts a helper that holds its output
+        open, and waits until it is stopped, or until ``cap_s`` has passed (then it ends
+        with 75). What is still running at the end of the block is stopped.
+        """
+        folder = os.path.join(self._folder, "hang")
+        os.makedirs(folder, exist_ok=True)
+        for i in range(starts):
+            token = f"{time.time_ns()}_{i}_{float(cap_s)}"
+            open(os.path.join(folder, token), "w").close()
+
+        try:
+            yield self
+        finally:
+            for name in os.listdir(folder):
+                try:
+                    os.remove(os.path.join(folder, name))
+                except FileNotFoundError:
+                    pass  # a start took it in the meantime
+
+            self.stop_what_is_left()
+
+    def left_running(self) -> list:
+        """The processes of hung starts that still run (a zombie has ended), as ``ps``
+        tells on Linux and macOS.
+        """
+        alive = []
+        for start in self.launches():
+            for pid in [start["pid"], *start["helpers"]] if start.get("hung") else []:
+                state = subprocess.run(
+                    ["ps", "-o", "stat=", "-p", str(pid)],
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                if state and not state.startswith("Z"):
+                    alive.append(pid)
+
+        return alive
+
+    def stop_what_is_left(self) -> None:
+        for pid in self.left_running():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass  # it ended in the meantime
 
 
 def _stop_joblib_workers() -> None:
@@ -961,6 +1440,7 @@ def fake_chimerax(zdim: int, *, opengl: bool = True):
             try:
                 yield fake
             finally:
+                fake.stop_what_is_left()
                 chimerax_animation._OFFSCREEN_UNAVAILABLE.discard(fake.path)
                 _stop_joblib_workers()
 
@@ -1040,7 +1520,7 @@ def _render_from_pixels(rgb: np.ndarray) -> dict:
     }
 
 
-def read_render_frames(src) -> list:
+def read_render_frames(src, *, empty: bool = False) -> list:
     """Every frame of an image by the fake ChimeraX (a PNG has one), each as a dict.
 
     ``src`` is what a page shows (a ``data:`` URL), base64 text, or the file's bytes.
@@ -1051,10 +1531,11 @@ def read_render_frames(src) -> list:
     ``color`` (``#rrggbb``) and ``color_by_name``, ``level`` (``{"sd": 2.0}`` or
     ``{"level": x}``), ``camera`` (the twelve numbers of ChimeraX's camera matrix: three
     rows of rotation and position), ``view`` (``"matrix"`` when it was set with ``view
-    matrix camera``, ``"orient"`` when with ``view #1 orient`` and turns), ``fit`` (the
-    padding of a ``view #1 pad`` since, else ``None``), ``frame`` (images saved before
-    it for the same open volume), ``name`` (the number in the name the volume was
-    opened under), ``offscreen``, ``dust``, ``soft_light`` and ``size`` (as asked for).
+    matrix camera``, ``"orient"`` when with ``view orient`` and turns), ``fit`` (the
+    padding of a ``view pad`` since, else ``None``), ``frame`` (images saved before it
+    for the same open volume), ``name`` (the number in the name the volume was opened
+    under), ``offscreen``, ``dust``, ``soft_light`` and ``size`` (as asked for). A frame
+    that shows nothing (an empty scene) is ``None`` with ``empty``, else an error.
     """
     from PIL import Image, ImageSequence
 
@@ -1062,12 +1543,23 @@ def read_render_frames(src) -> list:
         src = base64.b64decode(src.split(",", 1)[1] if src.startswith("data:") else src)
 
     with Image.open(io.BytesIO(src)) as img:
-        return [
-            _render_from_pixels(np.asarray(frame.convert("RGB")))
-            for frame in ImageSequence.Iterator(img)
+        frames = [
+            np.asarray(frame.convert("RGB")) for frame in ImageSequence.Iterator(img)
         ]
 
+    return [
+        None if empty and _shows_nothing(rgb) else _render_from_pixels(rgb)
+        for rgb in frames
+    ]
 
-def read_render(src) -> dict:
+
+def _shows_nothing(rgb: np.ndarray) -> bool:
+    """A frame with no picture by the fake ChimeraX in it (whose black frame alone is a
+    tenth of it at least): next to no dark pixels, those of a corner label at most.
+    """
+    return float((rgb < 96).all(axis=2).mean()) < 0.01
+
+
+def read_render(src, *, empty: bool = False) -> dict | None:
     """The first (or only) frame of an image by the fake ChimeraX."""
-    return read_render_frames(src)[0]
+    return read_render_frames(src, empty=empty)[0]

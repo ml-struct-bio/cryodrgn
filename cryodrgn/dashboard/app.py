@@ -21,6 +21,7 @@ from cryodrgn.dashboard.access import (
     new_access_token,
 )
 from cryodrgn.dashboard.bundled_plotly import bundled_plotly_js
+from cryodrgn.dashboard.chimerax_animation import close_render_workers
 from cryodrgn.dashboard.command_builder_cli_help import jinja_arg_display_name
 from cryodrgn.dashboard.command_builder_data import (
     arg_is_batch_size_denominated,
@@ -39,6 +40,7 @@ from cryodrgn.dashboard.context import (
     inject_meta,
     inject_meta_command_builder_only,
 )
+from cryodrgn.dashboard import decode_workers
 from cryodrgn.dashboard.data import discover_analyzed_workdirs, list_z_epochs
 from cryodrgn.dashboard.tempdirs import sweep_stale_tempdirs
 
@@ -339,4 +341,8 @@ def run_server(
         access_token=access_token,
     )
 
-    app.run(host=host, port=port, debug=debug, threaded=True)
+    try:
+        app.run(host=host, port=port, debug=debug, threaded=True)
+    finally:  # Ctrl-C, SIGTERM, SIGHUP: decodes and renders under way end now
+        decode_workers.close()
+        close_render_workers()

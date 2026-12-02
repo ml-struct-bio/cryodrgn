@@ -49,6 +49,7 @@ from cryodrgn.dashboard.particle_explorer import (
     primary_mrc_path_from_volume_cache,
     rerender_chimerax_pngs_from_volume_cache,
     save_cached_volumes_to_dir,
+    start_decode_workers,
     trajectory_volume_b64_list_from_cache,
     volume_job_partial_snapshot,
     volume_job_partial_unregister,
@@ -266,6 +267,8 @@ def trajectory_creator_page():
             ),
             200,
         )
+
+    start_decode_workers(e)  # ready for the page's first decode
     zdim = int(e.z.shape[1])
     traj_cols = trajectory_plot_axis_columns(e)
     color_cols = e.color_covariate_columns
@@ -721,8 +724,17 @@ def api_trajectory_volumes():
                     jsonify(error="Missing volume_cache_id. Generate volumes first."),
                     400,
                 )
+            # A reply carries the volumes from ``first`` on that fit one string of the
+            # page's; ``next`` says where the page asks again.
+            first = data.get("first", 0)
+
+            if isinstance(first, bool) or not isinstance(first, int) or first < 0:
+                return jsonify(error="first must be a whole number, 0 or more."), 400
+
             try:
-                vol_payloads = trajectory_volume_b64_list_from_cache(cache_token, e)
+                vol_payloads, total = trajectory_volume_b64_list_from_cache(
+                    cache_token, e, first=first
+                )
             except ValueError as err:
                 return jsonify(error=str(err)), 400
             payload = {
@@ -730,7 +742,14 @@ def api_trajectory_volumes():
                 "volumes": vol_payloads,
                 "volume_cache_id": cache_token,
                 "render_backend": render_backend,
+                "first": first,
+                "total": total,
             }
+            end = first + len(vol_payloads)
+
+            if end < total:
+                payload["next"] = end
+
             # Partial-decode caches omit endpoints; return slot_indices so the
             # client maps the dense volume list onto the full slider (same as
             # ChimeraX cache rerender).
@@ -738,8 +757,8 @@ def api_trajectory_volumes():
                 slot_indices = volume_cache_slot_indices(cache_token)
             except ValueError:
                 slot_indices = ()
-            if slot_indices and len(slot_indices) == len(vol_payloads):
-                payload["slot_indices"] = [int(i) for i in slot_indices]
+            if slot_indices and len(slot_indices) == total:
+                payload["slot_indices"] = [int(i) for i in slot_indices[first:end]]
             return jsonify(payload)
         if data.get("chimerax_rerender_only") and render_backend == "chimerax":
             if not cache_token:

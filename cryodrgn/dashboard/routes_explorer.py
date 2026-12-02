@@ -57,6 +57,7 @@ from cryodrgn.dashboard.particle_explorer import (
     explorer_volumes_eligible,
     generate_montage_volume_pngs,
     montage_cell_label,
+    start_decode_workers,
     volume_cell_gif_from_cache,
 )
 from cryodrgn.dashboard.plots import (
@@ -453,6 +454,11 @@ def explorer():
     scatter_plotted_n = min(int(len(e.plot_df)), scatter_cap)
     preload_limit = explorer_initial_preload_image_limit(scatter_plotted_n)
     preload_cache_step = explorer_cache_size_power10_step(scatter_plotted_n)
+    show_volume_explorer = explorer_volumes_eligible(e)
+
+    if show_volume_explorer:  # ready for the page's first decode
+        start_decode_workers(e)
+
     return render_template(
         "particle_explorer.html",
         numeric_cols=axis_cols,
@@ -467,7 +473,7 @@ def explorer():
         preload_cache_step=preload_cache_step,
         preload_cpus=pc,
         preload_cache_time_hint=format_preload_cache_time_hint(pc),
-        show_volume_explorer=explorer_volumes_eligible(e),
+        show_volume_explorer=show_volume_explorer,
         explorer_scatter_max_points=_particle_explorer_scatter_max_points(),
         explorer_scatter_cap_from_env=_particle_explorer_scatter_cap_from_env(),
         scatter_plotted_n=scatter_plotted_n,

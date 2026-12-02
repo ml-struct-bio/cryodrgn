@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures.thread  # noqa: F401  (see _stop_live_chimerax)
+import contextlib
+import ctypes
 import functools
 import html
 import io
+import itertools
 import logging
 import math
 import os
@@ -25,15 +28,18 @@ import re
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+from cryodrgn.dashboard.tempdirs import make_tempdir, session_root
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +94,7 @@ def chimerax_path() -> str:
 
     When the dashboard was started without ``CHIMERAX_PATH``, the UI can save a path
     in the Flask session; the server mirrors that into ``os.environ`` on each request
-    so ChimeraX subprocesses (including joblib workers) see the same executable.
+    so ChimeraX subprocesses (including the render processes) see the same executable.
     """
     p = os.environ.get("CHIMERAX_PATH", "").strip()
     if not p:
@@ -178,8 +184,8 @@ def _run_in_environ(environ: dict[str, str | None], func, *args, **kwargs):
 
 
 def _carrying_chimerax_environ(func):
-    """``func`` as a task for joblib's worker processes that first takes on the
-    server's ChimeraX environment of this moment. A worker keeps the environment it
+    """``func`` as a task for the render processes that first takes on the server's
+    ChimeraX environment of this moment. A worker keeps the environment it
     started with, and the workers are reused: one started before the user named
     ChimeraX in the header, or before ``--offscreen`` failed, would not know.
     """
@@ -191,6 +197,31 @@ def _carrying_chimerax_environ(func):
 _SHARED_XVFB_LOCK = threading.Lock()
 _SHARED_XVFB_PROC: subprocess.Popen | None = None
 _SHARED_XVFB_DISPLAY: str | None = None
+_SHARED_XVFB_EXIT_HOOK = False
+
+# How long Xvfb may take to say which display it took.
+XVFB_START_TIMEOUT_S = 10.0
+
+
+def _signal_when_its_thread_ends():
+    """What a child runs before its program starts, on Linux: the kernel is to send it
+    SIGTERM when the thread that started it ends, as all of them do when this process
+    is killed (``prctl(PR_SET_PDEATHSIG)``). libc is found here, so that the child makes
+    one C call between fork and exec. ``None`` elsewhere: Xvfb then ends with the exit
+    hook of this process only.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+
+    try:
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (OSError, AttributeError):
+        return None
+
+    return functools.partial(prctl, 1, int(signal.SIGTERM), 0, 0, 0)
+
+
+_SIGNAL_WHEN_ITS_THREAD_ENDS = _signal_when_its_thread_ends()
 
 
 def _shutdown_shared_xvfb() -> None:
@@ -212,13 +243,93 @@ def _shutdown_shared_xvfb() -> None:
             pass
 
 
+def _start_xvfb(xvfb_bin: str) -> tuple[subprocess.Popen, str]:
+    """Start Xvfb on a display it chooses itself; return it and its ``DISPLAY`` value.
+
+    With ``-displayfd`` the X server takes the first display whose socket it can bind,
+    which two servers never both do, and writes the number to a pipe once it accepts
+    connections; it makes no lock file. A thread of this process starts it, then waits
+    for it to end: on Linux Xvfb is sent SIGTERM when that thread ends, so a process
+    that is killed takes its Xvfb with it (which removes its socket as it ends). The
+    signal follows the thread that started Xvfb, not the process: started from the
+    thread of a request, Xvfb would end with the request.
+    """
+    started: dict = {}
+    ready = threading.Event()
+    said = tempfile.TemporaryFile()  # not a pipe, which nobody reads and which fills up
+
+    def keep() -> None:
+        read_end, write_end = os.pipe()
+        try:
+            proc = subprocess.Popen(
+                [xvfb_bin, "-displayfd", str(write_end), "-screen", "0", "1024x768x24"]
+                + ["-nolisten", "tcp"],
+                pass_fds=(write_end,),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=said,
+                start_new_session=True,  # the terminal's Ctrl-C and hangup stay away
+                preexec_fn=_SIGNAL_WHEN_ITS_THREAD_ENDS,
+            )
+        except OSError as err:
+            os.close(read_end)
+            started["error"] = str(err)
+            ready.set()
+
+            return
+        finally:
+            os.close(write_end)
+
+        started["proc"] = proc
+        with os.fdopen(read_end, "rb") as told:  # nothing when it ends first
+            started["display"] = told.readline().decode("ascii", "replace").strip()
+
+        ready.set()
+        proc.wait()
+
+    threading.Thread(target=keep, name="cryodrgn-xvfb", daemon=True).start()
+    in_time = ready.wait(XVFB_START_TIMEOUT_S)
+    proc, display = started.get("proc"), started.get("display", "")
+
+    if in_time and display.isdigit():
+        said.close()
+
+        return proc, f":{display}"
+
+    if proc is not None:
+        proc.kill()
+        proc.wait()
+
+    said.seek(0)
+    words = said.read().decode("utf-8", "replace").strip()
+    said.close()
+
+    if "Unrecognized option: -displayfd" in words:
+        raise ChimeraxUnavailableError(
+            f"{xvfb_bin} cannot choose a display of its own (-displayfd, an option of "
+            "X.Org's servers since 1.13): install a newer Xvfb, or set "
+            "CRYODRGN_CHIMERAX_XVFB=0 if your ChimeraX build supports true offscreen."
+        )
+
+    if not in_time:
+        why = f"it named no display within {XVFB_START_TIMEOUT_S:g} s"
+    else:
+        why = started.get("error") or words[-800:] or f"it ended with {proc.returncode}"
+
+    raise ChimeraxUnavailableError(
+        f"Could not start Xvfb for ChimeraX rendering: {why}"
+    )
+
+
 def _ensure_shared_xvfb_display() -> str:
     """Start (or reuse) a process-local ``Xvfb`` and return its ``DISPLAY`` value.
 
-    Prefer a managed ``Xvfb`` over ``xvfb-run`` so parallel joblib workers do not race
+    Prefer a managed ``Xvfb`` over ``xvfb-run`` so parallel render processes do not race
     on ``xvfb-run`` cleanup (which can yield exit code 1 after a successful render).
+    Each process that draws (the server, the render processes) has its own, on a display
+    of its own (``_start_xvfb``).
     """
-    global _SHARED_XVFB_PROC, _SHARED_XVFB_DISPLAY
+    global _SHARED_XVFB_PROC, _SHARED_XVFB_DISPLAY, _SHARED_XVFB_EXIT_HOOK
     with _SHARED_XVFB_LOCK:
         if (
             _SHARED_XVFB_PROC is not None
@@ -231,51 +342,17 @@ def _ensure_shared_xvfb_display() -> str:
             raise ChimeraxUnavailableError(
                 "ChimeraX image saves need OpenGL, but --offscreen/OSMesa is unavailable "
                 "on this host and Xvfb was not found on PATH. Install Xvfb "
-                "(e.g. xorg-x11-server-Xvfb), set a working DISPLAY, or set "
-                "CRYODRGN_CHIMERAX_XVFB=0 if your ChimeraX build supports true offscreen."
+                "(e.g. xorg-x11-server-Xvfb), or set CRYODRGN_CHIMERAX_XVFB=0 if your "
+                "ChimeraX build supports true offscreen."
             )
-        last_err = ""
-        for display_num in range(90, 200):
-            lock_path = f"/tmp/.X{display_num}-lock"
-            if os.path.exists(lock_path):
-                continue
-            display = f":{display_num}"
-            try:
-                proc = subprocess.Popen(
-                    [
-                        xvfb_bin,
-                        display,
-                        "-screen",
-                        "0",
-                        "1024x768x24",
-                        "-nolisten",
-                        "tcp",
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-            except OSError as err:
-                last_err = str(err)
-                continue
-            # Brief settle; abort if Xvfb dies immediately (display taken, etc.).
-            time.sleep(0.2)
-            if proc.poll() is not None:
-                err_txt = ""
-                try:
-                    err_txt = (proc.stderr.read() if proc.stderr else "") or ""
-                except Exception:
-                    pass
-                last_err = err_txt.strip() or f"Xvfb exited with {proc.returncode}"
-                continue
-            _SHARED_XVFB_PROC = proc
-            _SHARED_XVFB_DISPLAY = display
+
+        _SHARED_XVFB_PROC, _SHARED_XVFB_DISPLAY = _start_xvfb(xvfb_bin)
+
+        if not _SHARED_XVFB_EXIT_HOOK:
             atexit.register(_shutdown_shared_xvfb)
-            return display
-        raise ChimeraxUnavailableError(
-            "Could not start Xvfb for ChimeraX rendering"
-            + (f": {last_err}" if last_err else ".")
-        )
+            _SHARED_XVFB_EXIT_HOOK = True
+
+        return _SHARED_XVFB_DISPLAY
 
 
 class ChimeraxTimeoutError(RuntimeError):
@@ -406,7 +483,7 @@ def _chimerax_subprocess(
             f"ChimeraX did not finish within {limit:g} s and was stopped."
         ) from None
     except BaseException:
-        # Interrupted otherwise (Ctrl-C reaches a joblib worker, not ChimeraX).
+        # Interrupted otherwise (Ctrl-C reaches a render process, not ChimeraX).
         _end_chimerax_session(proc)
         raise
     finally:
@@ -434,8 +511,34 @@ def _chimerax_errors(err: str, log_path: str | None) -> list[str]:
     return said
 
 
+class RenderSkipped(Exception):
+    """A render that started no ChimeraX: another render of its request had failed
+    (``run_chimerax_cmds``'s ``stop``).
+    """
+
+
+@contextlib.contextmanager
+def _unless_stopped(stop: threading.Event | None):
+    """The block, unless ``stop`` is set (then ``RenderSkipped``); a failure in it sets
+    ``stop``.
+    """
+    if stop is not None and stop.is_set():
+        raise RenderSkipped("Another render of the request failed.")
+
+    try:
+        yield
+    except BaseException:
+        if stop is not None:
+            stop.set()
+
+        raise
+
+
 def run_chimerax_cmds(
-    cmds: list[str], *, images: Sequence[str] = ()
+    cmds: list[str],
+    *,
+    images: Sequence[str] = (),
+    stop: threading.Event | None = None,
 ) -> tuple[str, str]:
     """Run ChimeraX with semicolon-separated commands (offscreen or Xvfb).
 
@@ -446,6 +549,11 @@ def run_chimerax_cmds(
 
     ``images`` are the files the commands save. In a window ChimeraX ends with 0
     whatever failed, so a missing image is the failure, told in ChimeraX's words.
+
+    ``stop``, an event of the renders of one request: once it is set, ChimeraX is not
+    started (``RenderSkipped``). It is looked at once a slot is taken, and a failure
+    sets it before the slot is given back: a render that waits for a slot when another
+    fails starts no ChimeraX.
     """
     cx = chimerax_path()
     if _env_truthy_flag("CRYODRGN_CHIMERAX_XVFB") is False:
@@ -460,7 +568,7 @@ def run_chimerax_cmds(
 
     last_out, last_err, last_code = "", "", 0
     said: list[str] = []
-    with _CHIMERAX_SLOT_SEM, tempfile.TemporaryDirectory(
+    with _CHIMERAX_SLOT_SEM, _unless_stopped(stop), tempfile.TemporaryDirectory(
         prefix="cryodrgn_chimerax_log_"
     ) as log_dir:
         for attempt_idx, xvfb in enumerate(attempts):
@@ -481,27 +589,32 @@ def run_chimerax_cmds(
                 last_code = 70
             break
 
-    if last_code == 0:
-        missing = [os.path.basename(p) for p in images if not os.path.isfile(p)]
-        if missing:
+        # Raised in the slot still, so that ``stop`` is set before the slot is free.
+        if last_code == 0:
+            missing = [os.path.basename(p) for p in images if not os.path.isfile(p)]
+
+            if missing:
+                raise RuntimeError(
+                    f"ChimeraX drew no image ({', '.join(missing[:3])}"
+                    f"{' and more' if len(missing) > 3 else ''}).\n"
+                    + ("\n".join(said) or "ChimeraX said nothing about it.")
+                )
+
+        if last_code != 0:
+            hint = ""
+
+            if _chimerax_opengl_unavailable(last_out, last_err):
+                hint = (
+                    "\nChimeraX could not create an OpenGL context for image saves. "
+                    "On headless hosts install Xvfb and retry (or export "
+                    "CRYODRGN_CHIMERAX_XVFB=1). If --offscreen/OSMesa works on this "
+                    "machine, export CRYODRGN_CHIMERAX_XVFB=0."
+                )
+
             raise RuntimeError(
-                f"ChimeraX drew no image ({', '.join(missing[:3])}"
-                f"{' and more' if len(missing) > 3 else ''}).\n"
-                + ("\n".join(said) or "ChimeraX said nothing about it.")
+                f"ChimeraX exited with {last_code}.{hint}\n{last_err}\n{last_out}"
             )
 
-    if last_code != 0:
-        hint = ""
-        if _chimerax_opengl_unavailable(last_out, last_err):
-            hint = (
-                "\nChimeraX could not create an OpenGL context for image saves. "
-                "On headless hosts install Xvfb and retry (or export "
-                "CRYODRGN_CHIMERAX_XVFB=1). If --offscreen/OSMesa works on this "
-                "machine, export CRYODRGN_CHIMERAX_XVFB=0."
-            )
-        raise RuntimeError(
-            f"ChimeraX exited with {last_code}.{hint}\n{last_err}\n{last_out}"
-        )
     return last_out, last_err
 
 
@@ -951,11 +1064,79 @@ def chimerax_iso_response_fields(
     }
 
 
-# Match ``cryodrgn.commands_utils.make_movies`` epilogue for surface display.
-_CHIMERAX_VOLUME_DISPLAY_POLISH: tuple[str, ...] = (
-    "surface dust all size 10",
-    "lighting soft",
-)
+# The specks ChimeraX hides of a volume (``surface dust``): the pieces of its surface no
+# longer than this, the longest side of a piece's box in A. It is a tenth of the map's
+# longest side, and 10 A at the most, as ``cryodrgn.commands_utils.make_movies`` hides
+# them: maps 100 A across or more are drawn as with that, and a map of 30 A (64 voxels
+# of 0.47 A) keeps its main piece, 9 to 10 A long at 2 SDs, which 10 A hides. ChimeraX's
+# own Hide Dust hides pieces up to ten voxels long: 30 A at 3 A a voxel.
+DUST_SIZE_A = 10.0
+DUST_FRACTION_OF_MAP = 0.1
+
+
+def _map_extent_a(mrc_path: str) -> float | None:
+    """The longest side of the map at ``mrc_path``, in A, as ChimeraX reads it from the
+    header: the grid times its step along each axis (``xlen / mx`` and so on, 1 A
+    without a cell); ``None`` when the header cannot be read. It is read here, not with
+    ``cryodrgn.mrcfile``, which imports torch: a second and half a GB more in each
+    render process.
+    """
+    try:
+        with open(mrc_path, "rb") as fh:
+            head = fh.read(76)
+    except OSError:
+        return None
+
+    if len(head) < 76:
+        return None
+
+    # The byte order is the one in which the first size is a size, as in ChimeraX.
+    order = "<" if 0 < struct.unpack_from("<i", head)[0] < 65536 else ">"
+    columns_rows_sections = struct.unpack_from(order + "3i", head, 0)
+    sampling = struct.unpack_from(order + "3i", head, 28)
+    cell = struct.unpack_from(order + "3f", head, 40)
+    axes = struct.unpack_from(order + "3i", head, 64)
+
+    if min(columns_rows_sections) < 1:
+        return None
+
+    grid = list(columns_rows_sections)
+
+    if sorted(axes) == [1, 2, 3]:  # the axis of the columns, the rows and the sections
+        for size, axis in zip(columns_rows_sections, axes):
+            grid[axis - 1] = size
+
+    if all(count > 0 for count in sampling) and all(length > 0 for length in cell):
+        steps = [length / count for length, count in zip(cell, sampling)]
+    else:
+        steps = [1.0, 1.0, 1.0]
+
+    return max(size * step for size, step in zip(grid, steps))
+
+
+def chimerax_dust_size(mrc_path: str) -> float:
+    """The ``surface dust`` size of the map at ``mrc_path``, in A: a tenth of its
+    longest side, ``DUST_SIZE_A`` at the most and when its header cannot be read
+    (ChimeraX then says what is wrong with the file).
+    """
+    extent = _map_extent_a(mrc_path)
+
+    if extent is None or not math.isfinite(extent) or extent <= 0:
+        return DUST_SIZE_A
+
+    return min(DUST_SIZE_A, DUST_FRACTION_OF_MAP * extent)
+
+
+def _chimerax_volume_display_polish(mrc_path: str) -> list[str]:
+    """How a volume is drawn once its level is set: its specks hidden
+    (``chimerax_dust_size``), in soft light.
+    """
+    return [
+        f"surface dust all size {chimerax_dust_size(mrc_path):.4g}",
+        "lighting soft",
+    ]
+
+
 # ChimeraX ``view pad`` fraction for landscape cycle stills (zoom-to-fit in frame).
 # The view commands name no model: ``view #1 orient`` and ``view #1 pad`` fail when the
 # volume shows nothing at its level (every piece smaller than the dust ChimeraX hides,
@@ -1008,6 +1189,16 @@ def _chimerax_view_cmds(
     return cmds
 
 
+def _chimerax_level_cmd(volume_level: float | None) -> str:
+    """The contour level of a drawing, still or rotating: the one the page asks for,
+    else 2 SDs (``sdLevel``), as the dashboard's stills are drawn by default.
+    """
+    if volume_level is not None and np.isfinite(float(volume_level)):
+        return f"volume #1 level {float(volume_level):g} "
+
+    return f"volume #1 sdLevel {_DEFAULT_CHIMERAX_SD_LEVEL:g} "
+
+
 def chimerax_render_cmds(
     mrc_path: str,
     out_png: str,
@@ -1031,12 +1222,9 @@ def chimerax_render_cmds(
         f"open {qvol} name {vol_name} ",
         "set bgColor white ",
         f"volume color {vc} ",
+        _chimerax_level_cmd(volume_level),
     ]
-    if volume_level is not None and np.isfinite(float(volume_level)):
-        cmds.append(f"volume #1 level {float(volume_level):g} ")
-    else:
-        cmds.append(f"volume #1 sdLevel {_DEFAULT_CHIMERAX_SD_LEVEL:g} ")
-    cmds.extend(_CHIMERAX_VOLUME_DISPLAY_POLISH)
+    cmds.extend(_chimerax_volume_display_polish(mrc_path))
     cmds += _chimerax_view_cmds(view_matrix_camera, view_turns)
     if turn_y is not None:
         cmds.append(f"turn y {turn_y} ")
@@ -1062,8 +1250,11 @@ def render_static_png(
     view_matrix_camera: str | None = None,
     report_view_matrix: bool = False,
     fit_volume_in_view: bool = False,
+    stop: threading.Event | None = None,
 ) -> str | None:
-    """Single ChimeraX view, with optional base-view turns."""
+    """Single ChimeraX view, with optional base-view turns; ``stop`` as for
+    ``run_chimerax_cmds``.
+    """
     matrix_log = os.path.splitext(out_png)[0] + "_view_matrix.html"
     cmds = _chimerax_render_cmds(
         mrc_path,
@@ -1079,7 +1270,7 @@ def render_static_png(
         view_matrix_log_path=matrix_log if report_view_matrix else None,
         fit_volume_in_view=fit_volume_in_view,
     )
-    out, err = run_chimerax_cmds(cmds, images=[out_png])
+    out, err = run_chimerax_cmds(cmds, images=[out_png], stop=stop)
     _mpl_retrim_png(
         out_png,
         dpi,
@@ -1185,13 +1376,7 @@ def render_static_pngs_parallel(
     if n_jobs <= 1:
         pairs.extend(_one(t) for t in rest)
     else:
-        try:
-            from joblib import Parallel, delayed
-
-            task = delayed(_carrying_chimerax_environ(_one))
-            pairs.extend(Parallel(n_jobs=n_jobs)(task(t) for t in rest))
-        except ImportError:
-            pairs.extend(_one(t) for t in rest)
+        pairs.extend(render_in_pool(_one, [(t,) for t in rest], n_jobs=n_jobs))
     pairs.sort(key=lambda x: x[0])
     return [p for _, p in pairs]
 
@@ -1230,19 +1415,23 @@ def chimerax_rotation_session_cmds(
     dpi: int,
     *,
     volume_color: str | None = None,
+    volume_level: float | None = None,
     view_turns: Sequence[ChimeraxViewTurn] | None = None,
     view_matrix_camera: str | None = None,
     report_view_matrix: bool = False,
     vol_name: str = "vol000",
 ) -> tuple[list[str], str | None]:
-    """Build one ChimeraX script: open once, save each rotation, single exit."""
+    """Build one ChimeraX script: open once, save each rotation, single exit. The
+    volume is drawn at the level of the stills (``_chimerax_level_cmd``).
+    """
     qvol = shlex.quote(mrc_path)
     vc = chimerax_volume_color_spec(volume_color)
     cmds: list[str] = [
         f"open {qvol} name {vol_name} ",
         "set bgColor white ",
         f"volume color {vc} ",
-        *_CHIMERAX_VOLUME_DISPLAY_POLISH,
+        _chimerax_level_cmd(volume_level),
+        *_chimerax_volume_display_polish(mrc_path),
     ]
     matrix_log: str | None = None
     cmds += _chimerax_view_cmds(view_matrix_camera, view_turns)
@@ -1272,6 +1461,7 @@ class RotationVolumeInSession:
     view_turns: Sequence[ChimeraxViewTurn] | None = None
     view_matrix_camera: str | None = None
     report_view_matrix: bool = False
+    volume_level: float | None = None
 
 
 def chimerax_multi_volume_rotation_session_cmds(
@@ -1290,7 +1480,8 @@ def chimerax_multi_volume_rotation_session_cmds(
             [
                 f"open {qvol} name {vol.vol_name} ",
                 f"volume color {vc} ",
-                *_CHIMERAX_VOLUME_DISPLAY_POLISH,
+                _chimerax_level_cmd(vol.volume_level),
+                *_chimerax_volume_display_polish(vol.mrc_path),
                 *_chimerax_view_cmds(vol.view_matrix_camera, vol.view_turns),
             ]
         )
@@ -1364,6 +1555,7 @@ def render_rotating_gif_single_session(
     dpi: int = 100,
     volume_color: str | None = None,
     volume_colors: Sequence[str] | None = None,
+    volume_level: float | None = None,
     corner_label: str | None = None,
     view_turns: Sequence[ChimeraxViewTurn] | None = None,
     view_matrix_camera: str | None = None,
@@ -1371,7 +1563,9 @@ def render_rotating_gif_single_session(
     landscape_rotate: bool = False,
     gif_duration_s: float | None = None,
 ) -> str | None:
-    """One ChimeraX subprocess per volume (all rotation frames in one session)."""
+    """One ChimeraX subprocess per volume (all rotation frames in one session), at
+    ``volume_level`` (else 2 SDs, as the stills).
+    """
 
     gif_frames = max(4, int(gif_frames))
     frame_rots = rotation_turn_y_increments(gif_frames)
@@ -1403,6 +1597,7 @@ def render_rotating_gif_single_session(
             frame_pngs,
             dpi,
             volume_color=volume_color,
+            volume_level=volume_level,
             view_turns=view_turns,
             view_matrix_camera=view_matrix_camera,
             report_view_matrix=report_view_matrix,
@@ -1472,6 +1667,7 @@ def _render_landscape_rotate_spec(
         dpi=dpi,
         volume_color=spec.get("volume_color"),
         volume_colors=per_frame,
+        volume_level=spec.get("volume_level"),
         view_turns=spec.get("view_turns"),
         view_matrix_camera=spec.get("view_matrix_camera"),
         report_view_matrix=bool(spec.get("report_view_matrix")),
@@ -1541,6 +1737,7 @@ def render_multi_volume_rotate_session(
                     view_turns=spec.get("view_turns"),
                     view_matrix_camera=spec.get("view_matrix_camera"),
                     report_view_matrix=bool(spec.get("report_view_matrix")),
+                    volume_level=spec.get("volume_level"),
                 )
             )
         cmds, matrix_log = chimerax_multi_volume_rotation_session_cmds(volumes, dpi)
@@ -1600,15 +1797,9 @@ def render_landscape_rotate_gifs(
             if len(groups) == 1:
                 pairs = _render_group(groups[0])
             else:
-                try:
-                    from joblib import Parallel, delayed
-
-                    task = delayed(_carrying_chimerax_environ(_render_group))
-                    batch_results = Parallel(n_jobs=len(groups))(
-                        task(g) for g in groups
-                    )
-                except ImportError:
-                    batch_results = [_render_group(g) for g in groups]
+                batch_results = render_in_pool(
+                    _render_group, [(g,) for g in groups], n_jobs=len(groups)
+                )
                 pairs = [p for batch in batch_results for p in batch]
             pairs.sort(key=lambda x: x[0])
             return pairs
@@ -1616,15 +1807,325 @@ def render_landscape_rotate_gifs(
         n_jobs = landscape_rotate_parallel_jobs(ncpus, n_vol)
         if strategy == "serial_session" or n_jobs <= 1:
             return [_one(s) for s in specs]
-        try:
-            from joblib import Parallel, delayed
 
-            task = delayed(_carrying_chimerax_environ(_one))
+        return render_in_pool(_one, [(s,) for s in specs], n_jobs=n_jobs)
 
-            return Parallel(n_jobs=n_jobs)(task(s) for s in specs)
-        except ImportError:
-            return [_one(s) for s in specs]
     return []
+
+
+# ---------------------------------------------------------------------------
+# The processes that draw several volumes at once: a pool of the dashboard's own
+# ---------------------------------------------------------------------------
+
+# How many processes draw at once, for all requests together (each runs one ChimeraX
+# start at a time), and how long one stays when it has nothing to draw. They are not
+# joblib's workers: joblib ends all of its workers when one of its tasks fails, and two
+# calls of other sizes at once can wait for each other for ever.
+RENDER_POOL_SIZE = PARALLEL_VOLUME_JOB_CAP
+RENDER_POOL_IDLE_S = 300.0
+
+# The thread counts that the render processes, and the ChimeraX they start, are given.
+_THREAD_VARIABLES = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMBA_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+
+@dataclass(frozen=True)
+class _StopFile:
+    """``threading.Event``'s ``is_set``, ``set`` and ``clear`` for the tasks of one call
+    to the render pool, in whichever process they run: a file of the server's, there
+    once it is set.
+    """
+
+    path: str
+
+    def is_set(self) -> bool:
+        return os.path.exists(self.path)
+
+    def set(self) -> None:
+        with contextlib.suppress(OSError):  # the server's folder is gone: it is ending
+            open(self.path, "a").close()
+
+    def clear(self) -> None:
+        with contextlib.suppress(OSError):
+            os.remove(self.path)
+
+
+def _render_outcome(task, args: tuple, stop: _StopFile | None = None) -> tuple:
+    """``task(*args)`` in a render process: ``(True, value)``, or ``(False, (kind,
+    message))`` for what it raised. It never raises: what it raised keeps its kind,
+    which the routes answer with 503, 400 or 500 (``_RENDER_FAILURES``), where the pool
+    would only say that the render did not run (``_outcome_of``); and an error that
+    cannot be sent back (it does not pickle here, or does not unpickle in the server)
+    would break the pool that the other requests' renders run in.
+
+    ``stop`` is set once a task of its call has failed: a task that begins then does
+    not run (``"skipped"``), and one that fails sets it before its process takes
+    another task.
+    """
+    if stop is not None and stop.is_set():
+        return False, ("skipped", "Another render of the request failed.")
+
+    try:
+        return True, task(*args)
+    except ChimeraxUnavailableError as err:
+        failure = ("unavailable", str(err))
+    except ChimeraxTimeoutError as err:
+        failure = ("timeout", str(err))
+    except ValueError as err:
+        failure = ("value", str(err))
+    except BaseException as err:  # Ctrl-C in the terminal reaches these processes too
+        failure = ("error", str(err) or type(err).__name__)
+
+    if stop is not None:
+        stop.set()
+
+    return False, failure
+
+
+# What each kind of failure of ``_render_outcome`` is raised as in the request: the
+# routes answer the first with 503 (``need_chimerax``), the third with 400, all else
+# with 500.
+_RENDER_FAILURES = {
+    "unavailable": ChimeraxUnavailableError,
+    "timeout": ChimeraxTimeoutError,
+    "value": ValueError,
+}
+
+
+def _outcome_of(future) -> tuple:
+    """The ``_render_outcome`` of a task, or what the pool says of a task it could not
+    run: ``"broken"`` when a render process ended while the task was in the pool
+    (killed, or out of memory, maybe while it ran another request's task), else when the
+    pool was stopped or could not send the task.
+    """
+    from joblib.externals.loky import BrokenProcessPool
+
+    try:
+        return future.result()
+    except BrokenProcessPool as err:
+        return False, ("broken", f"A render process ended while it drew: {err}")
+    except BaseException as err:
+        return False, ("error", f"The render did not run ({type(err).__name__}): {err}")
+
+
+class _RenderPool:
+    """The processes that draw volumes for every request: loky's
+    ``ProcessPoolExecutor`` of ``RENDER_POOL_SIZE`` processes, made when first needed
+    and made again when it broke (one of its processes died). Their temporary folders,
+    and those of the ChimeraX they start, are in a folder of this process's own
+    (``TMPDIR``), which goes when it ends: renders killed as it stops leave none.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._executor = None
+        self._closed = False
+        self._exit_hook = False
+        self._counting = threading.Lock()
+        self._under_way = 0
+        self._calls = itertools.count(1)
+
+    def _current(self):
+        from joblib.externals.loky import ProcessPoolExecutor, cpu_count
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("The dashboard is stopping: nothing more is drawn.")
+
+            if self._executor is None:
+                # As joblib gives its workers: this process's counts when it sets
+                # them, else its CPUs shared out between the processes.
+                share = str(max(1, cpu_count() // RENDER_POOL_SIZE))
+                env = {name: os.environ.get(name, share) for name in _THREAD_VARIABLES}
+                env["TMPDIR"] = make_tempdir(prefix="cryodrgn_render_")
+                self._executor = ProcessPoolExecutor(
+                    max_workers=RENDER_POOL_SIZE,
+                    timeout=RENDER_POOL_IDLE_S,
+                    env=env,
+                )
+
+            return self._executor
+
+    def _forget(self, executor) -> None:
+        with self._lock:
+            if self._executor is executor:
+                self._executor = None
+
+    def _submit(self, task, args: tuple, stop: _StopFile):
+        """``task(*args)`` sent to the pool, through ``_render_outcome`` with ``stop``:
+        a new executor takes it when the one of the moment is broken, or was stopped
+        meanwhile.
+        """
+        from joblib.externals.loky import BrokenProcessPool
+        from joblib.externals.loky.process_executor import ShutdownExecutorError
+
+        executor = self._current()
+        try:
+            future = executor.submit(_render_outcome, task, args, stop)
+        except (BrokenProcessPool, ShutdownExecutorError):
+            self._forget(executor)
+            future = self._current().submit(_render_outcome, task, args, stop)
+
+        with self._counting:
+            self._under_way += 1
+
+        future.add_done_callback(self._done)
+        self._close_at_exit()
+
+        return future
+
+    def _done(self, _future) -> None:
+        with self._counting:
+            self._under_way -= 1
+
+    def _close_at_exit(self) -> None:
+        """Close the pool as this process exits, before loky's own exit hook, which
+        waits for the renders under way. Both are hooks of
+        ``threading._register_atexit``, which run last registered first, and loky
+        registered its own as it started its first executor, before any task was sent
+        here.
+        """
+        with self._lock:
+            hooked, self._exit_hook = self._exit_hook, True
+
+        if hooked:
+            return
+
+        try:
+            if hasattr(threading, "_register_atexit"):
+                threading._register_atexit(self.close)
+            else:
+                atexit.register(self.close)
+        except RuntimeError:  # this process is exiting already
+            pass
+
+    def run(self, func, arg_tuples: Sequence[tuple], *, n_jobs: int) -> list:
+        """``func(*args)`` for each of ``arg_tuples`` in the pool's processes, at most
+        ``n_jobs`` of them at once, each as a task that takes on the server's ChimeraX
+        environment of this moment (``_carrying_chimerax_environ``); their values, in
+        order. Once one has failed, none of them begins: no more are sent, and those
+        sent that wait for a process end at once when one takes them, as the failure is
+        marked for them (``_StopFile``) before its process takes another task. The
+        first failure is raised once all that were sent have ended: the files of those
+        under way are in folders that the caller removes then. Other requests' renders,
+        in the same processes, go on. A task in the pool when one of its processes ended
+        is sent once more, to a new pool.
+        """
+        from joblib.externals.loky import FIRST_COMPLETED, wait
+
+        task = _carrying_chimerax_environ(func)
+        name = f"cryodrgn_render_failed_{next(self._calls)}"
+        stop = _StopFile(os.path.join(session_root(), name))
+        queued = [(i, tuple(args), False) for i, args in enumerate(arg_tuples)]
+        values: list = [None] * len(queued)
+        running: dict = {}
+        failure = None
+        try:
+            while running or (queued and failure is None):
+                while queued and failure is None and len(running) < max(1, n_jobs):
+                    i, args, again = queued.pop(0)
+                    try:
+                        running[self._submit(task, args, stop)] = (i, args, again)
+                    except Exception as err:  # stopping, or no process can start
+                        failure = ("error", f"Could not draw: {err}")
+                        stop.set()
+
+                done, _ = wait(tuple(running), return_when=FIRST_COMPLETED)
+                for future in done:
+                    i, args, again = running.pop(future)
+                    ok, value = _outcome_of(future)
+
+                    if ok:
+                        values[i] = value
+                    elif value[0] == "broken" and not again:
+                        queued.insert(0, (i, args, True))
+                    elif failure is None or failure[0] == "skipped":
+                        # The failure's own words, rather than a skipped task's.
+                        failure = value
+                        stop.set()
+        finally:
+            for future in running:  # interrupted: what has not started does not
+                future.cancel()
+
+            stop.clear()
+
+        if failure is not None:
+            kind, message = failure
+            raise _RENDER_FAILURES.get(kind, RuntimeError)(message)
+
+        return values
+
+    def pids(self) -> list:
+        """The process ids of the render processes of this moment."""
+        with self._lock:
+            executor = self._executor
+
+        processes = getattr(executor, "_processes", None) or {}
+
+        return sorted(processes.copy())
+
+    def stop(self) -> None:
+        """Let the render processes go once the renders under way are done; each ends
+        its virtual display as it exits. The next render starts new ones, which take on
+        the environment of that moment.
+        """
+        with self._lock:
+            executor, self._executor = self._executor, None
+
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    def close(self) -> None:
+        """End the render processes and refuse later renders, without waiting for a
+        render under way: while one is, they are killed with what they started (its
+        request fails; each virtual display leaves its socket file, which the next
+        ``-displayfd`` start of the same user takes over), else they are let go.
+        """
+        with self._lock:
+            executor, self._executor = self._executor, None
+            self._closed = True
+
+        with self._counting:
+            busy = self._under_way > 0
+
+        if executor is not None:
+            executor.shutdown(wait=True, kill_workers=busy)
+
+
+_RENDER_POOL = _RenderPool()
+
+
+def render_in_pool(func, arg_tuples: Sequence[tuple], *, n_jobs: int) -> list:
+    """``func(*args)`` for each of ``arg_tuples``, at most ``n_jobs`` at once, in the
+    dashboard's render processes; their values, in order (``_RenderPool.run``).
+    """
+    return _RENDER_POOL.run(func, arg_tuples, n_jobs=n_jobs)
+
+
+def render_worker_pids() -> list:
+    """The process ids of the render processes, for tests and diagnostics."""
+    return _RENDER_POOL.pids()
+
+
+def stop_render_workers() -> None:
+    """End the render processes once their renders are done: new ones start with the
+    next render, in the environment of that moment (``_RenderPool.stop``).
+    """
+    _RENDER_POOL.stop()
+
+
+def close_render_workers() -> None:
+    """End the render processes now, and refuse later renders: the dashboard is
+    stopping (``_RenderPool.close``). It runs as this process exits, too.
+    """
+    _RENDER_POOL.close()
 
 
 def parallel_jobs(chimerax_cpus: int, n_tasks: int) -> int:
@@ -1704,13 +2205,7 @@ def render_landscape_cycle_static_views(
     if n_jobs <= 1 or len(views) == 1:
         pairs = [_one(i, v) for i, v in enumerate(views)]
     else:
-        try:
-            from joblib import Parallel, delayed
-
-            task = delayed(_carrying_chimerax_environ(_one))
-            pairs = Parallel(n_jobs=n_jobs)(task(i, v) for i, v in enumerate(views))
-        except ImportError:
-            pairs = [_one(i, v) for i, v in enumerate(views)]
+        pairs = render_in_pool(_one, list(enumerate(views)), n_jobs=n_jobs)
     pairs.sort(key=lambda x: x[0])
     view_matrix_text = next((m for _, _, m in pairs if m), None)
     paths = [p for _, p, _ in pairs]
@@ -1726,6 +2221,7 @@ def render_rotating_gif(
     dpi: int = 100,
     volume_color: str | None = None,
     volume_colors: Sequence[str] | None = None,
+    volume_level: float | None = None,
     corner_label: str | None = None,
     view_turns: Sequence[ChimeraxViewTurn] | None = None,
     view_matrix_camera: str | None = None,
@@ -1741,6 +2237,7 @@ def render_rotating_gif(
         dpi=dpi,
         volume_color=volume_color,
         volume_colors=volume_colors,
+        volume_level=volume_level,
         corner_label=corner_label,
         view_turns=view_turns,
         view_matrix_camera=view_matrix_camera,

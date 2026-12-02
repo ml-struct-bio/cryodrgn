@@ -6012,16 +6012,48 @@
       syncTrajectoryUiBusy();
       updateGenerateVolumesButtonLabel();
     }
-    fetch(pageCfg.urls.apiTrajectoryVolumes, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        volume_cache_id: lastTrajectoryVolumeCacheId,
+    // A reply carries the volumes that fit one string of the browser's: the rest are
+    // asked for from where it ends ("next"), one reply after the other, and put
+    // together. The first request names no "first".
+    var cacheId = lastTrajectoryVolumeCacheId;
+    function cachedVolumesFrom(first, got) {
+      var body = {
+        volume_cache_id: cacheId,
         volumes_from_cache: true,
         render_backend: backend
+      };
+      if (first > 0) body.first = first;
+      return fetch(pageCfg.urls.apiTrajectoryVolumes, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
       })
-    })
-      .then(jsonReply)
+        .then(jsonReply)
+        .then(function(res) {
+          if (myCacheFetch !== volumeCacheFetchGen) return res;
+          if (!res.ok || !res.j || !res.j.ok) return res;
+          var volumes = got.volumes.concat(res.j.volumes || []);
+          var slots = (got.slots && Array.isArray(res.j.slot_indices))
+            ? got.slots.concat(res.j.slot_indices)
+            : null;
+          var next = Math.floor(Number(res.j.next));
+          if (res.j.next != null && Number.isFinite(next) && next > first) {
+            setVolumeViewerJobStatus(
+              "Loading volumes from cache\u2026 " + volumes.length + "/" + res.j.total,
+              true
+            );
+            return cachedVolumesFrom(next, { volumes: volumes, slots: slots });
+          }
+          res.j.volumes = volumes;
+          if (slots) {
+            res.j.slot_indices = slots;
+          } else {
+            delete res.j.slot_indices;
+          }
+          return res;
+        });
+    }
+    cachedVolumesFrom(0, { volumes: [], slots: [] })
       .then(function(res) {
         if (myCacheFetch !== volumeCacheFetchGen) return;
         // Shown in the viewer selected now: the slice and 3-D viewers show the same
@@ -8889,11 +8921,28 @@
         j: { ok: true, volumes: {}, skipped_missing: true }
       });
     }
-    return fetch(pageCfg.urls.apiVolumeViewerAnalyzeVolumesBatch, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ids: loadable, target_d: VTK_TRANSFER_TARGET_D })
-    }).then(jsonReply);
+    // A reply carries the volumes that fit one string of the browser's: the ids it
+    // leaves ("next" on) are asked for again, and the replies put together.
+    function batchOf(ids, got) {
+      return fetch(pageCfg.urls.apiVolumeViewerAnalyzeVolumesBatch, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: ids, target_d: VTK_TRANSFER_TARGET_D })
+      })
+        .then(jsonReply)
+        .then(function(res) {
+          if (!res.ok || !res.j || !res.j.ok) return res;
+          Object.assign(got, res.j.volumes || {});
+          var next = Math.floor(Number(res.j.next));
+          if (res.j.next != null && Number.isFinite(next) && next > 0
+              && next < ids.length) {
+            return batchOf(ids.slice(next), got);
+          }
+          res.j.volumes = got;
+          return res;
+        });
+    }
+    return batchOf(loadable, {});
   }
 
   function applyManualVolumeSlots(slots, ids, opts) {
@@ -11739,8 +11788,9 @@
     }
     var myPoll = ++decodeProgressPollGen;
     // The server knows a job only from when it begins it (after computing the
-    // path) until it is over: unknown means done only once the job was seen.
-    var jobSeen = false;
+    // path) until it is over: unknown means done only once the job said it was
+    // (100%). Unknown before that leaves the last line as it is.
+    var jobSaidDone = false;
     applyVolumeJobProgressSnapshot({
       phase: phase,
       total: activeVolumeJobTotal(phase) || defaults.nVolumes,
@@ -11756,7 +11806,7 @@
         .then(function(res) {
           if (myPoll !== decodeProgressPollGen) return;
           if (!res.ok || !res.j || !res.j.ok) {
-            if (jobSeen && trajectoryVolumeJobInFlight() && jobId === activeVolumeJobId) {
+            if (jobSaidDone && trajectoryVolumeJobInFlight() && jobId === activeVolumeJobId) {
               var assembleTotal = volumeJobScopedTotal(defaults, phase);
               var assembling = (phase === "chimerax")
                 ? chimeraxRenderingStatusMessage(
@@ -11774,7 +11824,7 @@
             }
             return;
           }
-          jobSeen = true;
+          jobSaidDone = Number(res.j.percent) >= 100;
           applyVolumeJobProgressSnapshot(res.j, defaults);
         })
         .catch(function() {});
@@ -12460,11 +12510,26 @@
     return trajectoryVolumesToGenerateCount() > 0;
   }
 
+  /** Every position of the path holds a volume of the last decode, the volumes Save
+   * writes: none is a file of cryodrgn analyze or a volume of an earlier decode. */
+  function decodeCoversWholePath() {
+    var slots = lastTrajectoryVolumeCacheSlotIndices;
+    var n = latentTrajectoryPointCount();
+    return hasGeneratedTrajectoryVolumes() && Array.isArray(slots) && n > 0
+      && slots.length === n;
+  }
+
+  /** The waypoint tab, on a path that no one decode made whole: Save would leave out
+   * some of its volumes (all of them when they are cryodrgn analyze's files). */
+  function waypointPathNotDecodedWhole() {
+    return isManualTraversalMode() && !decodeCoversWholePath();
+  }
+
   function saveVolumesActionEnabled() {
     if (isInteractiveVolumeBackend()) {
       return false;
     }
-    if (isManualTraversalMode()) return false;
+    if (waypointPathNotDecodedWhole()) return false;
     if (analyzeVolumeCatalogFullyCoversPath()) return false;
     if (!lastTrajectoryVolumeCacheId) return false;
     return !trajectoryDecodeJobInFlight();
@@ -12475,7 +12540,11 @@
     if (isInteractiveVolumeBackend()) {
       return "Save volumes is only available in ChimeraX mode.";
     }
-    if (isManualTraversalMode() || analyzeVolumeCatalogFullyCoversPath()) {
+    if (waypointPathNotDecodedWhole() && hasGeneratedTrajectoryVolumes()) {
+      return "Only a path whose volumes all come from one decode can be saved; this one "
+        + "also has volumes of cryodrgn analyze or of an earlier decode.";
+    }
+    if (waypointPathNotDecodedWhole() || analyzeVolumeCatalogFullyCoversPath()) {
       return "Volumes are loaded from cryodrgn analyze output; nothing new to save.";
     }
     if (!lastTrajectoryVolumeCacheId) {
@@ -17448,7 +17517,7 @@
 
   function updateSaveVolumesButtonLabel() {
     var saveLabel;
-    if (isManualTraversalMode() || analyzeVolumeCatalogFullyCoversPath()) {
+    if (waypointPathNotDecodedWhole() || analyzeVolumeCatalogFullyCoversPath()) {
       saveLabel = "Save volumes";
     } else {
       var n = generatedTrajectoryVolumeCount > 0
@@ -24653,7 +24722,9 @@
                 });
               }, 0);
             }
-            var plotOpts = {responsive: true};
+            // A double click adds a particle to the path: Plotly's own (back to the
+            // whole plot) is off, as on the explorer's plot.
+            var plotOpts = {responsive: true, doubleClick: false};
             var p;
             if (!gd.data || gd.data.length === 0) {
               p = Plotly.newPlot(gd, fig.data, fig.layout, plotOpts);

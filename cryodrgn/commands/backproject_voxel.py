@@ -38,6 +38,7 @@ import logging
 from cryodrgn import ctf, dataset, fft, utils
 from cryodrgn.lattice import Lattice
 from cryodrgn.pose import PoseTracker
+from cryodrgn.source import parse_star
 from cryodrgn.commands_utils.fsc import calculate_cryosparc_fscs
 from cryodrgn.source import write_mrc
 
@@ -173,6 +174,75 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         default=3,
         help="Tilt angle increment per tilt in degrees (default: %(default)s)",
     )
+
+
+def _subset_to_half(values: np.ndarray) -> dict[int, int]:
+    """Map a star's ``_rlnRandomSubset`` values onto half-map ids 0 and 1.
+
+    RELION writes 1 and 2. Any other pair is kept in sorted order so the two
+    halves stay distinct.
+    """
+    uniq = sorted({int(v) for v in values})
+    if uniq == [1, 2] or uniq == [1] or uniq == [2]:
+        return {1: 0, 2: 1}
+    if len(uniq) > 2:
+        raise ValueError(
+            f"_rlnRandomSubset has more than two values {uniq}; "
+            "half-maps need exactly two subsets"
+        )
+    return {val: i for i, val in enumerate(uniq)}
+
+
+def load_random_subset(star_path: str, indices) -> np.ndarray | None:
+    """``_rlnRandomSubset`` for the images this run loads, or None if the column is absent."""
+    if not str(star_path).endswith(".star"):
+        return None
+    df, _ = parse_star(star_path)
+    if "_rlnRandomSubset" not in df.columns:
+        return None
+    if indices is not None:
+        df = df.loc[list(np.asarray(indices, dtype=int))]
+    return df["_rlnRandomSubset"].to_numpy()
+
+
+def assign_half_labels(n_images: int, particles, subset, tilt: bool):
+    """Which half-map each loaded image belongs to.
+
+    Returns ``(labels, scheme)``. ``labels`` is None for a single-particle stack
+    with no ``_rlnRandomSubset``, which keeps the alternating-image split. For a
+    tilt series every tilt of a particle gets the same label: the particle's
+    ``_rlnRandomSubset`` when the star has one, otherwise the parity of the
+    particle index.
+    """
+    if not tilt and subset is None:
+        return None, "alternating images"
+
+    labels = np.full(n_images, -1, dtype=np.int64)
+    if tilt:
+        if subset is None:
+            for p_i, tilts in enumerate(particles):
+                labels[tilts] = p_i % 2
+            scheme = "particle index"
+        else:
+            mapping = _subset_to_half(subset)
+            for p_i, tilts in enumerate(particles):
+                vals = {int(v) for v in subset[tilts]}
+                if len(vals) != 1:
+                    raise ValueError(
+                        f"Particle {p_i} has more than one _rlnRandomSubset value: "
+                        f"{sorted(vals)}"
+                    )
+                labels[tilts] = mapping[next(iter(vals))]
+            scheme = "rlnRandomSubset"
+    else:
+        mapping = _subset_to_half(subset)
+        labels = np.array([mapping[int(v)] for v in subset], dtype=np.int64)
+        scheme = "rlnRandomSubset"
+
+    missing = int((labels < 0).sum())
+    if missing:
+        raise ValueError(f"{missing} images were not assigned a half-map")
+    return labels, scheme
 
 
 def add_slice(volume, counts, ff_coord, ff, D, ctf_mul):
@@ -346,6 +416,31 @@ def main(args: argparse.Namespace) -> None:
             f"Given value must be an integer or the label 'auto'!"
         )
 
+    # Half-maps. A tilt series must not split one particle across both halves:
+    # alternating images puts the tilts of one particle into both maps, and the
+    # half-map FSC then measures the tilt geometry rather than the reconstruction.
+    half_labels = None
+    half_scheme = "alternating images"
+    if args.half_maps:
+        subset = load_random_subset(args.particles, indices)
+        if len(subset) != data.N if subset is not None else False:
+            raise ValueError(
+                f"_rlnRandomSubset has {len(subset)} rows for {data.N} loaded images"
+            )
+        particles = data.particles if args.tilt else None
+        half_labels, half_scheme = assign_half_labels(
+            data.N, particles, subset, tilt=args.tilt
+        )
+        if half_labels is None:
+            logger.info("Splitting half-maps by alternating images")
+        else:
+            logger.info(
+                "Splitting half-maps by %s: %d images in half A, %d in half B",
+                half_scheme,
+                int((half_labels == 0).sum()),
+                int((half_labels == 1).sum()),
+            )
+
     # Training loop over batches of images from the dataset
     img_count = 0
     half_odd = False
@@ -398,7 +493,17 @@ def main(args: argparse.Namespace) -> None:
         # final results for the full dataset as well as the half-maps if applicable
         ff_coord = lattice.coords[lattice_mask] @ rot
         add_slice(volume_full, counts_full, ff_coord, ff, D, ctf_mul)
-        if args.half_maps:
+        if args.half_maps and half_labels is not None:
+            labs = torch.as_tensor(half_labels[img_idxs], device=ff_coord.device)
+            for half_id, vol, cts in (
+                (0, volume_half1, counts_half1),
+                (1, volume_half2, counts_half2),
+            ):
+                sel = labs == half_id
+                if not bool(sel.any()):
+                    continue
+                add_slice(vol, cts, ff_coord[sel], ff[sel], D, ctf_mul[sel])
+        elif args.half_maps:
             even_idx = 1 if half_odd else 0
             odd_idx = 0 if half_odd else 1
             if not half_odd or B > 1:

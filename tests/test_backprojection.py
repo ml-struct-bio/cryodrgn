@@ -2,6 +2,7 @@ import pytest
 import os
 import shutil
 import argparse
+import numpy as np
 from cryodrgn.commands import backproject_voxel
 from cryodrgn.commands_utils import plot_fsc
 
@@ -287,3 +288,33 @@ class TestTiltBackprojection:
         assert os.path.exists(os.path.join(outpath, "fsc-plot2.png"))
 
         shutil.rmtree(outdir)
+
+
+def test_tilt_half_labels_keep_each_particle_together():
+    particles = [np.array([0, 1, 2]), np.array([3, 4]), np.array([5])]
+    labels, scheme = backproject_voxel.assign_half_labels(6, particles, None, tilt=True)
+    assert scheme == "particle index"
+    assert list(labels) == [0, 0, 0, 1, 1, 0]
+
+
+def test_tilt_half_labels_follow_rln_random_subset():
+    particles = [np.array([0, 1, 2]), np.array([3, 4, 5])]
+    subset = np.array([2, 2, 2, 1, 1, 1])
+    labels, scheme = backproject_voxel.assign_half_labels(
+        6, particles, subset, tilt=True
+    )
+    assert scheme == "rlnRandomSubset"
+    assert list(labels) == [1, 1, 1, 0, 0, 0]
+
+
+def test_tilt_half_labels_reject_a_mixed_particle():
+    particles = [np.array([0, 1])]
+    subset = np.array([1, 2])
+    with pytest.raises(ValueError, match="more than one"):
+        backproject_voxel.assign_half_labels(2, particles, subset, tilt=True)
+
+
+def test_single_particle_half_labels_without_a_subset_stay_alternating():
+    labels, scheme = backproject_voxel.assign_half_labels(4, None, None, tilt=False)
+    assert labels is None
+    assert scheme == "alternating images"

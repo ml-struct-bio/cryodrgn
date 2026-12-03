@@ -4,7 +4,14 @@ failures.
 Its three viewers (ChimeraX images, 2-D slices, 3-D with VTK), the pop-out gallery, the GIF
 dialog and the files it writes; the viewer panel that shows the viewer the user chose, also
 after a Reset, a failure or a late load. What the page says when the decode, the renderer or
-a request fails, and that the press that failed can be made again.
+a request fails, and that the press that failed can be made again. Among those
+failures, the catalog of analyze volumes and their markers on the plot: a reply that
+is not JSON or whose ``ok`` is false, a failure named after the markers' failure that
+their next reply leaves named, and a waypoint path handed to the direct tab while the
+catalog fails, its failure still named once the line is drawn, also on other axes
+chosen while the direct tab waits for the catalog, whose plot is drawn before the
+catalog's reply or after it, or fails after it, the line then drawn on the plot still
+shown.
 
 The server decodes and renders with the stand-ins of ``tests/dashboard/stand_ins.py`` (every
 image and every saved volume names what it stands for); journeys that save files are served

@@ -3,6 +3,16 @@
 The builder exists to hand a user a command line that works. Its journeys therefore give
 the text on the page to the parser the command itself uses (``add_args`` of
 ``cryodrgn.commands.<name>``) and compare what that parser reads with what was typed.
+
+The ``cryodrgn dashboard`` command line (``TestDashboardCLI``), on a default port and a
+port asked for that the test holds, and the port it serves on
+(``TestDashboardCLIPort``). The default port in use passed over for the next free one,
+named in a line before the link. A port asked for in use, every port tried in use, a
+port number out of range and a Unix-socket host refused before the link is printed or
+opened. A port left by a dashboard that stopped, in FIN_WAIT or TIME_WAIT, served on
+again. ``--port 0`` for 127.0.0.1, localhost, 0.0.0.0 and ::1, and an empty host served
+on 127.0.0.1. With ``--debug``, the process the reloader starts serving on the socket
+and token handed over, printing no link.
 """
 
 from __future__ import annotations
@@ -17,6 +27,7 @@ import io
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import threading
 from html.parser import HTMLParser
@@ -36,6 +47,13 @@ from cryodrgn.dashboard.command_builder_page import (
     _rewrite_root_paths,
     main as build_site,
     render_command_builder_html,
+)
+from tests.dashboard.conftest import (
+    PORT_IN_TIME_WAIT,
+    PORT_IN_USE,
+    PORT_LEFT_BY_A_DASHBOARD,
+    bound_without_reuse,
+    ports_in_a_row,
 )
 from tests.dashboard.interface_pages import VIEWPORT
 from tests.dashboard.interface_pages.command_builder import (
@@ -890,11 +908,77 @@ def dashboard_arguments(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def ipv6_loopback() -> bool:
+    """Whether a socket can be bound to ::1 here (a container may have no IPv6)."""
+    try:
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        return False
+
+    return True
+
+
+@pytest.fixture
+def log_levels():
+    """The loggers a launch configures, put back afterwards."""
+    names = (
+        "cryodrgn.dashboard",
+        dash_cli.__name__,
+        "werkzeug",
+        "werkzeug._internal",
+    )
+    loggers = [logging.getLogger(name) for name in names]
+    before = [logger.level for logger in loggers]
+    yield dict(zip(names, loggers))
+    for logger, level in zip(loggers, before):
+        logger.setLevel(level)
+
+
+@pytest.fixture
+def started(monkeypatch) -> dict:
+    """What the server would have been started with, and the address of the socket it
+    was handed to serve on (``"listening"``), taken as it is handed over.
+    """
+    started: dict = {}
+
+    def instead_of_serving(**how) -> None:
+        sock = how.get("sock")
+        started.update(how, listening=sock.getsockname()[:2] if sock else None)
+
+    monkeypatch.setattr(dash_cli, "run_server", instead_of_serving)
+
+    return started
+
+
+@pytest.fixture
+def asked_to_open(monkeypatch) -> list:
+    """The links a browser would have been asked to open, where one can appear."""
+    asked: list = []
+
+    class Opening:  # in place of the timer that has a browser open the link
+        def __init__(self, delay, open_link) -> None:
+            asked.append(open_link)
+
+        def start(self) -> None:
+            pass
+
+    monkeypatch.setenv("CRYODRGN_DASHBOARD_OPEN_BROWSER", "1")
+    monkeypatch.setattr(dash_cli, "Timer", Opening)
+
+    return asked
+
+
+@pytest.mark.usefixtures("log_levels")
 class TestDashboardCLI:
     """What ``cryodrgn dashboard`` starts for the arguments it is given.
 
     ``RUN`` stands for an analysed output folder, ``RUNS`` for the folder that holds it,
-    ``KEPT`` for the file ``kept.pkl`` of the folder the command is typed in.
+    ``KEPT`` for the file ``kept.pkl`` of the folder the command is typed in,
+    ``DEFAULT`` for the port it serves on when none is asked for, ``ASKED`` for a port
+    asked for with ``--port``. The ports are free for a dashboard and held by the test
+    against other programs: what other users of the machine hold (5050 itself, say)
+    changes no launch.
     """
 
     @pytest.fixture
@@ -913,26 +997,12 @@ class TestDashboardCLI:
         }
 
     @pytest.fixture(autouse=True)
-    def log_levels(self):
-        """The loggers a launch configures, put back afterwards."""
-        names = (
-            "cryodrgn.dashboard",
-            dash_cli.__name__,
-            "werkzeug",
-            "werkzeug._internal",
-        )
-        loggers = [logging.getLogger(name) for name in names]
-        before = [logger.level for logger in loggers]
-        yield dict(zip(names, loggers))
-        for logger, level in zip(loggers, before):
-            logger.setLevel(level)
-
-    @pytest.fixture
-    def started(self, monkeypatch) -> dict:
-        """What the server would have been started with."""
-        started: dict = {}
-        monkeypatch.setattr(dash_cli, "run_server", lambda **how: started.update(how))
-        return started
+    def ports(self, monkeypatch) -> dict[str, int]:
+        """``DEFAULT`` and ``ASKED``, each left by a dashboard that stopped."""
+        with ports_in_a_row(PORT_LEFT_BY_A_DASHBOARD) as (default,):
+            with ports_in_a_row(PORT_LEFT_BY_A_DASHBOARD) as (asked,):
+                monkeypatch.setattr(dash_app, "DEFAULT_PORT", default)
+                yield {"DEFAULT": default, "ASKED": asked}
 
     @pytest.mark.parametrize(
         "argv, server, opens",
@@ -940,15 +1010,16 @@ class TestDashboardCLI:
             (
                 [],
                 {"workdir": None, "discovery_root": None, "epoch": -1, "kmeans": -1}
-                | {"host": "127.0.0.1", "port": 5050, "cpus": 4, "debug": False},
+                | {"host": "127.0.0.1", "port": "DEFAULT", "cpus": 4, "debug": False},
                 "/",
             ),
             (["--command-builder"], {"workdir": None}, "/command-builder"),
             (["RUN"], {"workdir": "RUN", "discovery_root": None, "epoch": -1}, "/"),
             (["RUNS"], {"workdir": None, "discovery_root": "RUNS"}, "/"),
             (
-                ["RUN", "--epoch", "3", "--kmeans", "5", "-p", "8080", "-c", "2"],
-                {"epoch": 3, "kmeans": 5, "port": 8080, "cpus": 2, "host": "127.0.0.1"},
+                ["RUN", "--epoch", "3", "--kmeans", "5", "-p", "ASKED", "-c", "2"],
+                {"epoch": 3, "kmeans": 5, "port": "ASKED", "cpus": 2}
+                | {"host": "127.0.0.1"},
                 "/",
             ),
             (["RUN", "--plot-inds", "kept.pkl"], {"plot_inds": "KEPT"}, "/"),
@@ -965,16 +1036,18 @@ class TestDashboardCLI:
         ],
     )
     def test_a_launch_starts_the_server_and_prints_the_link_to_the_page_asked_for(
-        self, capsys, folders, started, argv, server, opens
+        self, capsys, folders, ports, started, argv, server, opens
     ):
-        argv = [folders.get(word, word) for word in argv]
+        words = {**folders, **ports}
+        argv = [str(words.get(word, word)) for word in argv]
         dash_cli.main(dashboard_arguments([*argv, "--no-browser"]))
         link = urlsplit(capsys.readouterr().out.split()[-1])
         assert {key: started[key] for key in server} == {
-            key: folders.get(value, value) for key, value in server.items()
+            key: words.get(value, value) for key, value in server.items()
         }
         assert (link.netloc, link.path) == (f"127.0.0.1:{started['port']}", opens)
         assert parse_qs(link.query) == {"token": [started["access_token"]]}
+        assert started["listening"] == ("127.0.0.1", started["port"])
 
     @pytest.mark.parametrize(
         "argv, refusal",
@@ -1024,6 +1097,212 @@ class TestDashboardCLI:
             "werkzeug": web,
             "werkzeug._internal": web,
         }
+
+
+@pytest.mark.usefixtures("log_levels")
+class TestDashboardCLIPort:
+    """The port ``cryodrgn dashboard`` serves on, bound before it prints the link, and
+    what it prints about it. The ports are held by the test (``ports_in_a_row``) or
+    chosen by the system: what other users of the machine hold changes nothing here.
+    """
+
+    def test_the_default_port_in_use_is_passed_over_for_the_next_one_which_is_free(
+        self, capsys, started, monkeypatch
+    ):
+        """Another program holds the default port (another user's dashboard on a shared
+        node, say): the dashboard serves on the port after it, which is free, says so in
+        a line before the link (where an ssh tunnel must lead), and the link names that
+        port. (It printed the link to the port held and had a browser open it, then
+        failed to start: the browser reached the other program.)
+        """
+        with ports_in_a_row(PORT_IN_USE, PORT_LEFT_BY_A_DASHBOARD) as (held, free):
+            monkeypatch.setattr(dash_app, "DEFAULT_PORT", held)
+            dash_cli.main(dashboard_arguments(["--no-browser"]))
+        token = started["access_token"]
+
+        assert (capsys.readouterr().out.splitlines(), started["listening"]) == (
+            [
+                f"Port {held} is in use: the dashboard serves on port {free} instead "
+                "(the port to forward over ssh).",
+                f"cryoDRGN dashboard: http://127.0.0.1:{free}/?token={token}",
+            ],
+            ("127.0.0.1", free),
+        )
+
+    def test_a_port_asked_for_that_is_in_use_is_refused_before_the_link_is_printed(
+        self, capsys, started, asked_to_open
+    ):
+        """``--port N`` with N in use. What holds it is unknown: the dashboard says to
+        choose another port, or to leave the option out. It refuses before it prints
+        the link and before a browser is asked to open it, and starts nothing.
+        """
+        with ports_in_a_row(PORT_IN_USE) as (held,):
+            with pytest.raises(SystemExit) as refused:
+                dash_cli.main(dashboard_arguments(["--port", str(held)]))
+
+        assert (
+            str(refused.value),
+            capsys.readouterr().out,
+            started,
+            asked_to_open,
+        ) == (
+            f"Port {held} is in use on 127.0.0.1: choose another port with --port, or "
+            "leave out --port to take the first free port from "
+            f"{dash_app.DEFAULT_PORT} up.",
+            "",
+            {},
+            [],
+        )
+
+    def test_with_every_port_tried_in_use_it_is_refused_before_the_link_is_printed(
+        self, capsys, started, asked_to_open, monkeypatch
+    ):
+        """The ports from the default one up are tried, so many of them and no more."""
+        with ports_in_a_row(PORT_IN_USE, PORT_IN_USE) as (first, last):
+            monkeypatch.setattr(dash_app, "DEFAULT_PORT", first)
+            monkeypatch.setattr(dash_app, "PORTS_TRIED", 2)
+            with pytest.raises(SystemExit) as refused:
+                dash_cli.main(dashboard_arguments([]))
+
+        assert (
+            str(refused.value),
+            capsys.readouterr().out,
+            started,
+            asked_to_open,
+        ) == (
+            f"Ports {first} to {last} are all in use on 127.0.0.1: choose a free port "
+            "with --port.",
+            "",
+            {},
+            [],
+        )
+
+    @pytest.mark.parametrize(
+        "argv, refusal",
+        [
+            (["--port", "70000"], "Port 70000 is not a port number (0 to 65535)."),
+            (["--port", "-1"], "Port -1 is not a port number (0 to 65535)."),
+            (
+                ["--host", "unix:///tmp/dashboard"],
+                "Cannot serve on unix:///tmp/dashboard: the dashboard serves on a TCP "
+                "port.",
+            ),
+        ],
+    )
+    def test_a_port_it_cannot_serve_on_is_refused_before_the_link_is_printed(
+        self, capsys, started, argv, refusal
+    ):
+        """A port that is no port number (70000 became port 4464) or a host for a Unix
+        socket, which Werkzeug's server would take.
+        """
+        with pytest.raises(SystemExit) as refused:
+            dash_cli.main(dashboard_arguments([*argv, "--no-browser"]))
+
+        assert (str(refused.value), capsys.readouterr().out, started) == (
+            refusal,
+            "",
+            {},
+        )
+
+    @pytest.mark.parametrize("left", [PORT_LEFT_BY_A_DASHBOARD, PORT_IN_TIME_WAIT])
+    @pytest.mark.parametrize(
+        "asked", [False, True], ids=["the default port", "a port asked for"]
+    )
+    def test_a_port_a_dashboard_that_stopped_left_is_served_on_again(
+        self, capsys, started, monkeypatch, left, asked
+    ):
+        """A dashboard is stopped (Ctrl-C) and started again at once. The connections
+        the first one ended still linger on its port (in TIME_WAIT for a minute), and a
+        program that binds without ``SO_REUSEADDR`` is refused the port meanwhile: the
+        dashboard binds as Werkzeug's server does, and serves on that port again.
+        """
+        with ports_in_a_row(left) as (port,):
+            if bound_without_reuse(port):
+                pytest.skip("this system lets a port go as soon as its server stops")
+
+            if asked:
+                argv = ["--port", str(port)]
+            else:
+                monkeypatch.setattr(dash_app, "DEFAULT_PORT", port)
+                argv = []
+
+            dash_cli.main(dashboard_arguments([*argv, "--no-browser"]))
+        token = started["access_token"]
+
+        assert (capsys.readouterr().out.splitlines(), started["listening"]) == (
+            [f"cryoDRGN dashboard: http://127.0.0.1:{port}/?token={token}"],
+            ("127.0.0.1", port),
+        )
+
+    @pytest.mark.parametrize(
+        "host, bound_to, in_the_link",
+        [
+            ("127.0.0.1", "127.0.0.1", "127.0.0.1"),
+            ("localhost", "127.0.0.1", "localhost"),
+            ("0.0.0.0", "0.0.0.0", "127.0.0.1"),
+            ("::1", "::1", "[::1]"),
+        ],
+    )
+    def test_port_0_is_one_the_system_chooses_for_the_host_and_the_link_names_it(
+        self, capsys, started, host, bound_to, in_the_link
+    ):
+        """``--port 0``, which Werkzeug's server takes for a port the system chooses,
+        for each kind of ``--host``: the socket is bound where Werkzeug's server binds
+        (``localhost``: 127.0.0.1), and the link names the port chosen (it named 0).
+        """
+        if host == "::1" and not ipv6_loopback():
+            pytest.skip("this machine has no IPv6 loopback address")
+
+        dash_cli.main(dashboard_arguments(["--host", host, "-p", "0", "--no-browser"]))
+        token = started["access_token"]
+        port = started["port"]
+        link = f"cryoDRGN dashboard: http://{in_the_link}:{port}/?token={token}"
+
+        assert (
+            port > 0,
+            capsys.readouterr().out.splitlines()[0],
+            started["listening"],
+        ) == (True, link, (bound_to, port))
+
+    def test_an_empty_host_is_served_on_127_0_0_1(self, capsys, started):
+        """``--host ''`` served on 127.0.0.1, as Flask's ``app.run`` took an empty host,
+        not on every address of the machine.
+        """
+        dash_cli.main(dashboard_arguments(["--host", "", "-p", "0", "--no-browser"]))
+        port = started["port"]
+        token = started["access_token"]
+
+        assert (capsys.readouterr().out.splitlines(), started["listening"]) == (
+            [f"cryoDRGN dashboard: http://127.0.0.1:{port}/?token={token}"],
+            ("127.0.0.1", port),
+        )
+
+    def test_with_debug_the_process_the_reloader_starts_serves_on_the_socket_given(
+        self, capsys, started, asked_to_open, monkeypatch
+    ):
+        """With ``--debug``, Werkzeug's reloader runs the command line again in a
+        process that serves, and hands it the socket of the first process
+        (``WERKZEUG_SERVER_FD``), which also hands it its token. That process serves on
+        the socket with the token, whatever port is free by then, and prints no link
+        of its own: it used to print a second link, to another token, and to have a
+        browser open it, while the first link was refused.
+        """
+        with socket.socket() as first:
+            first.bind(("127.0.0.1", 0))
+            first.listen()
+            port = first.getsockname()[1]
+            monkeypatch.setenv("WERKZEUG_RUN_MAIN", "true")
+            monkeypatch.setenv("WERKZEUG_SERVER_FD", str(os.dup(first.fileno())))
+            monkeypatch.setenv("CRYODRGN_DASHBOARD_TOKEN", "the first process's")
+            dash_cli.main(dashboard_arguments(["--debug"]))
+
+        assert (
+            capsys.readouterr().out,
+            asked_to_open,
+            started["listening"],
+            started["port"],
+            started["access_token"],
+        ) == ("", [], ("127.0.0.1", port), port, "the first process's")
 
 
 class TestDashboardBrowserAutoOpen:

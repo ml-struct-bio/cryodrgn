@@ -9,6 +9,14 @@ asks them. Tables pin the order of tilt images and which particles get a thumbna
 The journeys use two runs made from the trained fixture: one "trained" on 100 of 200
 particles, so that the row of a particle in the plot is not its index in the dataset,
 and a tilt-series ab initio run with three tilt images per particle.
+
+Also a run trained in a RELION or cryoSPARC project folder, whose .star, .cs or
+configuration names files from that folder (its index files and its datadir among them,
+a datadir of ``.`` too), with the dashboard started there. Two dashboards of one process
+started in two folders: the thumbnails of each from its own folder's stack, kept when
+the other's are cleared, and the decodes of each at the pixel size of its own folder's
+CTF parameters. Decodes at the pixel size of CTF parameters written again in place, at
+the same size, while the dashboard runs, and thumbnails made without the run's images.
 """
 
 from __future__ import annotations

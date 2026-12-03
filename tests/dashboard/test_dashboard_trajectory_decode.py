@@ -2,9 +2,10 @@
 
 Decoding the points of a path for the three viewers, drawing them with ChimeraX and
 saving them; the progress of a job while it runs; the volumes ``cryodrgn analyze`` left
-on disk, also in a run whose PC1 volumes are gone; the volume viewer's routes, and where
-the catalog volumes are drawn on the plot; a decode and a save in a row. Tables of the
-volume arithmetic of the viewers close the file.
+on disk and wrote again while the dashboard runs, also in a run whose PC1 volumes are
+gone; the volume viewer's routes, and where the catalog volumes are drawn on the plot; a
+decode and a save in a row. Tables of the volume arithmetic of the viewers close the
+file.
 
 The GPU decode and ChimeraX are replaced by the stand-ins of
 ``tests/dashboard/stand_ins.py``, which write into each volume the latent vector it was

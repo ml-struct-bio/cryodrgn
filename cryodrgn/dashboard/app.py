@@ -7,18 +7,28 @@ static/template paths, and URL wiring.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import secrets
 import signal
+import socket
 import sys
 import uuid
 
 from flask import Flask
-from flask.cli import load_dotenv
+from flask.cli import load_dotenv, show_server_banner
 from flask.helpers import get_load_dotenv
+from werkzeug.serving import (
+    LISTEN_QUEUE,
+    get_sockaddr,
+    is_running_from_reloader,
+    make_server,
+    select_address_family,
+)
 
 from cryodrgn.dashboard.access import (
+    TOKEN_ENV,
     access_url,
     install_access_control,
     new_access_token,
@@ -65,6 +75,9 @@ from cryodrgn.dashboard.route_helpers import (
 __all__ = [
     "create_app",
     "run_server",
+    "serving_socket",
+    "DEFAULT_PORT",
+    "PORTS_TRIED",
     "_ROUTES",
     "_filter_ui_scatter_max_points",
     "_particle_explorer_scatter_cap_from_env",
@@ -74,6 +87,11 @@ __all__ = [
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _TEMPLATE_DIR = os.path.join(_THIS_DIR, "templates")
 _STATIC_DIR = os.path.join(_THIS_DIR, "static")
+
+#: The port a dashboard serves on when none is asked for, if it is free; else the first
+#: free one above it, of ``PORTS_TRIED`` ports in all (``serving_socket``).
+DEFAULT_PORT = 5050
+PORTS_TRIED = 100
 
 # App factory + route table
 # ---------------------------------------------------------------------------
@@ -390,21 +408,149 @@ def _work_in_a_folder_that_stays(start_folder: str | None) -> None:
         )
 
 
+def _listening(host: str, port: int) -> socket.socket:
+    """A socket bound to ``port`` of the address of ``host`` and listening, bound as
+    Werkzeug's server binds its own: with ``SO_REUSEADDR``, so that a port is free whose
+    connections still linger (TIME_WAIT) after the dashboard that served them stopped.
+    """
+    family = select_address_family(host, port)
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(get_sockaddr(host, port, family))
+        sock.listen(LISTEN_QUEUE)
+    except BaseException:
+        sock.close()
+        raise
+
+    return sock
+
+
+def _cannot_serve(host: str, port: int, err: OSError) -> SystemExit:
+    """The end of a dashboard that cannot serve on ``port`` of ``host``, with why."""
+    if err.errno == errno.EADDRINUSE:
+        return SystemExit(
+            f"Port {port} is in use on {host}: choose another port with --port, or "
+            f"leave out --port to take the first free port from {DEFAULT_PORT} up."
+        )
+
+    return SystemExit(f"Cannot serve on port {port} of {host}: {err.strerror or err}.")
+
+
+def serving_socket(
+    host: str, port: int | None = None, debug: bool = False
+) -> socket.socket:
+    """The socket a dashboard serves on, bound and listening before its link is printed:
+    the link names the port it serves on, no other process can take that port meanwhile,
+    and a browser that comes before the dashboard serves waits until it does.
+
+    It is ``port`` of the address of ``host`` (0: a port the system chooses), or, with
+    None, the first free one from ``DEFAULT_PORT`` up, of ``PORTS_TRIED`` at most. A
+    port that is in use, or that cannot be served on for another reason, ends the
+    process with the reason (``SystemExit``), as Werkzeug's server did. With ``debug``,
+    in the process that Werkzeug's reloader started to serve, it is the socket that the
+    first process bound and handed over (``_serve``).
+    """
+    if debug and is_running_from_reloader() and "WERKZEUG_SERVER_FD" in os.environ:
+        return socket.socket(fileno=int(os.environ["WERKZEUG_SERVER_FD"]))
+
+    if host.startswith("unix://"):  # where Werkzeug's server would take a Unix socket
+        raise SystemExit(f"Cannot serve on {host}: the dashboard serves on a TCP port.")
+
+    if port is not None:
+        if not 0 <= port <= 65535:
+            raise SystemExit(f"Port {port} is not a port number (0 to 65535).")
+
+        try:
+            return _listening(host, port)
+        except OSError as err:
+            raise _cannot_serve(host, port, err) from None
+
+    last = min(DEFAULT_PORT + PORTS_TRIED, 65536) - 1
+    for candidate in range(DEFAULT_PORT, last + 1):
+        try:
+            return _listening(host, candidate)
+        except OSError as err:
+            if err.errno != errno.EADDRINUSE:
+                raise _cannot_serve(host, candidate, err) from None
+
+    raise SystemExit(
+        f"Ports {DEFAULT_PORT} to {last} are all in use on {host}: choose a free port "
+        "with --port."
+    )
+
+
+def _serve(app: Flask, sock: socket.socket, host: str, debug: bool) -> None:
+    """Serve ``app`` on ``sock`` (``serving_socket``) as Flask's ``app.run`` serves it
+    with Werkzeug's ``run_simple``, which binds a socket of its own: threaded, with the
+    banner and the startup log, and with ``debug`` Werkzeug's debugger and its reloader.
+    The reloader starts the command line again in a process that serves on the socket,
+    handed over as it hands over Werkzeug's own (``WERKZEUG_SERVER_FD``): the port the
+    first process printed. ``sock`` itself is closed, as the server has a copy of it.
+    """
+    try:
+        app.debug = bool(debug)
+        show_server_banner(app.debug, app.name)
+        served = app
+
+        if debug:
+            from werkzeug.debug import DebuggedApplication
+
+            served = DebuggedApplication(app, evalex=True)
+            served.trusted_hosts.append(host)
+
+        port = sock.getsockname()[1]
+        server = make_server(host, port, served, threaded=True, fd=sock.fileno())
+    finally:
+        sock.close()
+
+    try:
+        if not is_running_from_reloader():
+            server.log_startup()
+            logging.getLogger("werkzeug").info("Press CTRL+C to quit")
+
+        if not debug:
+            server.serve_forever()
+
+            return
+
+        from werkzeug._reloader import run_with_reloader
+
+        # Only the first process hands it over: in the others it would reach the
+        # processes they start (decode workers, render processes).
+        if not is_running_from_reloader():
+            server.socket.set_inheritable(True)
+            os.environ["WERKZEUG_SERVER_FD"] = str(server.fileno())
+
+        run_with_reloader(server.serve_forever)
+    finally:
+        server.server_close()
+
+
 def run_server(
     workdir: str | None,
     epoch: int = -1,
     kmeans: int = -1,
     plot_inds: str | None = None,
     host: str = "127.0.0.1",
-    port: int = 5050,
+    port: int | None = None,
     debug: bool = False,
     cpus: int = 4,
     discovery_root: str | None = None,
     access_token: str | None = None,
+    sock: socket.socket | None = None,
 ) -> None:
     """Entry point for ``cryodrgn dashboard``: threaded Werkzeug development server.
 
-    Without ``access_token`` a new one is made and the link that carries it is logged.
+    It serves on ``sock``, a socket bound to the address of ``host`` and listening,
+    which ``cryodrgn dashboard`` binds before it prints the link (``serving_socket``),
+    and closes it as it stops serving (the caller closes it if the run cannot be
+    loaded). Without one it binds one itself once the run is loaded, for ``port``: None
+    for the first free port from ``DEFAULT_PORT`` up, 0 for one the system chooses. A
+    port in use ends the process with the reason. Without ``access_token`` a new one is
+    made, and the link that carries it, to the port served, is logged. With ``debug``,
+    the process in which Werkzeug's reloader runs the command line again serves on the
+    same socket, with the same token (``CRYODRGN_DASHBOARD_TOKEN``).
     It serves from the root of the file system, not from the folder it was started in
     (except with ``debug``), and goes back to that folder when it returns, with
     ``sys.path``, ``PATH`` and ``CHIMERAX_PATH`` as it found them. A relative path that
@@ -416,17 +562,19 @@ def run_server(
     (a program may run it again, or make one with ``create_app``), which takes decodes
     and renders again.
     """
+    # As Flask's app.run took them: no host is 127.0.0.1, and a port may be text.
+    host = host or "127.0.0.1"
+    port = None if port is None else int(port)
     sweep_stale_tempdirs()
     _exit_cleanly_on_termination_signals()
     # Given back as it returns. Taken before the .env file of the start folder is read,
     # which may name one.
     chimerax = os.environ.get("CHIMERAX_PATH")
+    # Logged once the port it names is bound.
+    log_the_link = not access_token
 
-    if not access_token:
+    if log_the_link:
         access_token = new_access_token()
-        logging.getLogger(__name__).warning(
-            "Dashboard link: %s", access_url(host, port, "/", access_token)
-        )
     app = create_app(
         workdir=workdir,
         epoch=epoch,
@@ -446,6 +594,8 @@ def run_server(
 
     # What the move changes, given back as it returns.
     paths, programs = sys.path[:], os.environ.get("PATH")
+    # Given back as it returns too: with --debug the token is handed over through it.
+    named_token = os.environ.get(TOKEN_ENV)
 
     # Not with --debug: its reloader starts the command line again in the folder this
     # process is in, where the paths typed on it would name other files.
@@ -453,8 +603,24 @@ def run_server(
         _work_in_a_folder_that_stays(app.config["DASHBOARD_START_FOLDER"])
 
     try:
-        app.run(host=host, port=port, debug=debug, threaded=True, load_dotenv=False)
+        if sock is None:  # none bound before, as a program may call it
+            sock = serving_socket(host, port, debug)
+
+        if log_the_link and not (debug and is_running_from_reloader()):
+            link = access_url(host, sock.getsockname()[1], "/", access_token)
+            logging.getLogger(__name__).warning("Dashboard link: %s", link)
+
+        # With --debug, Werkzeug's reloader runs the command line again in a process
+        # that serves on the same socket: there the token is this one too
+        # (``new_access_token``), so that the link printed here opens the dashboard.
+        if debug:
+            os.environ[TOKEN_ENV] = access_token
+
+        _serve(app, sock, host, debug)
     finally:  # Ctrl-C, SIGTERM, SIGHUP: decodes and renders under way end now
+        if sock is not None:  # no browser waits on a port it no longer serves
+            sock.close()
+
         decode_workers.close()
         close_render_workers()
         # A program that called it goes on as it was: '' and the relative entries of
@@ -469,6 +635,11 @@ def run_server(
             os.environ.pop("CHIMERAX_PATH", None)
         else:
             os.environ["CHIMERAX_PATH"] = chimerax
+
+        if named_token is None:
+            os.environ.pop(TOKEN_ENV, None)
+        else:
+            os.environ[TOKEN_ENV] = named_token
 
         try:  # a program that called it goes on in the folder it called it from
             os.chdir(app.config["DASHBOARD_START_FOLDER"])

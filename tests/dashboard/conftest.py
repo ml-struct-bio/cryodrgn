@@ -9,16 +9,18 @@ The test data (``tests/data``) and the generic fixtures are in ``tests/conftest.
 
 import pytest
 import os
+import errno
 import fcntl
 import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import numpy as np
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Generator
@@ -943,8 +945,8 @@ def playwright_route_volume_viewer_render_stub(page) -> None:
 def dashboard_live_server(workdir: str) -> Generator[str, None, None]:
     """Werkzeug server for headless browser tests against a real workdir.
 
-    It handles requests in parallel threads, as ``cryodrgn dashboard`` does
-    (``app.run(threaded=True)``): pages issue several requests at once.
+    It handles requests in parallel threads, as ``cryodrgn dashboard`` does: pages issue
+    several requests at once.
     """
     from werkzeug.serving import make_server
 
@@ -969,6 +971,104 @@ def dashboard_live_url(dashboard_workdir: str) -> Generator[str, None, None]:
 def dashboard_plain_live_url(dashboard_workdir_plain_copy: str):
     with dashboard_live_server(dashboard_workdir_plain_copy) as url:
         yield url
+
+
+# ---------------------------------------------------------------------------
+# Ports a test holds: what other users of the machine do with theirs never changes
+# what the test finds on its own
+# ---------------------------------------------------------------------------
+
+#: How a test holds a port (``ports_in_a_row``).
+PORT_IN_USE = "in use"
+PORT_LEFT_BY_A_DASHBOARD = "left by a dashboard that stopped"
+PORT_IN_TIME_WAIT = "in TIME_WAIT"
+
+
+@contextmanager
+def ports_in_a_row(*kinds: str) -> Generator[list, None, None]:
+    """Ports one after the other on 127.0.0.1, from one the system hands out, each held
+    by the test as ``kinds`` says until the ``with`` block ends:
+
+    - ``PORT_IN_USE``: a socket of the test listens on it, and a program that binds it
+      is refused.
+    - ``PORT_LEFT_BY_A_DASHBOARD``: as a dashboard that served a page leaves it when it
+      stops. Its socket, bound with ``SO_REUSEADDR`` as Werkzeug's server binds, is
+      closed, and the connection it ended lingers while the browser holds its end
+      (FIN_WAIT). A program that binds without ``SO_REUSEADDR`` is refused the port
+      meanwhile, so the system hands it to no other program; a server that binds with
+      it, as a dashboard does, may listen on it.
+    - ``PORT_IN_TIME_WAIT``: the same, once the browser closed its end too: the
+      connection lingers in TIME_WAIT (a minute on Linux), unless the system ends at
+      once the connections of the machine to itself.
+
+    A run of ports of which one is taken by another program is given up for another.
+    """
+    for _ in range(100):
+        held = ExitStack()
+        try:
+            ports = [_held_port(held, kinds[0], 0)]
+            for kind in kinds[1:]:
+                ports.append(_held_port(held, kind, ports[-1] + 1))
+        except OSError as err:
+            held.close()
+
+            if err.errno != errno.EADDRINUSE:
+                raise
+
+            continue
+
+        with held:
+            yield ports
+
+        return
+
+    raise RuntimeError(f"found no {len(kinds)} ports in a row to hold")
+
+
+def _held_port(held: ExitStack, kind: str, port: int) -> int:
+    """``port`` (0: one the system hands out), held as ``kind`` says until ``held``
+    closes (``ports_in_a_row``).
+    """
+    if port > 65535:
+        raise OSError(errno.EADDRINUSE, "no port above the last one")
+
+    if kind == PORT_IN_USE:
+        listening = held.enter_context(socket.socket())
+        listening.bind(("127.0.0.1", port))
+        listening.listen()
+
+        return listening.getsockname()[1]
+
+    with socket.socket() as stopped:
+        stopped.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        stopped.bind(("127.0.0.1", port))
+        stopped.listen()
+        port = stopped.getsockname()[1]
+        browser = held.enter_context(socket.create_connection(("127.0.0.1", port)))
+        served, _ = stopped.accept()
+        served.close()  # the dashboard ends the connection as it stops,
+        browser.recv(1)  # and the browser sees that it ended
+
+    if kind == PORT_IN_TIME_WAIT:
+        browser.close()
+
+    return port
+
+
+def bound_without_reuse(port: int) -> bool:
+    """Whether a program that binds ``port`` of 127.0.0.1 without ``SO_REUSEADDR`` gets
+    it now (it lets it go at once).
+    """
+    with socket.socket() as plain:
+        try:
+            plain.bind(("127.0.0.1", port))
+        except OSError as err:
+            if err.errno != errno.EADDRINUSE:
+                raise
+
+            return False
+
+    return True
 
 
 # ---------------------------------------------------------------------------

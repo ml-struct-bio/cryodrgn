@@ -14,8 +14,11 @@ $ cryodrgn dashboard experiments/   # parent folder: discover analyzed run subfo
 
 The command prints the dashboard's link and opens it. The link carries an access token
 that changes with every launch (``CRYODRGN_DASHBOARD_TOKEN`` fixes it): other users of the
-machine can reach the port, but not the dashboard. When the dashboard runs on a remote
-node, forward the port (``ssh -L 5050:localhost:5050 <node>``) and open the printed link.
+machine can reach the port, but not the dashboard. It serves on port 5050, or, when
+another program holds 5050, on the first free port above it, which it names before the
+link; --port chooses the port. When the dashboard runs on a remote node, forward the
+port it serves on (``ssh -L 5050:localhost:5050 <node>`` for 5050) and open the printed
+link.
 """
 
 from __future__ import annotations
@@ -28,10 +31,12 @@ import subprocess
 import sys
 import webbrowser
 from threading import Timer
+from werkzeug.serving import is_running_from_reloader
+from cryodrgn.dashboard import app as dashboard_app
 from cryodrgn.dashboard.access import access_url, new_access_token
 from cryodrgn.dashboard.context import check_k_means_computed
 from cryodrgn.dashboard.data import list_z_epochs
-from cryodrgn.dashboard.app import run_server
+from cryodrgn.dashboard.app import run_server, serving_socket
 
 logger = logging.getLogger(__name__)
 
@@ -205,8 +210,12 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         "--port",
         "-p",
         type=int,
-        default=5050,
-        help="port for the dashboard server (default: %(default)s)",
+        default=None,
+        help=(
+            f"port for the dashboard server (default: {dashboard_app.DEFAULT_PORT}, or "
+            "the first free port above it when it is in use); a port given that is in "
+            "use is refused"
+        ),
     )
     parser.add_argument(
         "--no-browser",
@@ -331,22 +340,41 @@ def main(args: argparse.Namespace) -> None:
     )
 
     access_token = new_access_token()
-    link = access_url(args.host, args.port, initial_path, access_token)
-    # Printed whatever the verbosity: the link is the only way in.
-    print(f"cryoDRGN dashboard: {link}", flush=True)
-    if args.host not in ("127.0.0.1", "localhost", "::1"):
-        print(
-            f"Listening on {args.host}: anyone who can reach this machine and has the "
-            "link can use the dashboard, and the connection is not encrypted.",
-            flush=True,
-        )
+    # An empty host is 127.0.0.1, as Flask's app.run took it, not every address.
+    args.host = args.host or "127.0.0.1"
+    # Bound before the link is printed: the link names the port served, no other
+    # process can take that port meanwhile, and a port asked for that is in use is
+    # refused before a link is printed or a browser is asked to open one.
+    sock = serving_socket(args.host, args.port, args.debug)
+    port = sock.getsockname()[1]
+    link = access_url(args.host, port, initial_path, access_token)
 
-    if not args.no_browser and should_auto_open_browser():
+    # With --debug, Werkzeug's reloader runs the command line again in a process that
+    # serves on the same socket, with the same token: there the link is not printed or
+    # opened again, as the first process did both.
+    if not (args.debug and is_running_from_reloader()):
+        if args.port is None and port != dashboard_app.DEFAULT_PORT:
+            print(
+                f"Port {dashboard_app.DEFAULT_PORT} is in use: the dashboard serves on "
+                f"port {port} instead (the port to forward over ssh).",
+                flush=True,
+            )
+        # Printed whatever the verbosity: the link is the only way in.
+        print(f"cryoDRGN dashboard: {link}", flush=True)
 
-        def _open() -> None:
-            _open_dashboard_link(link)
+        if args.host not in ("127.0.0.1", "localhost", "::1"):
+            print(
+                f"Listening on {args.host}: anyone who can reach this machine and has "
+                "the link can use the dashboard, and the connection is not encrypted.",
+                flush=True,
+            )
 
-        Timer(1.0, _open).start()
+        if not args.no_browser and should_auto_open_browser():
+
+            def _open() -> None:
+                _open_dashboard_link(link)
+
+            Timer(1.0, _open).start()
 
     if command_builder_only:
         if discovery_root is not None:
@@ -354,14 +382,14 @@ def main(args: argparse.Namespace) -> None:
                 "Starting dashboard (discover runs under %s) at http://%s:%s%s",
                 discovery_root,
                 args.host,
-                args.port,
+                port,
                 initial_path,
             )
         else:
             logger.info(
                 "Starting dashboard in command-builder-only mode at http://%s:%s%s",
                 args.host,
-                args.port,
+                port,
                 initial_path,
             )
     else:
@@ -370,18 +398,21 @@ def main(args: argparse.Namespace) -> None:
             outdir,
             args.epoch,
             args.host,
-            args.port,
+            port,
             initial_path,
         )
-    run_server(
-        workdir=outdir,
-        epoch=args.epoch,
-        kmeans=args.kmeans,
-        plot_inds=args.plot_inds,
-        host=args.host,
-        port=args.port,
-        debug=args.debug,
-        cpus=args.cpus,
-        discovery_root=discovery_root,
-        access_token=access_token,
-    )
+
+    with sock:  # closed too when the run cannot be loaded
+        run_server(
+            workdir=outdir,
+            epoch=args.epoch,
+            kmeans=args.kmeans,
+            plot_inds=args.plot_inds,
+            host=args.host,
+            port=port,
+            debug=args.debug,
+            cpus=args.cpus,
+            discovery_root=discovery_root,
+            access_token=access_token,
+            sock=sock,
+        )

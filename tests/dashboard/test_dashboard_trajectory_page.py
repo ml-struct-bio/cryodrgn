@@ -2,7 +2,15 @@
 its path.
 
 The particle sets, typed and random waypoints, points added between them, the axes and the
-list of latent vectors.
+list of latent vectors. Waypoints at one particle among them: a PC sample's and the
+particle's own, two PC samples', or a PC sample's and a k-means volume's picked with the
+particle it was made from typed (one waypoint), through a Reverse. PC samples in their
+own order again by Original order after Inexact and a Reverse. Points added along the
+direct line after Inexact and a Reverse (as many as the PC samples chosen). Each
+position with its own label and volume after Decode, the point each is drawn at, and the
+particle taken off and put back. The PC1 points once particles are typed beside them. A
+k-means volume picked, which stays chosen when an Other particle at its centre goes,
+also after random indices in the direct tab.
 
 The server decodes and renders with the stand-ins of ``tests/dashboard/stand_ins.py``, which
 keep the one property these journeys need, identity: every image and every saved volume

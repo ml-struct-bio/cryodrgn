@@ -8,6 +8,9 @@ renderer cannot: run with a GPU-backed browser for those (see ``tests/dashboard/
 
 Then the replies of the routes behind the two pages, and last two tables: the rules of
 ``plotly_scatter3d_scene.js`` for keeping a view, and two computations.
+
+The landscape's points are made again when a file they come from is written again or
+the sketch writes its last volume, the run is loaded again or a covariate is loaded.
 """
 
 from __future__ import annotations

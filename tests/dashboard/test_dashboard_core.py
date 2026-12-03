@@ -3,12 +3,65 @@
 Journeys come first (a user in a browser), then server replies (what a route answers
 for a run folder prepared in some way), then tables (computations of the shared script
 modules, run in a blank page). See ``tests/dashboard/README.md``.
+
+Loading and switching runs:
+
+- An epoch analysed, still being analysed, or removed to be analysed again while the
+  dashboard runs, also while another browser switches, before or after the removal: the
+  pages say so while analyze makes it again, and move once when it is removed for good.
+  A browser opened meanwhile, or after every browser left a run kept for them. The runs
+  a switch keeps, there at every moment of it. A dashboard started while an epoch is
+  analysed.
+- An analysis whose k-means were removed since it was listed (also by hand, under the
+  run's kept list of epochs: the run in use kept, also when it loses the ``kmeans5`` it
+  was loaded with, a run picked again, a new browser), kept aside by hand, or other than
+  ``--kmeans K`` asks for, which a switch refuses with the reason, and which the pages
+  of a browser kept on that epoch name with the same reason once its analysis is made
+  again with another ``--ksample``. An empty k-means folder listed before a whole one.
+  A ``--kmeans K`` that no analysis has, which the command refuses before it prints the
+  link.
+- An ``-e N`` that cannot be opened, replaced with a warning. A run folder removed while
+  a browser shows it. A browser whose run fails to load switching away. An epoch chosen
+  as the first request after a restart. Two dashboards of one process started in two
+  folders on one run. A run folder named with brackets. A run without CTF parameters
+  whose datadir is gone.
+
+The navigation bar: the epochs its menu offers meanwhile, and with ``--kmeans K``.
+
+A dashboard whose start folder is removed: its pages, also of one made without a run in
+a folder already gone, and paths named relative to that folder, refused with that
+reason.
+
+The folder it serves from, the root of the file system. ``run_server_here`` calls
+``run_server`` in the test's process with its serving (``_serve``) replaced, and
+``python_dotenv()`` stands in for python-dotenv.
+
+- Its temporary folder removed while it serves. The ``.env`` file read from the start
+  folder only (none from above the folder it moves to, none with
+  ``FLASK_SKIP_DOTENV``), ``--debug``, a relative ``plot_inds``.
+- The folder a program is back in when ``run_server`` returns, with ``sys.path``,
+  ``PATH`` and ``CHIMERAX_PATH`` as they were (a module and a program of the folder it
+  goes to next are found; a ChimeraX chosen on its page is for that run only, also where
+  ``CHIMERAX_PATH`` is not set, and a relative ``CHIMERAX_PATH`` names the program of
+  the folder it is run from). ``PATH`` left as it is when the start folder's name holds
+  a ``:``, and a ``~`` entry of ``PATH`` left for bash.
+
+The port it serves on (``TestThePortItServesOn``):
+
+- A program that names no port is served on the first free one from the default, an
+  empty host or none on 127.0.0.1, and a port given as text is taken. One that names a
+  port in use is refused with the reason and is back in its folder. The link it logs
+  names the port served.
+- With ``debug`` it names its token for the process the reloader starts. ``cryodrgn
+  dashboard --debug`` in a process of its own prints one link, which opens the dashboard
+  before and after a reload.
 """
 
 from __future__ import annotations
 
 import base64
 import datetime
+import http.client
 import json
 import os
 import pickle
@@ -38,6 +91,8 @@ from cryodrgn.dashboard import experiment_store, tempdirs
 from cryodrgn.dashboard.analyze_volume_options import analyze_volume_probe
 from cryodrgn.dashboard.context import EXPERIMENT_STORE
 from tests.dashboard.conftest import (
+    PORT_IN_USE,
+    PORT_LEFT_BY_A_DASHBOARD,
     _dashboard_write_minimal_landscape_full,
     _dashboard_write_minimal_landscape_volpca,
     _launch_playwright_chromium,
@@ -46,6 +101,7 @@ from tests.dashboard.conftest import (
     dashboard_webgl_report,
     decode_plotly_figure,
     playwright_route_volume_viewer_render_stub,
+    ports_in_a_row,
     skip_or_fail_without_webgl,
     webgl_is_required,
 )
@@ -1287,10 +1343,13 @@ class TestAFolderThatIsGone:
 @pytest.fixture
 def run_server_here(tmp_path, monkeypatch, temp_dir_of_its_own):
     """``run_server(workdir, while_serving, **options)`` in this process, as ``cryodrgn
-    dashboard`` calls it in the folder ``tmp_path / "started here"``: in place of
-    serving, Werkzeug's ``run_simple`` calls ``while_serving`` with a client of the app
-    that carries its token. What that returned (``"result"``) is given back with the
-    folder the process worked in meanwhile (``"folder"``).
+    dashboard`` calls it in the folder ``tmp_path / "started here"``, on a port the
+    system chooses unless ``options`` name one: in place of serving (``_serve``),
+    ``while_serving`` is called with a client of the app that carries its token. What
+    that returned (``"result"``) is given back with the folder the process worked in
+    meanwhile (``"folder"``), the port of the socket it would have served on
+    (``"port"``), its token (``"token"``) and the token its environment named then
+    (``"named token"``).
 
     The dashboard's temporary folder is made in a temporary directory of the test's
     own. What ``run_server`` changes in this process (its folder, ``sys.path``,
@@ -1298,8 +1357,6 @@ def run_server_here(tmp_path, monkeypatch, temp_dir_of_its_own):
     test is not done: its signal handlers, the end of the decode workers and of the
     render processes, the sweep of the temporary directory.
     """
-    import werkzeug.serving
-
     folder = tmp_path / "started here"
     folder.mkdir()
     monkeypatch.chdir(folder)
@@ -1318,14 +1375,17 @@ def run_server_here(tmp_path, monkeypatch, temp_dir_of_its_own):
     def run(workdir, while_serving=lambda client: None, **options) -> dict:
         served: dict = {}
 
-        def instead_of_serving(host, port, app, **_options) -> None:
+        def instead_of_serving(app, sock, host, debug) -> None:
+            served["token"] = app.config["DASHBOARD_ACCESS_TOKEN"]
             client = app.test_client()
-            client.set_cookie(app.config["DASHBOARD_ACCESS_COOKIE"], token)
+            client.set_cookie(app.config["DASHBOARD_ACCESS_COOKIE"], served["token"])
             served["folder"] = os.getcwd()
+            served["address"], served["port"] = sock.getsockname()[:2]
+            served["named token"] = os.environ.get("CRYODRGN_DASHBOARD_TOKEN")
             served["result"] = while_serving(client)
 
-        monkeypatch.setattr(werkzeug.serving, "run_simple", instead_of_serving)
-        dash_app.run_server(workdir, port=0, access_token=token, **options)
+        monkeypatch.setattr(dash_app, "_serve", instead_of_serving)
+        dash_app.run_server(workdir, **{"port": 0, "access_token": token, **options})
 
         return served
 
@@ -1640,6 +1700,194 @@ class TestTheFolderItServesFrom:
             used.append(served["result"])
 
         assert used == programs
+
+
+class TestThePortItServesOn:
+    """The port a dashboard serves on is bound before its link is printed or logged
+    (``serving_socket``), for a program that runs it in its own process
+    (``run_server_here``) as for ``cryodrgn dashboard`` (``TestDashboardCLIPort`` of
+    ``test_dashboard_command_builder.py``), whose ``--debug`` runs the command line
+    again in a process that serves.
+    """
+
+    def test_a_program_that_names_no_port_is_served_on_the_first_free_one(
+        self, run_server_here, plain_run, monkeypatch
+    ) -> None:
+        """As ``cryodrgn dashboard`` without ``--port``: the default port is in use, and
+        the port after it is free.
+        """
+        with ports_in_a_row(PORT_IN_USE, PORT_LEFT_BY_A_DASHBOARD) as (held, free):
+            monkeypatch.setattr(dash_app, "DEFAULT_PORT", held)
+            served = run_server_here(plain_run, port=None)
+
+        assert served["port"] == free
+
+    def test_a_program_that_names_a_port_in_use_is_refused_and_is_back_in_its_folder(
+        self, run_server_here, plain_run, tmp_path
+    ) -> None:
+        """It ends the process with the reason, as Werkzeug's server did; a program that
+        catches the end goes on in its own folder.
+        """
+        with ports_in_a_row(PORT_IN_USE) as (held,):
+            with pytest.raises(SystemExit) as refused:
+                run_server_here(plain_run, port=held)
+
+        assert (str(refused.value), os.getcwd()) == (
+            f"Port {held} is in use on 127.0.0.1: choose another port with --port, or "
+            "leave out --port to take the first free port from "
+            f"{dash_app.DEFAULT_PORT} up.",
+            os.path.realpath(tmp_path / "started here"),
+        )
+
+    def test_the_link_it_logs_for_a_program_names_the_port_it_serves_on(
+        self, run_server_here, plain_run, caplog
+    ) -> None:
+        """A program that gives it no token finds the link in the log: to the port the
+        system chose for ``port=0``, where it named port 0.
+        """
+        with caplog.at_level("WARNING", logger="cryodrgn.dashboard"):
+            served = run_server_here(plain_run, access_token=None)
+        said = [r.getMessage() for r in caplog.records if r.name == dash_app.__name__]
+        link = f"http://127.0.0.1:{served['port']}/?token={served['token']}"
+
+        assert said == [f"Dashboard link: {link}"]
+
+    @pytest.mark.parametrize("host", ["", None])
+    def test_a_program_that_names_no_host_is_served_on_127_0_0_1(
+        self, run_server_here, plain_run, host
+    ) -> None:
+        """Flask's ``app.run`` served an empty host, or None, on 127.0.0.1: not on every
+        address of the machine, and without an error.
+        """
+        served = run_server_here(plain_run, host=host)
+
+        assert served["address"] == "127.0.0.1"
+
+    def test_a_program_that_names_its_port_as_text_is_served_on_it(
+        self, run_server_here, plain_run
+    ) -> None:
+        """Flask's ``app.run`` took a port given as text (``"0"``: one the system
+        chooses).
+        """
+        served = run_server_here(plain_run, port="0")
+
+        assert served["port"] > 0
+
+    @pytest.mark.parametrize("named", [None, "a token of the user's"])
+    def test_with_debug_it_names_its_token_for_the_process_the_reloader_starts(
+        self, run_server_here, plain_run, monkeypatch, named
+    ) -> None:
+        """With ``debug``, Werkzeug's reloader runs the command line again in a process
+        that serves: while it serves, the environment names its token, which that
+        process takes (``new_access_token``), so that the link printed opens the
+        dashboard there. Once it returns, the environment names what it named before.
+        """
+        if named is None:
+            monkeypatch.delenv("CRYODRGN_DASHBOARD_TOKEN", raising=False)
+        else:
+            monkeypatch.setenv("CRYODRGN_DASHBOARD_TOKEN", named)
+
+        served = run_server_here(plain_run, debug=True)
+
+        assert (served["named token"], os.environ.get("CRYODRGN_DASHBOARD_TOKEN")) == (
+            served["token"],
+            named,
+        )
+
+    @pytest.mark.skipif(not hasattr(os, "killpg"), reason="needs POSIX sessions")
+    def test_with_debug_the_link_printed_opens_the_dashboard_before_and_after_a_reload(
+        self, tmp_path
+    ) -> None:
+        """``cryodrgn dashboard --debug``: Werkzeug's reloader runs the command line
+        again in a process that serves, and again each time a module it imported
+        changes. The command prints one link, to the port the system chose for
+        ``--port 0``, and the dashboard takes it before and after a reload: a 302 sets
+        its cookie. (The link named port 0, with a token no process served; the process
+        the reloader started printed another link, and each reload made a new token.)
+        """
+        module = tmp_path / "changed_while_it_serves.py"
+        module.write_text("")
+        (tmp_path / "started here").mkdir()
+        start = (
+            "import changed_while_it_serves; "
+            "from cryodrgn.command_line import main_commands; main_commands()"
+        )
+        env = dict(os.environ, TMPDIR=str(tmp_path))
+        env.pop("CRYODRGN_DASHBOARD_TOKEN", None)
+        paths = (CODE, str(tmp_path), env.get("PYTHONPATH"))
+        env["PYTHONPATH"] = os.pathsep.join(p for p in paths if p)
+        argv = ["-W", "ignore::SyntaxWarning", "-c", start, "dashboard", "--debug"]
+        process = subprocess.Popen(
+            [sys.executable, *argv, "--port", "0", "--no-browser", "-vv"],
+            cwd=tmp_path / "started here",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        lines: queue.Queue = queue.Queue()
+        printed: list[str] = []
+
+        def read() -> None:
+            for line in process.stdout:
+                lines.put(line.rstrip("\n"))
+
+        reading = threading.Thread(target=read, daemon=True)
+        reading.start()
+
+        def next_line(pattern: str) -> re.Match:
+            while True:
+                try:
+                    printed.append(lines.get(timeout=120))
+                except queue.Empty:
+                    said = "\n".join(printed)
+                    raise AssertionError(f"no line like {pattern!r} after:\n{said}")
+
+                found = re.search(pattern, printed[-1])
+
+                if found:
+                    return found
+
+        def answer_to(link: str) -> int:
+            address = urlsplit(link)
+            asked = http.client.HTTPConnection("127.0.0.1", address.port, timeout=120)
+            try:
+                asked.request("GET", f"{address.path}?{address.query}")
+
+                return asked.getresponse().status
+            finally:
+                asked.close()
+
+        try:
+            link = next_line(r"^cryoDRGN dashboard: (\S+)$")[1]
+            # Answered once the reloader of the process that serves watches the module.
+            before = answer_to(link)
+            changed = module.stat().st_mtime + 10
+            os.utime(module, (changed, changed))
+            next_line(r"Detected change in .*changed_while_it_serves\.py")
+            next_line(r"Restarting with")  # the process that served has ended
+            after = answer_to(link)
+        finally:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            reading.join(60)
+            process.stdout.close()
+        while not lines.empty():
+            printed.append(lines.get())
+        links = [line for line in printed if line.startswith("cryoDRGN dashboard:")]
+
+        assert (before, after, len(links), urlsplit(link).port > 0) == (
+            302,
+            302,
+            1,
+            True,
+        )
 
 
 class TestScatterRoute:
@@ -2710,7 +2958,10 @@ class TestAccessWithTheToken:
     def test_the_command_prints_one_line_the_link_with_the_servers_token(
         self, plain_run, monkeypatch, capsys, option, page, named_token
     ) -> None:
-        """``CRYODRGN_DASHBOARD_TOKEN`` names the token, for a link that can be kept."""
+        """``CRYODRGN_DASHBOARD_TOKEN`` names the token, for a link that can be kept.
+        (The default port is one the test holds, free for a dashboard: what other users
+        of the machine hold changes nothing here.)
+        """
         import argparse
 
         from cryodrgn.commands import dashboard as command
@@ -2723,9 +2974,11 @@ class TestAccessWithTheToken:
         monkeypatch.setattr(command, "run_server", lambda **kw: server.update(kw))
         parser = argparse.ArgumentParser()
         command.add_args(parser)
-        command.main(parser.parse_args([plain_run, "--no-browser", *option]))
+        with ports_in_a_row(PORT_LEFT_BY_A_DASHBOARD) as (port,):
+            monkeypatch.setattr(dash_app, "DEFAULT_PORT", port)
+            command.main(parser.parse_args([plain_run, "--no-browser", *option]))
         token = server["access_token"]
-        link = f"cryoDRGN dashboard: http://127.0.0.1:5050{page}?token={token}"
+        link = f"cryoDRGN dashboard: http://127.0.0.1:{port}{page}?token={token}"
         assert capsys.readouterr().out.splitlines() == [link]
         assert token == named_token or (named_token is None and len(token) >= 24)
 

@@ -2,8 +2,14 @@
 
 When requests overlap and replies come late, in another order, or when a button is pressed
 twice (``HeldReplies`` holds chosen requests back until the page has moved on), the page ends
-where the user's last action put it. The iso level of the ChimeraX images, which a drawing
-can ask the server for, is the path's first point's unless the user set one.
+where the user's last action put it. The markers of the analyze volumes are among
+those requests: asked for axes the plot no longer has, asked twice for the same axes
+with one of the two failing, in either order, or with the earlier one answered last,
+answered or failing after the plot was drawn again in another colour, or after their x
+axis was left and chosen again (the path then waits for the markers asked for last),
+and asked again by the catalog when they fail for axes chosen while it loads. The iso
+level of the ChimeraX images, which a drawing can ask the server for, is the path's
+first point's unless the user set one.
 
 The server decodes and renders with the stand-ins of ``tests/dashboard/stand_ins.py`` (every
 image and every saved volume names what it stands for). The page as it opens, its tabs and

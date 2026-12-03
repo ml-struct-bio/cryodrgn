@@ -4,9 +4,19 @@ dashboard runs in a process of its own GPU, never in the server's.
 What no page shows: which process decoded what, which workers a page starts as it
 opens, in which order two pages' decodes are served, what a failure or a worker that
 dies does to the other decodes, what comes back of an error, how soon a stopped
-dashboard ends and what it leaves, and what reaches its terminal. The stand-in GPUs of
-``stand_in_gpu`` decode in real worker processes, on the CPU; the tests of the workers
-themselves send them the calls of ``tests/dashboard/worker_calls.py``.
+dashboard ends and what it leaves, and what reaches its terminal. A dashboard run again
+in the process that ran it, or made there with ``create_app`` once it returned (its
+decodes and drawings answered). The stand-in GPUs of ``stand_in_gpu`` decode in real
+worker processes, on the CPU; the tests of the workers themselves send them the calls
+of ``tests/dashboard/worker_calls.py``.
+
+What it needs of the folders it works in. The folder it was started in (removed before
+or after a worker started; paths, ``PATH`` and ``sys.path`` entries named relative to
+it; a checkout that ``python -c`` found by it; the ``sys.path`` entry of an editable
+install, which names no folder, and that of a folder not made yet, which names none of
+the root's). Its temporary folder (removed under a live worker, and while ``cryodrgn
+dashboard`` serves, after a decode and a drawing in each of its render processes). The
+folder workers start in (``decode_workers.FOLDER``, holding a ``select.py``).
 """
 
 import logging
@@ -1482,7 +1492,7 @@ class TestTheDashboardProcess:
 
 class TestTheDashboardRunAgain:
     """A program runs the dashboard in its own process, as a notebook does
-    (``run_server``, with Werkzeug's server replaced by a client of the app): it
+    (``run_server``, with its serving, ``_serve``, replaced by a client of the app): it
     returns once it is interrupted, as Werkzeug's server takes Ctrl-C for the end of
     serving, and ends the decode workers and the render processes as it returns.
     """
@@ -1495,12 +1505,10 @@ class TestTheDashboardRunAgain:
         tmp_path,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        import werkzeug.serving
-
         token = "the-token-of-this-test"
         answered = []
 
-        def instead_of_serving(host, port, app, **options) -> None:
+        def instead_of_serving(app, sock, host, debug) -> None:
             client = app.test_client()
             client.set_cookie(app.config["DASHBOARD_ACCESS_COOKIE"], token)
             asked = {
@@ -1521,7 +1529,7 @@ class TestTheDashboardRunAgain:
         monkeypatch.setenv("PATH", os.environ["PATH"])
         for name in ("sweep_stale_tempdirs", "_exit_cleanly_on_termination_signals"):
             monkeypatch.setattr(dash_app, name, lambda: None)  # they outlast the test
-        monkeypatch.setattr(werkzeug.serving, "run_simple", instead_of_serving)
+        monkeypatch.setattr(dash_app, "_serve", instead_of_serving)
         with stand_in_gpu(run_folder) as gpu, fake_chimerax(gpu.zdim):
             for _ in range(2):
                 dash_app.run_server(run_folder, port=0, access_token=token)
@@ -1539,8 +1547,6 @@ class TestTheDashboardRunAgain:
         """Once the dashboard returned, the program makes one of its own
         (``create_app``) and serves it itself: it decodes and draws as the first did.
         """
-        import werkzeug.serving
-
         token = "the-token-of-this-test"
         answered = []
 
@@ -1565,9 +1571,9 @@ class TestTheDashboardRunAgain:
         for name in ("sweep_stale_tempdirs", "_exit_cleanly_on_termination_signals"):
             monkeypatch.setattr(dash_app, name, lambda: None)  # they outlast the test
         monkeypatch.setattr(
-            werkzeug.serving,
-            "run_simple",
-            lambda host, port, app, **options: answered.append(asked_of(app)),
+            dash_app,
+            "_serve",
+            lambda app, sock, host, debug: answered.append(asked_of(app)),
         )
         with stand_in_gpu(run_folder) as gpu, fake_chimerax(gpu.zdim):
             dash_app.run_server(run_folder, port=0, access_token=token)

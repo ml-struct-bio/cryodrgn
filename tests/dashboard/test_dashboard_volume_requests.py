@@ -7,6 +7,34 @@ them: what each reply holds, what is refused and with which message, who may dec
 ChimeraX is started and found, and what the user is told when it fails. The stand-ins of
 ``tests/dashboard/stand_ins.py`` replace ``cryodrgn eval_vol`` and the ChimeraX program,
 as in ``test_dashboard_volumes.py``, where the same pages are driven by a user.
+
+Starting ChimeraX: the one named in the header as a drawing began draws all of its
+volumes, while another browser names another. The virtual display it draws on is the
+server's one, which its render processes are told, also once it starts after a failed
+start; its failures and its time limit.
+
+Pages that draw at once:
+
+- A render process that cannot start, also as a process left draws the drawing's first
+  volume; a drawing interrupted.
+- A start refused in the render pool, of a process or of its manager thread, with the
+  dashboard stopped right after or a program ending without stopping it.
+- A start refused as the render pool starts, which fails only its own page while another
+  page's drawing starts the pool, and the processes it half started, ended as another
+  page draws.
+- A render pool whose manager thread died while a drawing waited in it. A dashboard
+  stopped after a drawing took back its volumes from a full render pool.
+- A render process killed while it draws, whose ChimeraX ends with it, and volumes under
+  way in a pool that broke, drawn again only once its processes have ended, the drawing
+  failing after one wait when they do not end. A drawing that has failed answered only
+  once its volume under way in a pool that broke has ended, leaving no mark of its
+  failure, and a volume's own failure told when it comes back after a broken pool's and
+  a skipped volume's.
+- The next drawing once the dashboard's temporary folder is removed after each render
+  process drew in it, or while another page's render runs in it.
+
+The specks hidden of each volume, and the warning of volumes that show nothing at their
+contour level.
 """
 
 import base64

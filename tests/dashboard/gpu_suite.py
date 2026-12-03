@@ -7,7 +7,8 @@ CPU-only testing.
 The dashboard on real GPUs: a small suite run by hand on a machine with one or more
 CUDA GPUs, never by CI (which collects only ``test_*.py`` files).
 
-    python tests/dashboard/gpu_suite.py [pytest options]
+    python tests/dashboard/gpu_suite.py [--fast | --normal | --long] [--run PATH]
+        [--chimerax | --no-chimerax] [pytest options]
 
 CI (continuous integration) testing is meant to be run automatically when triggered by
 e.g. a push to GitHub and is run on machines with no GPUs.
@@ -19,47 +20,64 @@ GPUs, and the 3-D scenes Chromium draws with WebGL on a GPU.
 
 This suite runs all of that on the machine's GPUs with the tests' own fixture
 run, servers, fake ChimeraX, browser, page drivers and problems
-guard; only ChimeraX is replaced, but in a tier of its own.
+guard; only ChimeraX is replaced, but in tests of their own.
 
 - Journeys: Chromium draws with WebGL on a GPU; the trajectory creator decodes the ten
   volumes of a PC1 traversal shared out between the GPUs, says on how many while it
   works, shows each volume in its slot in the ChimeraX viewer and in the 3-D viewer
   (each slot its own picture); the particle explorer decodes the particles of its image
   grid; a DRGN-AI run of a box of 160 is drawn in the 3-D viewer, averaged to 128.
-- Server replies: a machine with a GPU is offered the pages that decode; the k-means
+- Server replies: a machine with a GPU is offered the pages that decode, which have the
+  decode worker of each GPU ready for their first path as they open; the k-means
   centres and a path through them, decoded as on machines with one GPU, two and all of
   this one's, are the volumes ``cryodrgn analyze`` made of the same points (their files
   too: pixel size, box and origin) and those of one GPU, each in its place, and each GPU
-  decodes a share; two paths decoded at once; GPU memory after five decodes in the
-  server; a ``cryodrgn abinit`` (DRGN-AI) run decoded as ``eval_vol``, the CPU and
-  analyze decode it; and, recorded as a known defect, the decode workers that a render
-  between two decodes ends.
-- The tests of the other files that need WebGL (CI's ``-m webgl``, the journeys that
-  skip without it, and those that pass in CI only as WebGL never starts there), in
-  Chromium started on the GPU.
+  decodes a share; two paths decoded at once; the GPU memory of a decode worker over
+  decodes; a ``cryodrgn abinit`` (DRGN-AI) run decoded as ``eval_vol``, the CPU and
+  analyze decode it; and the decode workers kept across a render between two decodes.
+- The tests of the other files that need WebGL or a GPU (``OTHER_FILES``): CI's ``-m
+  webgl``, the journeys that skip without WebGL, those that pass in CI only as WebGL
+  never starts there, and more of CI's journeys that draw with WebGL, in Chromium
+  started on the GPU; CI's decodes of the options analyze made its volumes with, here
+  with CUDA.
 - The real ChimeraX (``gpu_suite_chimerax.py``), where ChimeraX and Xvfb run.
+- With ``--run PATH`` (again for more), the tests of ``gpu_suite_runs.py`` on runs of
+  one's own that the dashboard can load; their time does not count.
+
+Tiers: each runs its own tests and those of the smaller ones. Its time is the wall time
+of the script with one pytest worker, the machine's GPUs and the fixture run kept from
+an earlier run (della-rse's two H100s). ``--fast`` (60 s) asks whether each path that
+needs a GPU is alive; ``--normal`` (180 s, the default) runs each check of the current
+behaviour that needs a GPU; ``--long`` (600 s) runs everything: the expected failures
+that CI holds too, the slow tests of one thing, and more of CI's journeys on real WebGL.
+A test of the suite's own files names its tier with ``@pytest.mark.gpu_tier(...)`` (a
+parametrized one may name it for each parameter, ``counts``), a test of another file by
+its entry in ``OTHER_FILES``; a test in no tier stops the run (``gpu_suite_plugin.py``).
 
 On a machine with GPUs no test may skip (but those that need two, on a machine with
 one): the script fails when one does.
 
 The script prints what makes one run differ from another (the machine, the checkout,
 what else runs on the GPUs, the CPUs this user may use, versions), and after the tests
-what they recorded (times, memory, which GPU each worker held, Chromium's renderer). It
-keeps that in ``reports/`` beside the fixture runs and says what changed since the last
-run on the same host and number of GPUs. Times never fail a run.
+what they recorded (times, memory, which GPU each worker held, Chromium's renderer) and
+the run's time against its tier's: start-up, tests, the slowest tests, on --long what
+the smaller tiers would take, and last a line for scripts (``GPU suite tier: --normal
+157 s of 180 s``). It keeps that in ``reports/`` beside the fixture runs and says what
+changed since the last run of the same tier on the same host, GPUs and workers. Times
+never fail a run: a run longer than its tier is warned of.
 
 The script trains the fixture run the first time on as many GPUs as pytest-xdist's
-``-n`` starts workers, on one without ``-n``, and stops when the machine has fewer (CI
-trains it on the CPU). It is kept in ``$CRYODRGN_DASHBOARD_TEST_OUTDIR/gpus<N>``, by
-default ``$TMPDIR/cryodrgn_gpu_suite/gpus<N>``. The script starts Chromium on the GPU
+``-n`` starts workers, on one without ``-n``, while the suite starts (the tests wait for
+it, and that wait does not count), and stops when the machine has fewer (CI trains it on
+the CPU). It is kept in ``$CRYODRGN_DASHBOARD_TEST_OUTDIR/gpus<N>``, by default
+``$TMPDIR/cryodrgn_gpu_suite/gpus<N>``. The script starts Chromium on the GPU
 (``CRYODRGN_TEST_BROWSER_ARGS``, unless it is set). ``CUDA_VISIBLE_DEVICES=0`` checks a
-machine with one GPU, ``-k gpu_suite`` runs only the tests of this file (``-k`` narrows
-the run; a test's node id would add to it), and ``-m "not browser"`` only its server
-replies. ``--no-chimerax`` leaves the real ChimeraX out, ``--chimerax`` makes a machine
-without it an error.
+machine with one GPU; ``-k`` and ``-m`` narrow a run within its tier (``--long -k
+<name>`` runs any one test), ``-m "not browser"`` to its server replies.
+``--no-chimerax`` leaves the real ChimeraX out, ``--chimerax`` makes a machine without
+it an error.
 """
 
-import gc
 import json
 import os
 import re
@@ -71,7 +89,6 @@ import sys
 import tempfile
 import threading
 import time
-import warnings
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -87,7 +104,7 @@ import torch
 import cryodrgn
 from cryodrgn import analysis
 from cryodrgn.dashboard import app as dash_app
-from cryodrgn.dashboard import particle_explorer, routes_analysis
+from cryodrgn.dashboard import decode_workers, particle_explorer, routes_analysis
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.volume_slice_viewer import (
     discover_analyze_volume_catalog,
@@ -109,19 +126,33 @@ from tests.dashboard.conftest import (
     dashboard_webgl_report,
     torch_cuda_reports_available_but_broken,
 )
+from tests.dashboard import worker_calls
+from tests.dashboard.gpu_suite_plugin import (
+    OTHER_FILES_ENV,
+    TIER_ENV,
+    TIER_SECONDS,
+    TIERS,
+    Report,
+    tier_asked,
+    to_collect,
+)
 from tests.dashboard.interface_pages.explorer import ExplorerPage
 from tests.dashboard.interface_pages.trajectory import TrajectoryPage
 from tests.dashboard.stand_ins import (
-    RENDER_ENDS_DECODE_WORKERS,
     THREAD_VARIABLES,
-    _stop_joblib_workers,
     catalog_identity,
     fake_chimerax,
     read_render,
 )
 from tests.dashboard.trajectory_page_support import linked_run
 from tests.dashboard.trajectory_support import ask
-from tests.dashboard.volumes_support import ANALYZE, TRAJECTORY, drgnai_run, shown
+from tests.dashboard.volumes_support import (
+    ANALYZE,
+    TRAJECTORY,
+    drgnai_run,
+    shown,
+    until_workers_ready,
+)
 
 pytestmark = pytest.mark.dashboard
 
@@ -134,8 +165,8 @@ GPU_BROWSER_ARGS = (
     "--use-angle=vulkan --enable-features=Vulkan --ignore-gpu-blocklist --enable-gpu"
 )
 
-# A first decode on several GPUs starts joblib's workers, which import torch and
-# cryodrgn and start CUDA: on a busy machine, longer than the page drivers' 30 s.
+# A first decode starts the decode workers, which import torch and cryodrgn and start
+# CUDA: on a busy machine, longer than the page drivers' 30 s.
 TIMEOUT_MS = 180_000
 
 # How far a GPU's decode may be from the volume analyze made of the same point, as a
@@ -161,61 +192,181 @@ DRGNAI = {
 }
 
 
-# The tests of the other files that need WebGL: CI's ``-m webgl`` (but the check of
-# headless WebGL, which ``test_chromium_draws_the_pages_with_webgl_on_a_gpu`` makes on a
-# page), the journeys that skip in a browser that cannot draw a scene (the 3-D viewer's
-# skip even when ``CRYODRGN_REQUIRE_WEBGL`` is set), and those that pass in CI only as
-# WebGL never starts there: the census of the pages with 3-D plots (it excuses what lies
-# under Plotly's "WebGL is not supported" box), and the 3-D viewer chosen while volumes
-# load. A test renamed in its file is renamed here too (pytest stops with "not found"),
-# and a new journey that needs WebGL is added here. Here they run on a run trained on
-# GPUs, not on CI's CPU-trained run: none may depend on particulars of that run.
-WEBGL_TIER = (
-    "test_dashboard_core.py::TestDashboardPagesKeepWebgl",
-    "test_dashboard_landscape_volpca.py::TestVolumeLandscapePlot::"
-    "test_double_clicks_and_a_lasso_choose_volumes",
-    "test_dashboard_landscape_volpca.py::TestVolumeLandscapePlot::"
-    "test_a_colour_change_leaves_each_point_its_volume",
-    "test_dashboard_landscape_volpca.py::TestVolumeAnimationPanel::"
-    "test_a_preview_names_a_volume_by_the_letter_it_has_on_the_plot",
-    "test_dashboard_scatter3d.py::TestLatent3dView::"
-    "test_a_turned_scene_stays_turned_through_every_redraw",
-    "test_dashboard_scatter3d.py::TestLatent3dView::"
-    "test_a_scene_turned_as_soon_as_it_appears_stays_turned",
-    "test_dashboard_scatter3d.py::TestLandscape3dVolumes::"
-    "test_double_clicking_particles_adds_their_nearest_volumes",
-    "test_dashboard_scatter3d.py::TestLandscape3dVolumes::"
-    "test_a_second_double_click_takes_the_volume_out_again",
-    "test_dashboard_scatter3d.py::TestLandscape3dView::"
-    "test_the_scene_shows_all_its_data_on_every_visit",
-    "test_dashboard_scatter3d.py::TestPlotAnimations::"
-    "test_an_orbit_animation_is_captured_assembled_and_saved",
-    "test_dashboard_particle_explorer.py::TestExplorerSelection::"
-    "test_a_box_dragged_with_the_mouse_selects_the_particles_under_it",
-    "test_dashboard_trajectory_viewers.py::TestTheInteractiveViewers::"
-    "test_the_3d_viewer",
-    "test_dashboard_trajectory_viewers.py::TestTheInteractiveViewers::"
-    "test_reset_view_undoes_an_orbit_of_the_3d_viewer",
-    "test_dashboard_trajectory_viewers.py::TestTheInteractiveViewers::"
-    "test_back_from_a_chimerax_viewer_without_images_the_volume_is_as_it_was_left",
-    *(
-        "test_dashboard_controls.py::TestEveryPageAsTheBrowserShowsIt::"
-        f"test_a_pointer_reaches_each_control[{page}]"
-        for page in ("/latent-3d", "/explorer", "/trajectory")
+def _tiers(prefix: str, **tiers: list) -> dict:
+    """Entries of ``OTHER_FILES``: each test ``prefix`` + name, in its tier."""
+    return {prefix + name: tier for tier, names in tiers.items() for name in names}
+
+
+# The tests of the other files that the suite runs, each in its tier: the longest entry
+# that is a test's node id (from ``tests/dashboard``) or a part of it up to a ``::`` or
+# a ``[`` gives it its tier (``gpu_suite_plugin.tier_in_table``). They are:
+# - CI's decodes of the options analyze made its volumes with, here with CUDA: in the
+#   first GPU's decode worker, and in this process;
+# - the tests that need WebGL: CI's ``-m webgl`` (but the check of headless WebGL,
+#   which ``test_chromium_draws_the_pages_with_webgl_on_a_gpu`` makes on a page), the
+#   journeys that skip in a browser that cannot draw a scene (the 3-D viewer's skip
+#   even when ``CRYODRGN_REQUIRE_WEBGL`` is set), and those that pass in CI only as
+#   WebGL never starts there (the census of the pages with 3-D plots excuses what lies
+#   under Plotly's "WebGL is not supported" box, the pointer's double click on the
+#   trajectory plot takes that box away first, the 3-D viewer chosen while volumes
+#   load never draws);
+# - in --long, more of the journeys that CI runs on its software renderer, on the pages
+#   that draw with WebGL: the 3-D scenes, the volume landscape, the explorer, the
+#   trajectory creator's plot (a point of it dragged with the pointer), its 3-D viewer
+#   and its GIF dialog.
+# A test renamed in its file is renamed here too: pytest stops with "not found", and an
+# entry that names no test stops the run. The script passes each file's entries
+# together (pytest sets a module up again after another's tests). They run here on a
+# run trained on GPUs, not on CI's CPU-trained run: none may depend on particulars of
+# that run.
+OTHER_FILES = {
+    **_tiers(
+        "test_dashboard_volume_requests.py::TestDecodesFollowAnalyze::",
+        fast=[
+            "test_the_options_analyze_was_given_are_found_and_followed[all of them]",
+            "test_a_drgnai_runs_volumes_follow_its_pixel_size_and_contrast",
+            "test_the_command_that_restores_pc1_volumes_remakes_analyzes"
+            "[all of them-after a decode]",
+        ],
+        normal=[
+            "test_the_options_analyze_was_given_are_found_and_followed",
+            "test_the_decode_of_analyzes_point_leaves_no_folder_behind",
+            "test_the_command_that_restores_pc1_volumes_remakes_analyzes",
+            "test_a_volume_its_point_does_not_decode_to_gives_only_what_its_header"
+            "_holds",
+        ],
     ),
-    *(
-        "test_dashboard_trajectory_viewers.py::TestThePanelShowsTheChosenViewer::"
-        + test
-        for test in (
+    **_tiers("test_dashboard_core.py::", long=["TestDashboardPagesKeepWebgl"]),
+    **_tiers(
+        "test_dashboard_landscape_volpca.py::",
+        long=["TestVolumeLandscapePlot", "TestVolumeAnimationPanel"],
+    ),
+    **_tiers(
+        "test_dashboard_scatter3d.py::",
+        long=[
+            "TestLatent3dPlot",
+            "TestLatent3dView",
+            "TestLandscape3dVolumes",
+            "TestLandscape3dView",
+            "TestPlotAnimations",
+        ],
+    ),
+    **_tiers(
+        "test_dashboard_particle_explorer.py::",
+        long=[
+            "TestExplorerOpens",
+            "TestExplorerSelection",
+            "TestExplorerColours",
+            "TestExplorerImageCache::test_a_click_on_a_point_moves_the_grid_to_it_and_a"
+            "_double_click_fetches_it",
+            "TestExplorerImageCache::test_the_plot_keeps_its_axis_ranges_when_grid"
+            "_letters_are_put_on_it",
+            "TestExplorerRedraws",
+            "TestTiltSeriesExplorer",
+        ],
+    ),
+    **_tiers(
+        "test_dashboard_trajectory_page.py::TestTrajectoryCreatorJourneys::",
+        normal=[
+            "test_a_particle_double_clicked_on_a_zoomed_plot_is_added_and_the_zoom"
+            "_stays",
+        ],
+        long=[
+            "test_the_page_as_it_opens_then_slices_and_colours",
+            "test_the_direct_tab",
+            "test_points_added_along_the_direct_line",
+            "test_other_axes_keep_the_direct_tab",
+            *(
+                "test_other_axes_chosen_while_points_are_added_show_the_waypoints_on"
+                f"_them[{how}]"
+                for how in ("graph-succeeds", "line-fails")
+            ),
+            *(
+                "test_a_particle_set_taken_off_while_points_are_added_stays_off"
+                f"[Other, it succeeds-{how}]"
+                for how in ("graph", "line")
+            ),
+            # One drawing again of each kind, each with another viewer.
+            *(
+                "test_the_plot_drawn_again_while_points_are_added_keeps_the_volumes"
+                f"_in_place[{case}]"
+                for case in (
+                    "line, another colour-chimerax",
+                    "graph, other axes-vtk",
+                    "line, other axes-slice",
+                )
+            ),
+        ],
+    ),
+    **_tiers(
+        "test_dashboard_trajectory_no_pc1_volumes.py::TestARunWithoutItsPc1Volumes::",
+        long=[
+            "test_a_viewer_chosen_in_the_direct_tab_shows_the_decode_back_here[vtk]",
+            "test_a_viewer_kept_through_a_reset_shows_the_decoded_volumes"
+            "[vtk-decoded]",
+            "test_a_viewer_kept_through_a_reset_shows_the_decoded_volumes"
+            "[vtk-typed_after]",
+        ],
+    ),
+    **_tiers(
+        "test_dashboard_trajectory_order.py::",
+        long=[
+            "TestDecodedVolumesFollowTheVisitOrder::test_the_waypoint_tab_after_a_point"
+            "_of_the_decoded_line_moved",
+            "TestWaypointVolumesFollowTheVisitOrder::test_volumes_rendered_first_are"
+            "_reordered_with_the_waypoints",
+        ],
+    ),
+    **_tiers(
+        "test_dashboard_trajectory_overlaps.py::TestTheIsoLevelIsTheFirstVolumes::",
+        long=[
+            "test_after_a_typed_path_the_waypoint_tab_is_drawn_at_its_first_volumes"
+            "_level[3-D viewer first]"
+        ],
+    ),
+    **_tiers(
+        "test_dashboard_trajectory_viewers.py::TestTheInteractiveViewers::",
+        normal=["test_the_3d_viewer"],
+        long=[
+            "test_reset_view_undoes_an_orbit_of_the_3d_viewer",
+            "test_back_from_a_chimerax_viewer_without_images_the_volume_is_as_it_was"
+            "_left",
+        ],
+    ),
+    **_tiers(
+        "test_dashboard_trajectory_viewers.py::TestThePanelShowsTheChosenViewer::",
+        long=[
+            "test_through_the_three_viewers",
+            "test_a_viewer_kept_through_a_new_path_shows_its_volumes[vtk-reset]",
+            "test_a_viewer_kept_through_a_new_path_shows_its_volumes[vtk-pc2]",
+            "test_a_viewer_kept_through_a_reset_of_decoded_waypoints"
+            "[vtk-before_the_decode]",
+            "test_a_viewer_kept_through_a_reset_of_decoded_waypoints[vtk-after_it]",
+            "test_a_viewer_chosen_during_decode_and_render_stays[typed-vtk]",
+            "test_a_viewer_chosen_during_decode_and_render_stays[rendered-vtk]",
             "test_the_3d_viewer_chosen_while_an_end_volume_loads_stays",
             "test_the_3d_viewer_chosen_while_decoded_volumes_load_shows_them",
             "test_the_3d_viewer_chosen_while_catalog_volumes_load_stays",
             "test_the_3d_viewer_chosen_while_catalog_volumes_fail_stays",
-            "test_a_viewer_chosen_during_decode_and_render_stays[typed-vtk]",
-            "test_a_viewer_chosen_during_decode_and_render_stays[rendered-vtk]",
-        )
+        ],
     ),
-)
+    **_tiers(
+        "test_dashboard_trajectory_viewers.py::",
+        long=[
+            "TestFailuresAreShown::test_volumes_a_viewer_cannot_load_leave_it_at_rest"
+            f"[{when}-vtk]"
+            for when in ("decoded for it", "chosen after a decode")
+        ]
+        + ["TestRenderedVolumes::test_the_gif_dialog"],
+    ),
+    **_tiers(
+        "test_dashboard_controls.py::TestEveryPageAsTheBrowserShowsIt::",
+        normal=[
+            f"test_a_pointer_reaches_each_control[{page}]"
+            for page in ("/latent-3d", "/explorer", "/trajectory")
+        ],
+    ),
+}
 
 # Expected failures of the software renderer only: on a GPU they pass.
 PASS_ON_A_GPU = ("tests/dashboard/test_dashboard_core.py::TestDashboardPagesKeepWebgl",)
@@ -517,6 +668,24 @@ def _gpus_id(gpus: int) -> str:
     return f"{gpus} GPU" if gpus == 1 else f"{gpus} GPUs"
 
 
+def counts(*fast: int, more: str = "normal") -> list:
+    """``COUNTS`` as the parameters of a test, each in its tier: the counts ``fast``
+    names in --fast, one GPU otherwise in --normal, and more GPUs in the tier ``more``.
+    A parameter's tier is its own mark: a mark of the function would not tell its
+    parameters apart.
+    """
+    return [
+        pytest.param(
+            gpus,
+            id=_gpus_id(gpus),
+            marks=pytest.mark.gpu_tier(
+                "fast" if gpus in fast else "normal" if gpus == 1 else more
+            ),
+        )
+        for gpus in COUNTS
+    ]
+
+
 @contextmanager
 def decoding_on(gpus: int):
     """The dashboard decodes as on a machine with ``gpus`` GPUs, on the first ``gpus``
@@ -550,7 +719,7 @@ class Decodes:
 @contextmanager
 def watched_decodes(*, held: bool = False):
     """Watch the decodes the dashboard starts meanwhile; yields a ``Decodes``. Its two
-    wrappers run in this process around the real functions: joblib's workers get only
+    wrappers run in this process around the real functions: the decode workers get only
     what the real code sends them.
     """
     decodes = Decodes(held)
@@ -579,24 +748,15 @@ def watched_decodes(*, held: bool = False):
 
 
 def gpus_of_the_decode_workers() -> set:
-    """The GPUs on which joblib's workers of this process hold memory."""
+    """The GPUs on which the decode workers of this process hold memory."""
     return {gpu for gpus in gpus_by_decode_worker().values() for gpu in gpus}
 
 
-def decode_worker_pids() -> list:
-    """joblib's (loky's) worker processes of this process, running now."""
-    return sorted(
-        int(name)
-        for name in os.listdir("/proc")
-        if name.isdigit() and _is_a_decode_worker(int(name))
-    )
-
-
 def gpus_by_decode_worker() -> dict:
-    """For each of joblib's workers of this process that holds GPU memory, the GPUs it
-    holds it on, as nvidia-smi lists them (a worker keeps its GPU until it ends). It
-    must list this process too, which holds a GPU of its own: in a container with PIDs
-    of its own it lists none of them, and which GPU decoded what cannot be read here.
+    """For each decode worker of this process that holds GPU memory, the GPUs it holds
+    it on, as nvidia-smi lists them (a worker keeps its GPU until it ends). It must list
+    one of them at least: in a container with PIDs of its own it lists none, and which
+    GPU decoded what cannot be read here.
     """
     visible = {
         f"GPU-{torch.cuda.get_device_properties(i).uuid}": i for i in range(GPUS)
@@ -620,17 +780,18 @@ def gpus_by_decode_worker() -> dict:
     for line in listed.splitlines():
         pid, uuid = (part.strip() for part in line.split(","))
         held.setdefault(int(pid), set()).add(uuid)
+    workers = set(decode_workers.pids().values())
 
-    if os.getpid() not in held:
+    if workers and not workers & set(held):
         raise AssertionError(
-            f"nvidia-smi lists no GPU memory of this process ({os.getpid()}): in a "
-            "container it cannot see its processes, nor which GPU decoded what"
+            f"nvidia-smi lists no GPU memory of a decode worker {sorted(workers)}: in "
+            "a container it cannot see its processes, nor which GPU decoded what"
         )
 
     return {
         pid: {visible[uuid] for uuid in uuids if uuid in visible}
         for pid, uuids in held.items()
-        if _is_a_decode_worker(pid)
+        if pid in workers
     }
 
 
@@ -652,19 +813,6 @@ def gpu_memory_by_process() -> dict:
         held[int(pid)] = held.get(int(pid), 0) + int(used)
 
     return held
-
-
-def _is_a_decode_worker(pid: int) -> bool:
-    """A process of joblib's (loky's) that this process started."""
-    try:
-        with open(f"/proc/{pid}/stat") as stat:
-            parent = int(stat.read().rsplit(")", 1)[1].split()[1])
-        with open(f"/proc/{pid}/cmdline", "rb") as cmd:
-            command = cmd.read()
-    except OSError:
-        return False
-
-    return parent == os.getpid() and b"loky" in command
 
 
 def _is_the_decode(response) -> bool:
@@ -701,6 +849,7 @@ class TestPagesOnAMachineWithGpus:
     GPUs, and Chromium draws their 3-D scenes on one.
     """
 
+    @pytest.mark.gpu_tier("fast")
     @pytest.mark.webgl
     def test_chromium_draws_the_pages_with_webgl_on_a_gpu(
         self, browser_page, live_url, record_property
@@ -724,6 +873,7 @@ class TestPagesOnAMachineWithGpus:
             True,
         ), f"Chromium draws with {renderer!r}, not on {' or '.join(models)}: {remedy}"
 
+    @pytest.mark.gpu_tier("fast")
     def test_the_pc1_traversal_decoded_on_the_gpus_shows_each_volume_in_its_slot(
         self, traj, analysed, analysed_files
     ):
@@ -801,6 +951,7 @@ class TestPagesOnAMachineWithGpus:
         assert nearest == {0: 0, 9: 9, 4: 4}
         assert traj.state("error_line") == {"error_line": ""}
 
+    @pytest.mark.gpu_tier("fast")
     def test_the_grids_particles_decoded_on_the_gpus_show_their_own_volumes(
         self, explorer, run, exp, tmp_path
     ):
@@ -837,6 +988,7 @@ class TestPagesOnAMachineWithGpus:
             "status, working": ("", False),
         }
 
+    @pytest.mark.gpu_tier("long")
     def test_a_160_px_volume_is_drawn_in_the_3d_viewer_averaged_to_128(
         self, browser_page, big_drgnai, chimerax, centres, record_property
     ):
@@ -852,13 +1004,13 @@ class TestPagesOnAMachineWithGpus:
         payloads = routes_analysis.trajectory_volume_b64_list_from_cache
 
         def sending(*args, **kwargs):
-            out = payloads(*args, **kwargs)
+            out, total = payloads(*args, **kwargs)
             for v in out:
                 sent.append(
                     (v["D"], v["source_D"], v["downsample"], len(v["volume_b64"]))
                 )
 
-            return out
+            return out, total
 
         def seen(response) -> None:
             if (
@@ -922,6 +1074,7 @@ class TestDecodesOnTheGpus:
     analyze made of the same points and those of one GPU, each in its place.
     """
 
+    @pytest.mark.gpu_tier("fast")
     def test_a_machine_with_a_gpu_is_offered_the_pages_that_decode(self, client):
         landing = client.get("/").get_data(as_text=True)
         cards = re.findall(
@@ -940,7 +1093,50 @@ class TestDecodesOnTheGpus:
             "volume panel": True,
         }
 
-    @pytest.mark.parametrize("gpus", COUNTS, ids=_gpus_id)
+    @pytest.mark.gpu_tier("normal")
+    def test_a_page_that_decodes_has_each_gpus_worker_ready_for_its_first_path(
+        self, client, centres, monkeypatch: pytest.MonkeyPatch, record_property
+    ):
+        """The trajectory creator opens: the decode worker of each GPU starts, and
+        imports what a decode imports. The page's first path, whose options are worked
+        out afresh, then waits for no worker: it takes longer than the next by less
+        than the workers took to get ready (on two H100s 0.9 s, against 2.5 s; with no
+        worker started as the page opened, 5.9 s).
+        """
+        rows, _ = centres
+        monkeypatch.setattr(particle_explorer, "_OPTIONS_OF_RUNS", {})
+        decode_workers.stop()
+        seconds = {}
+        with decoding_on(GPUS):
+            started = time.monotonic()
+            opened = client.get("/trajectory").status_code
+            until_workers_ready(TIMEOUT_MS / 1000)
+            seconds["the workers got ready"] = time.monotonic() - started
+            ready = decode_workers.pids()
+            for job in ("first", "next"):
+                started = time.monotonic()
+                ask(client, "trajectory_volumes", **through(rows, job=job))
+                seconds[f"the {job} path"] = time.monotonic() - started
+            same = decode_workers.pids() == ready
+        for step, took in seconds.items():
+            record_property(f"a page that decodes opens: {step} (s)", round(took, 2))
+        waited = seconds["the first path"] - seconds["the next path"]
+
+        assert {
+            "page": opened,
+            "workers ready": sorted(ready),
+            "the same workers": same,
+            "the first path waited for a worker": (
+                waited >= seconds["the workers got ready"]
+            ),
+        } == {
+            "page": 200,
+            "workers ready": list(range(GPUS)),
+            "the same workers": True,
+            "the first path waited for a worker": False,
+        }
+
+    @pytest.mark.parametrize("gpus", counts(1, GPUS))
     def test_the_kmeans_centres_are_decoded_as_analyze_made_them(
         self, client, centres, analysed, analysed_files, gpus, caplog
     ):
@@ -969,19 +1165,19 @@ class TestDecodesOnTheGpus:
         ]
         assert drawn == [catalog_identity(path) for path in files]
 
-    @pytest.mark.parametrize("gpus", COUNTS, ids=_gpus_id)
+    @pytest.mark.parametrize("gpus", counts(GPUS))
     def test_a_path_decoded_on_gpus_is_the_path_decoded_on_one(
         self, client, centres, analysed, analysed_files, one_gpu_path, gpus, tmp_path
     ):
-        """Each GPU decodes a share (as many GPUs as the nine points can keep busy):
-        joblib's workers of earlier decodes are ended first, as they keep their GPUs.
+        """Each GPU decodes a share (as many GPUs as the nine points can keep busy): the
+        decode workers of earlier decodes are ended first, as they keep their GPUs.
         Saved, the anchors' files are analyze's own: values, pixel size, box, origin.
         """
         rows, made = centres
-        _stop_joblib_workers()
+        decode_workers.stop()
         with decoding_on(gpus), watched_decodes() as decodes:
             reply = ask(client, "trajectory_volumes", **through(rows))
-            workers_on = gpus_of_the_decode_workers() if gpus > 1 else set()
+            workers_on = gpus_of_the_decode_workers()
         files = decoded_files(reply)
         volumes = [volume_of(path) for path in files]
         redrawn = ask(
@@ -998,7 +1194,7 @@ class TestDecodesOnTheGpus:
             "points": len(volumes),
         } == {
             "shared out": [(9, gpus)] if gpus > 1 else [],
-            "GPUs of the workers": set(range(min(9, gpus))) if gpus > 1 else set(),
+            "GPUs of the workers": set(range(min(9, gpus))),
             "points": 9,
         }
 
@@ -1025,13 +1221,13 @@ class TestDecodesOnTheGpus:
             == [True] * 5
         )
 
-    @pytest.mark.parametrize("gpus", COUNTS, ids=_gpus_id)
+    @pytest.mark.parametrize("gpus", counts(1, GPUS))
     def test_two_paths_decoded_at_once_are_both_shared_out_between_the_gpus(
         self, client, centres, analysed, gpus, record_property
     ):
         """Two pages, or two tabs, may ask at once: the server answers them in two
-        threads, and each shares its decode out between the GPUs. On one GPU both decode
-        in this process at once (nothing makes two decodes wait for each other).
+        threads, and each shares its decode out between the GPUs. On one GPU the second
+        path waits for the first (a GPU's worker decodes one at a time).
         """
         rows, made = centres
         asked = [(rows, made), (rows[::-1], made[::-1])]
@@ -1044,21 +1240,14 @@ class TestDecodesOnTheGpus:
 
         threads = [threading.Thread(target=ask_for, args=(i,)) for i in range(2)]
         with decoding_on(gpus), watched_decodes() as decodes:
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                for thread in threads:
-                    thread.start()
-                for thread in threads:
-                    thread.join(TIMEOUT_MS / 1000)
-            workers = gpus_by_decode_worker() if gpus > 1 else {}
-        stopped = [w for w in caught if "worker stopped" in str(w.message)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(TIMEOUT_MS / 1000)
+            workers = gpus_by_decode_worker()
         record_property(
             f"two paths at once on {_gpus_id(gpus)}: the GPUs of each worker",
             {pid: sorted(held) for pid, held in workers.items()},
-        )
-        record_property(
-            f"two paths at once on {_gpus_id(gpus)}: workers loky stopped",
-            len(stopped),
         )
         assert [reply and reply[0] for reply in replies] == [200, 200], replies
         assert decodes.shared == ([(5, gpus), (5, gpus)] if gpus > 1 else [])
@@ -1066,19 +1255,19 @@ class TestDecodesOnTheGpus:
             volumes = [volume_of(path) for path in decoded_files(reply)]
             assert as_analyze_made(volumes, [analysed[m] for m in ids]) == [True] * 5
 
+    @pytest.mark.gpu_tier("normal")
     @pytest.mark.skipif(GPUS < 2, reason=TWO_GPUS)
-    @pytest.mark.xfail(strict=True, reason=RENDER_ENDS_DECODE_WORKERS)
     def test_a_render_between_two_decodes_keeps_the_decode_workers(
         self, client, centres, monkeypatch: pytest.MonkeyPatch, record_property
     ):
-        """A decode on all GPUs, a render on 4 CPUs of its volumes, a decode of the
-        path reversed: the second decode is given the workers of the first. The times
-        are recorded before the check, which fails as long as they are not.
+        """A decode on all GPUs, a render on 4 CPUs of its volumes (in the render
+        processes), a decode of the path reversed: the second decode is given the
+        workers of the first. The times are recorded, not compared.
         """
         rows, _ = centres
         for variable in THREAD_VARIABLES:
             monkeypatch.delenv(variable, raising=False)
-        _stop_joblib_workers()
+        decode_workers.stop()
         seconds = {}
         with decoding_on(GPUS):
             started = time.monotonic()
@@ -1110,42 +1299,38 @@ class TestDecodesOnTheGpus:
         )
         assert len(before) == GPUS and sorted(after) == sorted(before)
 
-    def test_gpu_memory_stays_flat_over_decodes_in_this_process(
+    @pytest.mark.gpu_tier("long")
+    def test_a_decode_workers_gpu_memory_stays_flat(
         self, client, centres, record_property
     ):
-        """On one GPU, and for a single volume, the server decodes in its own process,
-        which lives as long as the dashboard: five decodes of a path leave on its GPU
-        what the first left.
+        """On one GPU every decode runs in its worker, which lives as long as the
+        dashboard: five paths and five single volumes leave on its GPU what the first
+        path and volume left (it gives back what torch keeps for later after each
+        call), in the same worker, whose torch has 4 threads.
         """
         rows, _ = centres
-        decoded, allocated = [], []
-        decode = particle_explorer._decode_z_values_worker
-
-        def counted(run, z_values, *args, **kwargs):
-            decoded.append(len(z_values))
-
-            return decode(run, z_values, *args, **kwargs)
-
-        with decoding_on(1), pytest.MonkeyPatch.context() as mp:
-            mp.setattr(particle_explorer, "_decode_z_values_worker", counted)
+        decode_workers.stop()
+        workers, memory = [], []
+        with decoding_on(1):
             for i in range(5):
                 ask(client, "trajectory_volumes", **through(rows, job=f"memory-{i}"))
-                gc.collect()
-                allocated.append(torch.cuda.memory_allocated(0))
+                ask(client, "volume_viewer/decode", row=int(rows[i]))
+                workers.append(decode_workers.pids()[0])
+                memory.append(gpu_memory_by_process().get(workers[-1]))
+        threads = decode_workers.call(0, worker_calls.facts)["torch threads"]
         record_property(
-            "five decodes on one GPU: memory allocated after each (MiB)",
-            [round(a / 2**20, 2) for a in allocated],
+            "five paths and volumes on one GPU: memory of its worker after each (MiB)",
+            memory,
         )
         record_property(
-            "five decodes on one GPU: memory reserved (MiB)",
-            round(torch.cuda.memory_reserved(0) / 2**20, 1),
-        )
-        record_property(
-            "five decodes on one GPU: memory of each process (MiB)",
+            "five paths and volumes on one GPU: memory of each process (MiB)",
             gpu_memory_by_process(),
         )
-        assert decoded == [9] * 5
-        assert allocated[1:] == [allocated[0]] * 4
+        assert {
+            "workers": len(set(workers)),
+            "memory after each": memory[1:] == [memory[0]] * 4,
+            "torch threads": threads,
+        } == {"workers": 1, "memory after each": True, "torch threads": 4}
 
 
 class TestADrgnaiRunOnTheGpus:
@@ -1155,7 +1340,7 @@ class TestADrgnaiRunOnTheGpus:
     the CPU and of analyze.
     """
 
-    @pytest.mark.parametrize("gpus", COUNTS, ids=_gpus_id)
+    @pytest.mark.parametrize("gpus", counts(more="long"))
     def test_a_path_is_decoded_as_eval_vol_the_cpu_and_analyze_decode_it(
         self, drgnai, drgnai_one_gpu, centres, gpus, tmp_path, record_property, caplog
     ):
@@ -1163,14 +1348,14 @@ class TestADrgnaiRunOnTheGpus:
         ``eval_vol`` and of the CPU, which are given no option here.
         """
         rows, _ = centres
-        _stop_joblib_workers()
+        decode_workers.stop()
         app = dash_app.create_app(workdir=drgnai)
         with app.test_client() as flask_client, decoding_on(gpus):
             with watched_decodes() as decodes, options_worked_out_here(caplog) as said:
                 started = time.monotonic()
                 reply = ask(flask_client, "trajectory_volumes", **through(rows))
                 took = time.monotonic() - started
-                workers_on = gpus_of_the_decode_workers() if gpus > 1 else set()
+                workers_on = gpus_of_the_decode_workers()
         record_property(
             f"a DRGN-AI path of 9 on {_gpus_id(gpus)}: decode (s)", round(took, 2)
         )
@@ -1207,7 +1392,7 @@ class TestADrgnaiRunOnTheGpus:
         } == {
             "options worked out": True,
             "shared out": [(9, gpus)] if gpus > 1 else [],
-            "GPUs of the workers": set(range(min(9, gpus))) if gpus > 1 else set(),
+            "GPUs of the workers": set(range(min(9, gpus))),
             "as one GPU decodes them": [True] * 9,
             "as eval_vol decodes them": [True] * 9,
             "as the CPU decodes them": [True] * 9,
@@ -1239,27 +1424,87 @@ def gpus_asked(argv: list) -> int | None:
     return max(1, int(asked)) if asked.isdigit() else None
 
 
-def fixture_run(gpus: int) -> str:
-    """The trained run of the tests, in ``$CRYODRGN_DASHBOARD_TEST_OUTDIR/gpus<N>``:
-    trained the first time on ``gpus`` GPUs, then found there by the tests' own fixture
-    (``conftest.dashboard_workdir``). A second suite started meanwhile waits for it.
+def runs_asked(argv: list) -> tuple:
+    """The runs of one's own that ``--run PATH`` names (given again for more, or as
+    ``--run=PATH``) and the arguments without them: ValueError for a ``--run`` with no
+    path after it.
+    """
+    runs, rest = [], []
+    args = iter(argv)
+    for arg in args:
+        if arg.startswith("--run="):
+            runs.append(arg.split("=", 1)[1])
+        elif arg == "--run":
+            path = next(args, "")
+
+            if not path or path.startswith("-"):
+                raise ValueError("--run is given the folder of a run: --run PATH.")
+
+            runs.append(path)
+        else:
+            rest.append(arg)
+
+    return runs, rest
+
+
+def why_not_a_run(path: str) -> str | None:
+    """Why the dashboard cannot load the run in ``path``; None when it can."""
+    try:
+        load_experiment(path)
+    except Exception as err:  # what the dashboard would say of it
+        return f"{path}: {err}"
+
+    return None
+
+
+def suite_folder() -> str:
+    """Where the suite keeps its fixture runs (``gpus<N>``) and its reports:
+    ``$CRYODRGN_DASHBOARD_TEST_OUTDIR``, by default ``$TMPDIR/cryodrgn_gpu_suite``.
     """
     default = os.path.join(tempfile.gettempdir(), "cryodrgn_gpu_suite")
-    cache = os.path.abspath(os.environ.get(OUTDIR_ENV) or default)
-    os.environ[OUTDIR_ENV] = os.path.join(cache, f"gpus{gpus}")
+
+    return os.path.abspath(os.environ.get(OUTDIR_ENV) or default)
+
+
+def fixture_run(folder: str, gpus: int) -> tuple:
+    """The trained run of the tests, in ``<folder>/gpus<N>``, and the build of it to
+    start (a ``_Build``; None when the run is there): trained the first time on
+    ``gpus`` GPUs, then found there by the tests' own fixture
+    (``conftest.dashboard_workdir``), which waits for a build under way. A second suite
+    started meanwhile waits for it too.
+    """
+    os.environ[OUTDIR_ENV] = os.path.join(folder, f"gpus{gpus}")
     os.environ[DASHBOARD_FIXTURE_GPUS_ENV] = str(gpus)
     workdir = os.path.join(os.environ[OUTDIR_ENV], _DASHBOARD_FIXTURE_SUBDIR)
 
     if not _dashboard_is_usable_workdir(workdir):
-        print(
-            f"Training the fixture run on {dashboard_devices(gpus)} in {workdir}, or "
-            "waiting for the suite that does (about a minute)"
-        )
+        return workdir, _Build(workdir, gpus)
 
     try:
-        return dashboard_fixture_run(workdir, gpus)
-    except RuntimeError as failed:
+        return dashboard_fixture_run(workdir, gpus), None
+    except RuntimeError as failed:  # trained on another number of GPUs
         sys.exit(str(failed))
+
+
+class _Build(threading.Thread):
+    """The fixture run built while the suite starts: pytest collects, Chromium starts
+    and the tests that need no run go on meanwhile; the tests' fixture of the run takes
+    the build's lock, and so waits for it. The environment is set before it starts.
+    """
+
+    def __init__(self, workdir: str, gpus: int) -> None:
+        super().__init__(name="the fixture run's build")
+        self.workdir, self.gpus = workdir, gpus
+        self.seconds, self.failed = 0.0, None
+
+    def run(self) -> None:
+        started = time.monotonic()
+        try:
+            dashboard_fixture_run(self.workdir, self.gpus)
+        except RuntimeError as failed:  # the tests' fixture tries again, and says so
+            self.failed = str(failed)
+        finally:
+            self.seconds = time.monotonic() - started
 
 
 class _Workers:
@@ -1427,91 +1672,60 @@ def machine(chimerax: str) -> dict:
     }
 
 
-class _Report:
-    """What the tests record (``record_property``; pytest-xdist brings it from its
-    workers) and how long each took: printed after the tests, kept as JSON in
-    ``reports/`` beside the fixture runs, and compared with the last run on this host on
-    as many GPUs, versions first. Times never fail a run.
-    """
+# The suite's files beside this one, collected when they are there: its own tests,
+# those of the real ChimeraX where it runs, those of the runs given with ``--run``.
+OWN_FILES = ("gpu_suite.py", "gpu_suite_server.py", "gpu_suite_pages.py")
+CHIMERAX_TESTS = "gpu_suite_chimerax.py"
+RUNS_TESTS = "gpu_suite_runs.py"
 
-    def __init__(self, header: dict, folder: str, gpus: int) -> None:
-        self.header, self.folder, self.gpus = header, folder, gpus
-        self.recorded, self.seconds = {}, {}
+# The runs given with ``--run`` (absolute, os.pathsep-separated), for ``RUNS_TESTS``.
+RUNS_ENV = "CRYODRGN_GPU_SUITE_RUNS"
 
-    def pytest_runtest_logreport(self, report) -> None:
-        self.seconds[report.nodeid] = self.seconds.get(report.nodeid, 0.0) + float(
-            report.duration
-        )
-
-        if report.when == "call":
-            self.recorded.update(report.user_properties)
-
-    def pytest_terminal_summary(self, terminalreporter) -> None:
-        write = terminalreporter.write_line
-        terminalreporter.section("the GPU suite's report")
-        for name, value in self.recorded.items():
-            write(f"{name}: {value}")
-        record = {
-            "header": self.header,
-            "recorded": self.recorded,
-            "seconds": {k: round(v, 2) for k, v in self.seconds.items()},
-        }
-        stem = f"{self.header['host']}-gpus{self.gpus}-"
-        os.makedirs(self.folder, exist_ok=True)
-        earlier = sorted(n for n in os.listdir(self.folder) if n.startswith(stem))
-        path = os.path.join(
-            self.folder, stem + time.strftime("%Y%m%d-%H%M%S") + ".json"
-        )
-        with open(path, "w") as fh:
-            json.dump(record, fh, indent=1, default=str)
-        write(f"kept in {path}")
-
-        if not earlier:
-            return
-
-        with open(os.path.join(self.folder, earlier[-1])) as fh:
-            last = json.load(fh)
-        write(f"since {earlier[-1]}:")
-        for name, was, now in _changes(
-            last, json.loads(json.dumps(record, default=str))
-        ):
-            write(f"  {name}: {was} -> {now}")
-
-
-def _changes(last: dict, now: dict) -> list:
-    """What differs between two reports: versions first, then the rest of the header,
-    the recorded values and the total time.
-    """
-    out = []
-    old, new = last["header"], now["header"]
-    for key in ("versions",) + tuple(k for k in new if k != "versions"):
-        if isinstance(new.get(key), dict):
-            for sub in new[key]:
-                if old.get(key, {}).get(sub) != new[key][sub]:
-                    out.append(
-                        (f"{key}: {sub}", old.get(key, {}).get(sub), new[key][sub])
-                    )
-        elif old.get(key) != new.get(key):
-            out.append((key, old.get(key), new.get(key)))
-    for name, value in now["recorded"].items():
-        if last["recorded"].get(name) != value:
-            out.append((name, last["recorded"].get(name), value))
-    totals = [round(sum(r["seconds"].values()), 1) for r in (last, now)]
-    out.append(("seconds in all tests", *totals))
-
-    return out
-
-
-CHIMERAX_TIER = "gpu_suite_chimerax.py"
 # A plugin of its own (``-p``), which pytest-xdist's workers load too.
-WATCHDOG = "tests.dashboard.gpu_suite_watchdog"
+PLUGIN = "tests.dashboard.gpu_suite_plugin"
 
 
-def real_chimerax(argv: list) -> tuple:
-    """Whether the tier of the real ChimeraX runs (``CHIMERAX_TIER``), why, and the
-    arguments without ``--chimerax`` and ``--no-chimerax``: it runs where ChimeraX runs
-    (``CHIMERAX_PATH`` or ``chimerax`` on the PATH) and ``Xvfb`` is on the PATH, unless
-    ``--no-chimerax``; ``--chimerax`` makes a machine without them an error.
+def chimerax_version(program: str, folder: str) -> str:
+    """The line of its version that ``program --version`` prints, "" when it prints
+    none: asked once for each install of ChimeraX (it takes 3 to 11 s), then kept in
+    ``<folder>/chimerax.json`` under the program's real path, size and time of change.
+    """
+    real = os.path.realpath(shutil.which(program) or program)
+    try:
+        stat = os.stat(real)
+    except OSError:
+        return ""
+
+    key = f"{real} {stat.st_size} {stat.st_mtime_ns}"
+    kept = os.path.join(folder, "chimerax.json")
+    try:
+        with open(kept) as fh:
+            known = json.load(fh)
+    except (OSError, ValueError):
+        known = {}
+
+    if key not in known:
+        said = _output([program, "--version"]).splitlines()
+        named = [line.strip() for line in said if "ChimeraX version" in line]
+
+        if not named:
+            return ""
+
+        known[key] = named[0]
+        os.makedirs(folder, exist_ok=True)
+        with open(f"{kept}.{os.getpid()}", "w") as fh:
+            json.dump(known, fh, indent=1)
+        os.replace(f"{kept}.{os.getpid()}", kept)
+
+    return known[key]
+
+
+def real_chimerax(argv: list, folder: str) -> tuple:
+    """Whether the tests of the real ChimeraX run (``CHIMERAX_TESTS``), why, and the
+    arguments without ``--chimerax`` and ``--no-chimerax``: they run where ChimeraX runs
+    (``CHIMERAX_PATH``; its version is kept in ``folder``) and ``Xvfb`` is on the PATH
+    and can choose a display of its own (``-displayfd``, as the dashboard starts it),
+    unless ``--no-chimerax``; ``--chimerax`` makes a machine without them an error.
     """
     from cryodrgn.dashboard import chimerax_animation
 
@@ -1531,33 +1745,88 @@ def real_chimerax(argv: list) -> tuple:
         program = chimerax_animation.chimerax_path()
     except Exception as err:
         program, why = None, f"no ChimeraX ({err})"
+
     if program:
-        said = [line for line in _output([program, "--version"]).splitlines()]
-        named = [line.strip() for line in said if "ChimeraX version" in line]
+        named = chimerax_version(program, folder)
         why = None if named else f"{program} does not run"
 
     if not why and not shutil.which("Xvfb"):
         why = "no Xvfb on the PATH"
 
-    return (not why), why or f"on ({program}, {named[0]})", rest
+    if not why:
+        told = subprocess.run(
+            [shutil.which("Xvfb"), "-help"], capture_output=True, text=True, timeout=60
+        )
+
+        if "-displayfd" not in told.stdout + told.stderr:
+            why = "an Xvfb that cannot choose a display of its own (no -displayfd)"
+
+    return (not why), why or f"on ({program}, {named})", rest
+
+
+def collected(on: bool, runs: list) -> tuple:
+    """What pytest is given to collect: the suite's files that are there (the real
+    ChimeraX's when ``on``, those of the runs given when there are ``runs``) and the
+    entries of ``OTHER_FILES`` that name no others' tests, each file's together; and
+    pytest's ``python_files``, which makes it collect the suite's files even when a
+    folder that holds them is named.
+    """
+    here = os.path.join(ROOT, "tests", "dashboard")
+    names = [name for name in OWN_FILES if os.path.isfile(os.path.join(here, name))]
+    later = [
+        name
+        for name, wanted in ((CHIMERAX_TESTS, on), (RUNS_TESTS, runs))
+        if wanted and os.path.isfile(os.path.join(here, name))
+    ]
+    entries = to_collect(OTHER_FILES)
+    files = list(dict.fromkeys(entry.split("::")[0] for entry in entries))
+    entries.sort(key=lambda entry: files.index(entry.split("::")[0]))
+    paths = [os.path.join(here, name) for name in names + entries + later]
+
+    return paths, " ".join(["test_*.py", "*_test.py", *names, *later])
+
+
+def _started() -> float:
+    """When this process started (s since the epoch); without psutil, now."""
+    try:
+        import psutil
+
+        return psutil.Process().create_time()
+    except Exception:
+        return time.time()
 
 
 def main(argv: list) -> int:
     """Run the suite (see the module's docstring): pytest's exit status. 1 also when a
     test skipped, or when the fixture run could not be built or was trained otherwise;
-    2 when there is no GPU to run it on, when ``-n`` names no number or more workers
-    than the machine has GPUs, when pytest starts another number of workers (pytest
-    says 2 too when it is interrupted), or when ``--chimerax`` finds no ChimeraX.
+    2 when there is no GPU to run it on, for two tiers, for a run given with ``--run``
+    that the dashboard cannot load, when ``-n`` names no number or more workers than the
+    machine has GPUs, when pytest starts another number of workers (pytest says 2 too
+    when it is interrupted), or when ``--chimerax`` finds no ChimeraX; 4 (pytest's usage
+    error) when a test is in no tier.
     """
+    started = _started()
+
     if not GPUS or torch_cuda_reports_available_but_broken():
         print("The dashboard's GPU suite needs a CUDA GPU that PyTorch can run on.")
 
         return 2
 
-    on, why, argv = real_chimerax(argv)
+    default = not any(f"--{tier}" in argv for tier in TIERS)
+    try:
+        tier, argv = tier_asked(argv)
+        runs, argv = runs_asked(argv)
+    except ValueError as err:
+        print(err)
 
-    if not on and "--chimerax" in sys.argv[1:]:
-        print(f"The real ChimeraX was asked for (--chimerax), but: {why}.")
+        return 2
+
+    unloadable = [why for why in map(why_not_a_run, runs) if why]
+
+    if unloadable:
+        print(
+            "The dashboard cannot load a run given with --run:", *unloadable, sep="\n  "
+        )
 
         return 2
 
@@ -1575,18 +1844,59 @@ def main(argv: list) -> int:
 
     if "--enable-gpu" in os.environ[BROWSER_ARGS_ENV].split():
         os.environ[BROWSER_ON_A_GPU_ENV] = "1"
+
     # What starts another Python (the fixture's training, a CLI call) runs this
-    # checkout too; joblib's workers take this process's sys.path anyway.
+    # checkout too; the decode workers take this process's sys.path anyway.
     os.environ["PYTHONPATH"] = os.pathsep.join(
         p for p in (ROOT, os.environ.get("PYTHONPATH")) if p
     )
-    workdir = fixture_run(asked)
+    os.environ[TIER_ENV] = tier
+    os.environ[OTHER_FILES_ENV] = json.dumps(
+        {f"tests/dashboard/{entry}": t for entry, t in OTHER_FILES.items()}
+    )
+    os.environ.pop(RUNS_ENV, None)
+
+    if runs:
+        os.environ[RUNS_ENV] = os.pathsep.join(os.path.abspath(r) for r in runs)
+
+    folder = suite_folder()
+    workdir, build = fixture_run(folder, asked)
+
+    if build:  # the environment is set: nothing changes it while the build reads it
+        build.start()
+
+    chimerax_asked = "--chimerax" in argv
+    on, why, argv = real_chimerax(argv, os.path.join(folder, "reports"))
+
+    if not on and chimerax_asked:
+        print(f"The real ChimeraX was asked for (--chimerax), but: {why}.")
+
+        if build:  # the run is there for the next time
+            build.join()
+
+        return 2
+
     gpus = ", ".join(f"{i}: {torch.cuda.get_device_name(i)}" for i in range(GPUS))
-    trained = dashboard_devices(dashboard_trained_on(workdir))
     header = machine(why)
+    print(
+        f"{'tier':<28}--{tier}{' (the default)' * default}: {TIER_SECONDS[tier]} s "
+        "with one worker and the fixture run kept"
+    )
     print(f"{'GPUs':<28}{gpus} (torch {torch.__version__}, CUDA {torch.version.cuda})")
     print(f"{'cryodrgn':<28}{os.path.dirname(cryodrgn.__file__)}")
-    print(f"{'fixture run':<28}{workdir}, trained on {trained}")
+
+    if build:
+        print(
+            f"{'fixture run':<28}{workdir}: built on {dashboard_devices(asked)} while "
+            "the suite starts, or by the suite that builds it (about 25 s)"
+        )
+    else:
+        trained = dashboard_devices(dashboard_trained_on(workdir))
+        print(f"{'fixture run':<28}{workdir}, trained on {trained}")
+
+    if runs:
+        print(f"{'runs (--run)':<28}{os.environ[RUNS_ENV]}")
+
     print(f"{'Chromium':<28}{os.environ[BROWSER_ARGS_ENV]}")
     for key in (
         "host",
@@ -1606,19 +1916,35 @@ def main(argv: list) -> int:
     sys.stdout.flush()
 
     skips = _Skips()
-    report = _Report(
-        header, os.path.join(os.path.dirname(os.environ[OUTDIR_ENV]), "reports"), asked
+    report = Report(
+        header,
+        os.path.join(folder, "reports"),
+        tier=tier,
+        gpus=GPUS,
+        workers=asked,
+        started=started,
     )
-    others = [os.path.join(ROOT, "tests", "dashboard", node) for node in WEBGL_TIER]
-
-    if on:
-        others.append(os.path.join(ROOT, "tests", "dashboard", CHIMERAX_TIER))
-    # These files are collected even when a folder that holds them is named after one.
-    files = f"python_files=test_*.py *_test.py {Path(__file__).name} {CHIMERAX_TIER}"
+    paths, python_files = collected(on, runs)
     status = pytest.main(
-        [__file__, *others, "-o", files, "-p", WATCHDOG, *argv],
+        [*paths, "-o", f"python_files={python_files}", "-p", PLUGIN, *argv],
         plugins=[skips, report, _Workers(asked)],
     )
+    joined = time.monotonic()
+
+    if build:
+        build.join()
+
+        if build.failed:
+            print(f"Building the fixture run failed:\n{build.failed}")
+
+    waited = time.monotonic() - joined
+
+    if report.phases:
+        report.close(
+            built=build.seconds if build else None,
+            waited_after=waited,
+            apart=(f"tests/dashboard/{RUNS_TESTS}",),
+        )
 
     if status == 0 and skips.skipped:
         print("Skipped on a machine with GPUs:", *skips.skipped, sep="\n  ")

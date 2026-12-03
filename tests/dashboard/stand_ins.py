@@ -31,17 +31,24 @@ decode, cache and ChimeraX code then runs as it does in use.
 """
 
 import base64
+import fcntl
 import hashlib
 import io
 import json
 import os
 import re
+import select
+import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.request
 import zlib
 from contextlib import contextmanager
 from functools import partial
@@ -306,35 +313,160 @@ def stand_in_volume_renders(view: str | None = "camera 1,0,0,0,0,1,0,0,0,0,1,0")
 
 
 class StandInGPU:
-    """The stand-in GPU of ``stand_in_gpu``: the run's latent dimension, a brake, and
-    particles whose volumes come out empty.
+    """The stand-in GPU of ``stand_in_gpu``: the run's latent dimension, a brake,
+    particles whose volumes come out empty, and what it decoded.
 
-    ``hold``, when a test sets it, is called with each volume's position in its batch
-    before that volume is decoded. A test makes the decode wait there (never for ever)
-    to see what the dashboard shows meanwhile. The volumes of the particle rows in
-    ``empty`` are maps that show nothing at any contour level the dashboard asks for
-    (``nothing_shown_map``). With two stand-in GPUs or more neither is used: those
-    decodes run ``decode_on_a_stand_in_gpu``, mostly in joblib's worker processes.
+    The stand-in decodes in the dashboard's decode workers, other processes, which read
+    what a test asks of it in files of its folder ``control``. ``hold``, when a test
+    sets it to a ``Brake``, holds each volume until the test lets it through (never for
+    ever), to see what the dashboard shows meanwhile. The volumes of the particle rows
+    in ``empty`` are maps that show nothing at any contour level the dashboard asks for
+    (``nothing_shown_map``). ``decodes()`` says which process decoded what, and when.
     """
 
-    def __init__(self, zdim: int) -> None:
+    def __init__(self, zdim: int, control: str) -> None:
         self.zdim = zdim
-        self.hold = None
-        self.empty: set[int] = set()
+        self.control = control
+        self._hold = None
+
+    @property
+    def hold(self):
+        return self._hold
+
+    @hold.setter
+    def hold(self, brake) -> None:
+        if self._hold is not None:
+            self._hold.detach()
+
+        self._hold = brake
+
+        if brake is not None:
+            brake.attach(os.path.join(self.control, _BRAKE))
+
+    @property
+    def empty(self) -> set:
+        return _empty_rows(self.control)
+
+    @empty.setter
+    def empty(self, rows) -> None:
+        part = os.path.join(self.control, _EMPTY + ".part")
+        with open(part, "w") as fh:
+            fh.write(" ".join(str(int(row)) for row in rows))
+        os.replace(part, os.path.join(self.control, _EMPTY))
+
+    def decodes(self) -> list:
+        """What the stand-in decoded so far, in the order the decodes ended: for each,
+        the process (``pid``), its decode worker's GPU (``gpu``), ``what`` it decoded
+        (``"volumes"``, or analyze's ``"point"``), of which run (``run``, its folder),
+        and when it started and ended (``time.monotonic``, which every process of the
+        machine shares).
+        """
+        try:
+            with open(os.path.join(self.control, _DECODES)) as fh:
+                return [json.loads(line) for line in fh if line.strip()]
+        except OSError:
+            return []
 
 
-def _fake_gen_volumes(
-    volume_size: int, gpu: "StandInGPU | None" = None, *, mark_device: bool = False
-):
+# Files of a stand-in GPU's folder: its brake (``Brake``), its empty particle rows, and
+# the log of its decodes.
+_BRAKE = "brake"
+_EMPTY = "empty"
+_DECODES = "decodes"
+
+
+def _empty_rows(control: str | None) -> set:
+    try:
+        with open(os.path.join(control, _EMPTY)) as fh:
+            return {int(row) for row in fh.read().split()}
+    except (OSError, TypeError):
+        return set()
+
+
+def _logged(control: str | None, what: str, run, started: float) -> None:
+    """Add a decode, which started at ``started`` and ends now, to the stand-in GPU's
+    log.
+    """
+    from cryodrgn.dashboard.decode_workers import worker_gpu
+
+    if control is None:
+        return
+
+    line = dict(pid=os.getpid(), gpu=worker_gpu(), what=what, run=run.workdir)
+    line.update(start=started, end=time.monotonic())
+    with open(os.path.join(control, _DECODES), "a") as fh:
+        fh.write(json.dumps(line) + "\n")
+
+
+def _at_the_brake(brake: str, cap_s: float = 30.0) -> None:
+    """Wait for the test to let one volume through the brake ``brake`` (``Brake``: two
+    named pipes the test keeps open), in whichever process this runs: say so on one,
+    then take a byte of the other. With no brake, or one taken away, go on at once.
+    """
+    try:
+        came = os.open(brake + ".came", os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:  # no brake, or the test took it away
+        return
+
+    try:
+        go = os.open(brake, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        os.close(came)
+
+        return
+
+    try:
+        os.write(came, b".")
+        ends = time.monotonic() + cap_s
+        while True:
+            left = ends - time.monotonic()
+
+            if left <= 0 or not select.select([go], [], [], left)[0]:
+                raise RuntimeError("the test did not let the decode go on")
+
+            try:
+                os.read(go, 1)  # a byte the test wrote, or none: the brake is gone
+
+                return
+            except BlockingIOError:  # another decode took the byte
+                continue
+    finally:
+        os.close(go)
+        os.close(came)
+
+
+def _say_as_eval_vol(config: str, z_values, device) -> None:
+    """What ``cryodrgn eval_vol`` logs and prints of a decode, through its own logger: a
+    warning when it is given no GPU, its configuration (printed, on standard output),
+    and each latent vector (``cryodrgn dashboard -v`` shows them).
+    """
+    import pprint
+
+    from cryodrgn import config as configs
+    from cryodrgn.commands.eval_vol import logger
+
+    if device is None:
+        logger.info("Use cuda False")
+        logger.warning("WARNING: No GPUs detected")
+
+    logger.info("Loaded configuration:")
+    pprint.pprint(configs.load(config))
+    for z in z_values:
+        logger.info(z)
+
+
+def _fake_gen_volumes(volume_size: int, control: str | None = None):
     """Stand-in for ``cryodrgn.analysis.gen_volumes`` (``cryodrgn eval_vol`` on a GPU).
 
     It reads the z file the dashboard wrote and writes one stand-in volume per line,
-    named as ``eval_vol`` names them. Each file appears complete, under its final name.
-    It takes eval_vol's options as eval_vol does where a header shows them: the pixel
-    size, the box of ``downsample`` and of ``crop`` (which moves the origin). The others
-    it marks (``read_stand_in_volume``). With ``mark_device`` each volume also carries,
-    in its last voxel, the GPU it was asked to be decoded on (``device``) plus one, so
-    that a volume decoded otherwise reads as no GPU's.
+    named as ``eval_vol`` names them, in the folder it is given, which it makes as
+    eval_vol does; it logs and prints what eval_vol does. Each file appears complete,
+    under its final name. It takes eval_vol's options as eval_vol does where a header
+    shows them: the pixel size, the box of ``downsample`` and of ``crop`` (which moves
+    the origin). The others it marks (``read_stand_in_volume``). Each volume also
+    carries, in its last voxel, the GPU of the decode worker that decoded it, plus one.
+    The stand-in GPU's brake and empty particle rows are read from its folder
+    ``control``.
     """
 
     def gen_volumes(
@@ -353,32 +485,39 @@ def _fake_gen_volumes(
         crop=None,
     ):
         from cryodrgn import utils
+        from cryodrgn.dashboard.decode_workers import worker_gpu
         from cryodrgn.mrcfile import write_mrc
 
         apix = 1.0 if Apix is None else float(Apix)
+        gpu = worker_gpu()
 
         for needed in (weights, config, zfile):
             if not os.path.isfile(needed):
                 raise FileNotFoundError(needed)
-        _held_or_failed(os.path.dirname(weights), device)
+        _held_or_failed(os.path.dirname(weights), gpu)
         epoch = re.search(r"weights\.(\d+)\.pkl$", weights).group(1)
         z_path = os.path.join(os.path.dirname(weights), f"z.{epoch}.pkl")
         z_all = np.asarray(utils.load_pkl(z_path), dtype=np.float64)
-        for i, z in enumerate(np.loadtxt(zfile, ndmin=2)):
-            if gpu is not None and gpu.hold is not None:
-                gpu.hold(i)
+        empty = _empty_rows(control)
+        z_values = np.loadtxt(zfile, ndmin=2)
+        _say_as_eval_vol(config, z_values, device)
+        os.makedirs(outdir, exist_ok=True)
+        for i, z in enumerate(z_values):
+            if control is not None:
+                _at_the_brake(os.path.join(control, _BRAKE))
             gap = np.abs(z_all - z).max(axis=1)
             row = int(np.argmin(gap)) if float(gap.min()) < 1e-6 else -1
             volume = _fake_volume(z, row, int(downsample or volume_size))
 
-            if gpu is not None and row in gpu.empty:
+            if row in empty:
                 volume = nothing_shown_map(volume.shape)
 
             flat = volume.reshape(-1)
             flat[-2] = float(bool(flip)) + 2.0 * float(bool(invert))
             flat[-3] = float(low_pass or 0.0)
-            if mark_device:
-                flat[-1] = 1.0 + float(device)
+
+            if gpu is not None and row not in empty:  # a mark would show
+                flat[-1] = 1.0 + gpu
 
             origin = {}
 
@@ -401,17 +540,65 @@ def _fake_gen_volumes(
 
 
 # Files a test puts in a run's folder to hold or fail the stand-in GPU's decodes of that
-# run, in whichever process they run (joblib's workers get no ``StandInGPU``).
+# run, in whichever decode worker they run.
 HOLD_DECODES = "stand_in_hold"
 FAIL_DECODES = "stand_in_fail"
 
+# A file a test puts in a run's folder to have each decode of the stand-in GPU leave
+# its marks beside it (``decode_marks``), in whichever process it runs: when it ended,
+# and when it failed as its folder was removed under it.
+MARK_DECODES = "stand_in_marks"
+_DECODE_MARKS = ("decode_ended", "failed_in_a_removed_folder")
 
-def _held_or_failed(folder: str, device, cap_s: float = 60.0) -> None:
+
+def _marking_decodes(gen_volumes):
+    """``gen_volumes``, which leaves the marks of ``MARK_DECODES``."""
+
+    def marked(weights, config, zfile, outdir, **kwargs):
+        folder = os.path.dirname(weights)
+
+        if not os.path.exists(os.path.join(folder, MARK_DECODES)):
+            return gen_volumes(weights, config, zfile, outdir, **kwargs)
+
+        def mark(kind: str) -> None:
+            name = f"{kind}_{time.time_ns()}_{os.getpid()}"
+            open(os.path.join(folder, name), "w").close()
+
+        try:
+            return gen_volumes(weights, config, zfile, outdir, **kwargs)
+        except OSError:
+            if not os.path.isdir(outdir):
+                mark("failed_in_a_removed_folder")
+
+            raise
+        finally:
+            mark("decode_ended")
+
+    return marked
+
+
+def decode_marks(folder: str) -> dict:
+    """The marks the stand-in GPU's decodes left in ``folder`` (``MARK_DECODES``), by
+    kind: the time (ns, as ``time.time_ns``) of each.
+    """
+    marks: dict = {kind: [] for kind in _DECODE_MARKS}
+    for name in os.listdir(folder):
+        kind, _, rest = name.rpartition("_")[0].rpartition("_")
+
+        if kind in marks:
+            marks[kind].append(int(rest))
+
+    return {kind: sorted(times) for kind, times in marks.items()}
+
+
+def _held_or_failed(folder: str, gpu, cap_s: float = 60.0) -> None:
     """A decode of the run in ``folder`` raises while ``FAIL_DECODES`` is there, and
     waits while ``HOLD_DECODES`` is (at most ``cap_s``) when it names the GPU of the
-    decode (or none), after saying so with a file of its own (``held_<pid>``) beside it.
+    decode worker (or none), after saying so with a file of its own (``held_<pid>``)
+    beside it. The decode of analyze's point (``gpu`` "probe") is held only when the
+    file names it, and never fails.
     """
-    if os.path.exists(os.path.join(folder, FAIL_DECODES)):
+    if gpu != "probe" and os.path.exists(os.path.join(folder, FAIL_DECODES)):
         raise RuntimeError("the stand-in GPU failed this decode")
 
     hold = os.path.join(folder, HOLD_DECODES)
@@ -421,35 +608,16 @@ def _held_or_failed(folder: str, device, cap_s: float = 60.0) -> None:
     except OSError:
         return
 
-    if not named or str(device) in named:
+    if not named and gpu != "probe" or str(gpu) in named:
         open(os.path.join(folder, f"held_{os.getpid()}_{time.time_ns()}"), "w").close()
         ends = time.monotonic() + cap_s
         while os.path.exists(hold) and time.monotonic() < ends:
             time.sleep(0.02)
 
 
-def joblib_worker_pids() -> list:
-    """joblib's (loky's) worker processes of this process, running now: not loky's
-    resource tracker, which is a child of this process too.
-    """
-    out = []
-    for name in os.listdir("/proc") if os.path.isdir("/proc") else ():
-        try:
-            with open(f"/proc/{name}/stat") as stat:
-                parent = int(stat.read().rsplit(")", 1)[1].split()[1])
-            with open(f"/proc/{name}/cmdline", "rb") as cmd:
-                command = cmd.read()
-        except (OSError, ValueError, IndexError):
-            continue
-
-        if parent == os.getpid() and b"LokyProcess" in command:
-            out.append(int(name))
-
-    return sorted(out)
-
-
-# The thread counts joblib gives its workers unless this process sets them, worked out
-# from the CPUs and the jobs of each call: loky replaces its workers for other counts.
+# The variables of the thread counts of numerical libraries (joblib's list): the decode
+# workers set each to their own count; the render processes take this process's, or,
+# where it sets none, a share of the CPUs as joblib gives its workers.
 THREAD_VARIABLES = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -460,41 +628,47 @@ THREAD_VARIABLES = (
     "NUMEXPR_NUM_THREADS",
 )
 
-# A known defect: what the decode workers suffer from a render between two decodes.
-RENDER_ENDS_DECODE_WORKERS = (
-    "renders and decodes share joblib's one pool of workers, which loky replaces for a "
-    "render on more CPUs than the decode had GPUs (its queue is too small) or with "
-    "other thread counts: the next decode on several GPUs starts torch, cryodrgn and "
-    "CUDA in new workers"
-)
+
+def _in_a_decode_worker() -> None:
+    """The stand-in GPU decodes in the dashboard's decode workers only, as a real one
+    does: never in the server's own process, which holds no CUDA context.
+    """
+    from cryodrgn.dashboard.decode_workers import worker_gpu
+
+    if worker_gpu() is None:
+        raise RuntimeError("a decode ran in the dashboard's own process")
 
 
 def decode_on_a_stand_in_gpu(
-    run, z_values, out_dir, *, device=0, vol_start_index=1, size=16
+    run, z_values, out_dir, *, device=0, vol_start_index=1, size=16, control=None
 ) -> None:
-    """Stand-in for ``particle_explorer._decode_z_values_worker`` with two stand-in GPUs
-    or more: it runs the dashboard's own decode of a share, with only
-    ``cryodrgn eval_vol`` replaced, in whichever process it runs. The dashboard sends it
-    to joblib's worker processes as it sends the real one (a worker imports it from
-    here, and the stand-in with it), and calls it in this process to decode one volume.
-    Each volume carries the GPU it was decoded on in its last voxel
-    (``read_stand_in_volume``).
+    """Stand-in for ``particle_explorer._decode_z_values_worker``: it runs the
+    dashboard's own decode of a share, with only ``cryodrgn eval_vol`` replaced. The
+    dashboard sends it to its decode workers as it sends the real one, pickled by name
+    (a worker imports it from here, and the stand-in with it), and it refuses to run
+    anywhere else. Each volume carries the GPU of the worker that decoded it in its
+    last voxel (``read_stand_in_volume``).
     """
     from cryodrgn import analysis
 
+    _in_a_decode_worker()
+    started = time.monotonic()
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(analysis, "gen_volumes", _fake_gen_volumes(size, mark_device=True))
+        mp.setattr(
+            analysis, "gen_volumes", _marking_decodes(_fake_gen_volumes(size, control))
+        )
         _dashboards_decode_worker(
             run, z_values, out_dir, device=device, vol_start_index=vol_start_index
         )
+    _logged(control, "volumes", run, started)
 
 
 def read_stand_in_volume(mrc_path: str, zdim: int) -> dict:
     """What a volume of the stand-in GPU holds: its row of the run (-1 for a point
-    between particles), its latent vector, the stand-in GPU it was decoded on (None for
-    a volume no stand-in GPU marked: ``decode_on_a_stand_in_gpu`` marks them), and the
-    options of eval_vol it was decoded with (``options``: ``apix``, ``box``, ``origin``
-    in voxels, ``flip``, ``invert``, ``low_pass``).
+    between particles), its latent vector, the GPU of the decode worker that decoded it
+    (None for a volume no stand-in GPU marked), and the options of eval_vol it was
+    decoded with (``options``: ``apix``, ``box``, ``origin`` in voxels, ``flip``,
+    ``invert``, ``low_pass``).
     """
     from cryodrgn.mrcfile import parse_mrc
 
@@ -517,14 +691,20 @@ def read_stand_in_volume(mrc_path: str, zdim: int) -> dict:
     }
 
 
-def _decode_analyzes_point(run, z, *, apix, downsample):
+def _decode_analyzes_point(run, z, *, apix, downsample, work_dir=None, control=None):
     """Stand-in for ``particle_explorer._decode_raw_volume`` (a decode of one of
     analyze's points on a GPU, which the dashboard compares with analyze's volume of
     it): analyze's volume itself, the one of the run's analyze folder at the point
-    ``z``, as eval_vol makes it with no option but the pixel size.
+    ``z``, as eval_vol makes it with no option but the pixel size. Like the stand-in's
+    other decodes it runs in a decode worker only, says what eval_vol says, and
+    ``HOLD_DECODES`` holds it when the file names ``probe``.
     """
     from cryodrgn.mrcfile import parse_mrc
 
+    _in_a_decode_worker()
+    started = time.monotonic()
+    _held_or_failed(run.workdir, "probe")
+    _say_as_eval_vol(os.path.join(run.workdir, "config.yaml"), [z], None)
     analyze_dir = os.path.join(run.workdir, f"analyze.{run.epoch}")
     for folder in sorted(os.listdir(analyze_dir)):
         listed = os.path.join(analyze_dir, folder, "z_values.txt")
@@ -538,6 +718,7 @@ def _decode_analyzes_point(run, z, *, apix, downsample):
                     n for n in os.listdir(os.path.dirname(listed)) if n.endswith(".mrc")
                 )
                 data = parse_mrc(os.path.join(os.path.dirname(listed), names[i]))[0]
+                _logged(control, "point", run, started)
 
                 return np.asarray(data, dtype=np.float32)
 
@@ -552,15 +733,13 @@ def stand_in_gpu(workdir: str, *, gpus: int = 1):
     replaced. What the dashboard does around them is the real code: whether the run can
     decode at all, the options analyze made the run's volumes with (worked out from
     analyze's volume of one point and the stand-in GPU's decode of it, which is that
-    volume: ``_decode_analyzes_point``), the z file, the decode progress, the volume
-    cache. With ``gpus`` more
-    than one, the dashboard shares each decode of several volumes out between joblib's
-    worker processes, one share a stand-in GPU, as on a machine with that many GPUs.
-    ``eval_vol`` is replaced there too: the dashboard's decode of a share
-    (``_decode_z_values_worker``) is wrapped in ``decode_on_a_stand_in_gpu``, which the
-    workers import from here.
+    volume: ``_decode_analyzes_point``), the z file, the decode workers (real processes,
+    one for each stand-in GPU), the decode progress, the volume cache. The dashboard's
+    decode of a share (``_decode_z_values_worker``) is ``decode_on_a_stand_in_gpu``,
+    which replaces ``eval_vol`` in the decode workers. With ``gpus`` more than one, the
+    dashboard shares each decode of several volumes out between that many workers, one
+    share a GPU, as on a machine with that many GPUs.
     """
-    from cryodrgn import analysis
     from cryodrgn.dashboard import particle_explorer, routes_analysis
     from cryodrgn.dashboard.data import load_experiment
     from cryodrgn.mrcfile import parse_mrc
@@ -568,22 +747,267 @@ def stand_in_gpu(workdir: str, *, gpus: int = 1):
     exp = load_experiment(workdir)
     pc1 = os.path.join(exp.analyze_dir, "pc1", "vol_001.mrc")
     size = int(np.asarray(parse_mrc(pc1)[0]).shape[0]) if os.path.isfile(pc1) else 16
-    gpu = StandInGPU(int(np.asarray(exp.z).shape[1]))
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(particle_explorer, "torch_cuda_available", lambda: True)
-        # Both names of the count: routes_analysis imports it by name.
-        for module in (particle_explorer, routes_analysis):
-            mp.setattr(module, "cuda_gpu_count_for_decode", lambda: gpus)
-        mp.setattr(analysis, "gen_volumes", _fake_gen_volumes(size, gpu))
-        mp.setattr(particle_explorer, "_decode_raw_volume", _decode_analyzes_point)
-        # Set either way, so that a context decodes as it says inside another one.
-        each_share = _dashboards_decode_worker
+    with tempfile.TemporaryDirectory(prefix="stand_in_gpu_") as control:
+        gpu = StandInGPU(int(np.asarray(exp.z).shape[1]), control)
+        each_share = partial(decode_on_a_stand_in_gpu, size=size, control=control)
+        point = partial(_decode_analyzes_point, control=control)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(particle_explorer, "torch_cuda_available", lambda: True)
+            # Both names of the count: routes_analysis imports it by name.
+            for module in (particle_explorer, routes_analysis):
+                mp.setattr(module, "cuda_gpu_count_for_decode", lambda: gpus)
+            mp.setattr(particle_explorer, "_decode_raw_volume", point)
+            mp.setattr(particle_explorer, "_decode_z_values_worker", each_share)
+            try:
+                yield gpu
+            finally:
+                gpu.hold = None
 
-        if gpus > 1:
-            each_share = partial(decode_on_a_stand_in_gpu, size=size)
 
-        mp.setattr(particle_explorer, "_decode_z_values_worker", each_share)
-        yield gpu
+def writes_no_volume(run, z_values, out_dir, *, device=0, vol_start_index=1) -> None:
+    """Stand-in for ``particle_explorer._decode_z_values_worker`` of a decode that ends
+    without an error and without a volume.
+    """
+
+
+def fails_while(marker: str, decode, *args, **kwargs):
+    """``decode(*args, **kwargs)``, but while the file ``marker`` is there it fails as a
+    GPU out of memory does, once: the failure takes the file away.
+    """
+    try:
+        os.remove(marker)
+    except FileNotFoundError:
+        return decode(*args, **kwargs)
+
+    raise RuntimeError("CUDA out of memory")
+
+
+# ``cryodrgn dashboard`` on stand-in GPUs, in a process of its own:
+# ``python -c STAND_IN_DASHBOARD <gpus> <run> <its other arguments>``.
+STAND_IN_DASHBOARD = """
+import sys
+
+from cryodrgn.command_line import main_commands
+from tests.dashboard.stand_ins import stand_in_gpu
+
+gpus, run, *arguments = sys.argv[1:]
+with stand_in_gpu(run, gpus=int(gpus)):
+    sys.argv[1:] = ["dashboard", run, *arguments]
+    main_commands()
+"""
+
+_REPOSITORY = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+
+
+class StandInDashboard:
+    """``cryodrgn dashboard <run>`` on ``gpus`` stand-in GPUs, in a process of its own
+    and a session of its own, as a user starts it in a terminal (``options``: more of
+    its command line): its replies, what it printed, and the processes it started. On
+    the way out, whatever of it still runs is killed. The machine's own GPUs are hidden
+    from it: on any machine its decode workers see none, and the stand-in GPUs decode
+    on the CPU.
+    """
+
+    TOKEN = "stand-in-dashboard"
+
+    def __init__(self, run: str, *, gpus: int, tmp_dir: str, options=()) -> None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        env = dict(os.environ, TMPDIR=str(tmp_dir), CRYODRGN_DASHBOARD_TOKEN=self.TOKEN)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        path = (_REPOSITORY, env.get("PYTHONPATH"))
+        env["PYTHONPATH"] = os.pathsep.join(p for p in path if p)
+        argv = [sys.executable, "-c", STAND_IN_DASHBOARD, str(gpus), run]
+        argv += ["--no-browser", "--port", str(self.port), *options]
+        self.process = subprocess.Popen(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        self._printed: list[str] = []
+        self._reading = threading.Thread(target=self._read, daemon=True)
+        self._reading.start()
+
+    def _read(self) -> None:
+        for line in self.process.stdout:
+            self._printed.append(line)
+
+    def __enter__(self) -> "StandInDashboard":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        left = family(self.process.pid)
+
+        if self.process.poll() is None:
+            self.process.kill()
+
+        self.process.wait()
+        for pid in still_running(left):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:  # it ended meanwhile
+                pass
+        self._reading.join(10)
+        self.process.stdout.close()
+
+    def printed(self) -> str:
+        """What it printed, on either stream: all of it once it has ended."""
+        if self.process.poll() is not None:
+            self.all_ended(10)
+
+        return "".join(self._printed)
+
+    def all_ended(self, timeout_s: float) -> bool:
+        """Wait until it and the processes it started have all ended (``timeout_s`` at
+        most): its output then ends, as they all write to it.
+        """
+        self._reading.join(timeout_s)
+
+        return not self._reading.is_alive()
+
+    def ask(self, route: str, body: dict | None = None, timeout_s: float = 120.0):
+        """The status and JSON of a request, a POST of ``body`` (a GET without one)."""
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{route}",
+            data=data,
+            headers={
+                "X-Cryodrgn-Token": self.TOKEN,
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout_s) as reply:
+                return reply.status, json.loads(reply.read() or b"null")
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read() or b"null")
+
+    def answering(self, timeout_s: float = 120.0) -> "StandInDashboard":
+        """Wait until it answers a request (``timeout_s`` at most)."""
+        ends = time.monotonic() + timeout_s
+        while True:
+            try:
+                self.ask("/api/trajectory_volumes_decode_progress?job_id=up", None, 5)
+
+                return self
+            except OSError:
+                if self.process.poll() is not None or time.monotonic() > ends:
+                    raise RuntimeError(
+                        f"the dashboard never answered:\n{self.printed()}"
+                    )
+
+            try:  # its end would mean that it never answers
+                self.process.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def family(pid: int) -> dict:
+    """The processes that ``pid`` started, and those that they started, running now:
+    for each its number and when it started, so that another process that later takes
+    a number is not taken for one of them (``still_running``).
+    """
+    stats = {}
+    for name in os.listdir("/proc"):
+        stat = _stat(int(name)) if name.isdigit() else None
+
+        if stat is not None:
+            stats[int(name)] = stat
+    found, parents = {}, [pid]
+    while parents:
+        parent = parents.pop()
+        for child, (ppid, started, _) in stats.items():
+            if ppid == parent and child not in found:
+                found[child] = started
+                parents.append(child)
+
+    return found
+
+
+def still_running(processes: dict, timeout_s: float = 0.0) -> list:
+    """Those of ``processes`` (``family``) that still run, once they have all ended or
+    ``timeout_s`` has gone by. It waits for their pidfds; on a system that gives none
+    (Linux before 5.3, or a container that forbids them) it looks in /proc instead.
+    """
+    ends, running = time.monotonic() + timeout_s, {}
+    try:
+        for pid, started in processes.items():
+            try:
+                ended = _process_fd(pid)
+            except ProcessLookupError:
+                continue
+            except OSError:  # no pidfd on this system
+                return _still_running_in_proc(processes, ends)
+
+            if _runs(pid, started):
+                running[ended] = pid
+            else:  # gone, or another
+                os.close(ended)
+        while running and time.monotonic() < ends:
+            left = ends - time.monotonic()
+            for ended in select.select(list(running), [], [], left)[0]:
+                del running[ended]
+                os.close(ended)
+    finally:
+        for ended in running:
+            os.close(ended)
+
+    return sorted(running.values())
+
+
+def _still_running_in_proc(processes: dict, ends: float) -> list:
+    """``still_running`` on a system without pidfds: a look in /proc every 20 ms."""
+    while True:
+        running = [pid for pid, started in processes.items() if _runs(pid, started)]
+
+        if not running or time.monotonic() >= ends:
+            return sorted(running)
+
+        time.sleep(0.02)
+
+
+def _runs(pid: int, started) -> bool:
+    """Whether process ``pid``, which started at ``started`` (``family``), runs."""
+    stat = _stat(pid)
+
+    return stat is not None and stat[1] == started and stat[2] != "Z"
+
+
+def _process_fd(pid: int) -> int:
+    """A file descriptor that becomes readable when process ``pid`` ends (Linux's
+    pidfd): from ``os.pidfd_open``, or from the system call itself where Python was
+    built without it.
+    """
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+
+    import ctypes
+
+    fd = ctypes.CDLL(None, use_errno=True).syscall(434, pid, 0)  # pidfd_open
+
+    if fd < 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))  # ProcessLookupError when gone
+
+    return fd
+
+
+def _stat(pid: int) -> tuple | None:
+    """The parent, start time and state of process ``pid`` (``/proc/<pid>/stat``)."""
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            fields = fh.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+
+    return int(fields[1]), int(fields[19]), fields[0]
 
 
 # The picture the fake ChimeraX saves: a square of cells in a black frame on the
@@ -603,11 +1027,13 @@ once every --cmd ran, a failure ending only its own --cmd, with status 0 and its
 only in the log it saves. It is never started without --exit (ChimeraX would stay open
 in a window after a failure).
 """
+import fcntl
 import hashlib
 import json
 import math
 import os
 import shlex
+import signal
 import struct
 import sys
 import time
@@ -770,7 +1196,7 @@ class Session:
         # when it is asked for after a change (``stale``), and kept until the next.
         self.pivot_method, self.pivot, self.stale = "front center", [0.0] * 3, True
         self.views = {}  # named views: camera rotation and position
-        self.dust, self.lighting, self.background = False, "", [0, 0, 0, 255]
+        self.dust, self.lighting, self.background = None, "", [0, 0, 0, 255]
         self.log, self.saved, self.errors = [], [], []
 
     # -- what ChimeraX says -----------------------------------------------------------
@@ -875,6 +1301,7 @@ class Session:
         if self.volume is not None:
             raise UserError("this stand-in shows one map at a time: close #1 first")
         self.volume = vol = Volume(args[0], args[2] if len(args) == 3 else "")
+        self.dust = None  # the specks of a map opened since are shown
         self.say(
             "Opened %s as #1, grid size %d,%d,%d, pixel %.3g, step 1, values float32"
             % ((vol.name or os.path.basename(args[0]),) + vol.grid + (vol.pixel,))
@@ -917,8 +1344,7 @@ class Session:
     def cmd_surface(self, args, text):
         if args[:3] != ["dust", "all", "size"] or len(args) != 4:
             raise UserError("Unknown command: %s" % text)
-        number(args[3], "size")
-        self.dust = True
+        self.dust = number(args[3], "size")
 
     def cmd_lighting(self, args, text):
         if len(args) != 1 or args[0] not in ("soft", "simple", "full", "default", "flat"):
@@ -1076,7 +1502,7 @@ class Session:
         flags = (
             (1 if self.offscreen else 0)
             | (2 if self.pad else 0)
-            | (4 if self.dust else 0)
+            | (4 if self.dust is not None else 0)
             | (8 if self.by_matrix else 0)
             | (16 if vol.sd_level else 0)
             | (32 if vol.decoded else 0)
@@ -1084,10 +1510,10 @@ class Session:
             | (128 if vol.named else 0)
         )
         body = struct.pack(
-            "<4B2H5s%df4B2f12f2H" % ZDIM,
+            "<4B2H5s%df4B3f12f2H" % ZDIM,
             1, ZDIM, flags, vol.number_in_name(), min(vol.saves, 65535), vol.row,
-            vol.hash, *(vol.z + vol.rgba + [vol.level, self.pad] + self.camera()),
-            width, height,
+            vol.hash, *(vol.z + vol.rgba + [vol.level, self.pad, self.dust or 0.0]),
+            *self.camera(), width, height,
         )
         body += struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
         bits = "".join("{:08b}".format(byte) for byte in body).ljust(3 * CELLS * CELLS, "0")
@@ -1158,6 +1584,22 @@ def record(fields):
     os.replace(name + ".part", name + ".json")
 
 
+def claim(kind):
+    """A token that a test left for the next start (``hang`` or ``hold``), when this
+    start takes one: else None.
+    """
+    folder = os.path.join(HERE, kind)
+    for token in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        try:
+            os.remove(os.path.join(folder, token))
+        except OSError:
+            continue  # another start took it
+
+        return token
+
+    return None
+
+
 def hang(fields):
     """A start told to hang (``FakeChimeraX.hanging``): it says so at once, starts a
     helper that holds its output open, as ChimeraX's own helpers do, and waits to be
@@ -1165,17 +1607,7 @@ def hang(fields):
     """
     import subprocess
 
-    claimed = None
-    folder = os.path.join(HERE, "hang")
-    for token in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-        try:
-            os.remove(os.path.join(folder, token))
-        except OSError:
-            continue  # another start took it
-
-        claimed = token
-        break
-
+    claimed = claim("hang")
     if claimed is None:
         return
 
@@ -1185,6 +1617,58 @@ def hang(fields):
     record(dict(fields, hung=True, pid=os.getpid(), helpers=[helper.pid]))
     time.sleep(cap)
     sys.exit(75)
+
+
+def hold(fields):
+    """A start told to wait (``FakeChimeraX.holding``): it says so at once, waits until
+    the test lets it go (60 s at most), then runs as any other.
+    """
+    if claim("hold") is None:
+        return
+
+    said = dict(pid=os.getpid(), ppid=os.getppid(), commands=fields["commands"])
+    name = os.path.join(HERE, "held", "%020d_%d.json" % (time.time_ns(), os.getpid()))
+    with open(name + ".part", "w") as fh:
+        json.dump(said, fh)
+
+    os.replace(name + ".part", name)
+
+    def give_up(_signum, _frame):
+        raise TimeoutError
+
+    signal.signal(signal.SIGALRM, give_up)
+    signal.alarm(60)
+    try:
+        with open(os.path.join(HERE, "hold.lock")) as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)  # the test holds it as long as it waits
+    except TimeoutError:
+        pass
+    finally:
+        signal.alarm(0)
+
+
+def served(display):
+    """Whether a stand-in Xvfb serves ``display`` (``write_stand_in_xvfb``): it holds
+    a lock of its socket while it lives. Any display is, when there is none about.
+    """
+    root = os.environ.get("CRYODRGN_TEST_XVFB_ROOT")
+    if not root:
+        return True
+
+    held = os.path.join(root, "sockets", "X%s.held" % display.lstrip(":"))
+    try:
+        fd = os.open(held, os.O_RDONLY)
+    except OSError:
+        return False
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True  # its server holds it
+    finally:
+        os.close(fd)
+
+    return False
 
 
 def main(argv):
@@ -1205,6 +1689,7 @@ def main(argv):
         "status": 0,
         "hung": False,
         "pid": os.getpid(),
+        "ppid": os.getppid(),
         "helpers": [],
     }
 
@@ -1215,7 +1700,7 @@ def main(argv):
 
         return 2
 
-    if not offscreen and not display:  # as Qt answers: no window, no ChimeraX
+    if not offscreen and not (display and served(display)):  # as Qt: no window
         why = "could not connect to display"
         sys.stderr.write("qt.qpa.xcb: %s\n" % why)
         record(dict(fields, error=why, status=1, seconds=time.time() - started))
@@ -1226,6 +1711,7 @@ def main(argv):
     fields["cmds"] = cmds
     fields["commands"] = [c for group in cmds for c in group]
     hang(fields)
+    hold(fields)
     try:
         with open(os.path.join(HERE, "options.json")) as fh:
             options = json.load(fh)
@@ -1297,11 +1783,14 @@ def write_fake_chimerax(folder: str, zdim: int, *, opengl: bool = True) -> str:
     later one. In a window a failure ends only its own ``--cmd``, the program ends with
     0 when all have run, and its words are only in the log that ``log save`` writes.
     Started without ``--exit`` it refuses to run, as a ChimeraX in a window would stay
-    open; in a window without a display it does not start. With ``opengl=False`` it
-    cannot draw with ``--offscreen``, like a ChimeraX without OSMesa: ``save`` then
-    fails with its ``LimitationError``, while it still draws when started without
-    ``--offscreen`` on a display. Every start leaves a record
-    (``FakeChimeraX.launches``); ``FakeChimeraX.hanging`` makes starts that hang.
+    open; in a window without a display it does not start, nor on a display that no
+    stand-in Xvfb serves while there is one about (``stand_in_xvfb``). With
+    ``opengl=False`` it cannot draw with ``--offscreen``, like a ChimeraX without
+    OSMesa: ``save`` then fails with its ``LimitationError``, while it still draws when
+    started without ``--offscreen`` on a display. It keeps the size of the specks it is
+    told to hide (``surface dust``) for the volume open. Every start leaves a record
+    (``FakeChimeraX.launches``); ``FakeChimeraX.hanging`` makes starts that hang,
+    ``FakeChimeraX.holding`` starts that wait for the test.
     """
     path = os.path.join(folder, "chimerax")
     source = _FAKE_CHIMERAX_SOURCE
@@ -1328,10 +1817,12 @@ class FakeChimeraX:
     def __init__(self, path: str) -> None:
         self.path = path
         self._folder = os.path.dirname(path)
+        self._hold = None
 
     def launches(self) -> list:
         """One record per start of the program, oldest first: ``argv``, ``offscreen``,
-        ``exit`` (started with ``--exit``), ``display``, ``cmds`` (the commands of each
+        ``exit`` (started with ``--exit``), ``display``, ``ppid`` (the process that
+        started it: the server, or a render process), ``cmds`` (the commands of each
         ``--cmd``), ``commands`` (all of them), ``saved`` (the images it wrote),
         ``errors`` (ChimeraX's words for each failure), ``error`` (the first), exit
         ``status`` and ``seconds``; a start of ``hanging`` says ``hung``, its ``pid``
@@ -1382,6 +1873,54 @@ class FakeChimeraX:
 
             self.stop_what_is_left()
 
+    @contextmanager
+    def holding(self, starts: int = 1):
+        """The next ``starts`` starts of the program, in any process, wait until the
+        test lets them go (``release``, or the end of the block; a minute at most), then
+        run as any other. Each says so at once (``held``: those of this block). The test
+        holds a lock of a file that they wait to share.
+        """
+        lock = open(os.path.join(self._folder, "hold.lock"), "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self._hold = lock
+        folder = os.path.join(self._folder, "hold")
+        os.makedirs(folder, exist_ok=True)
+        shutil.rmtree(os.path.join(self._folder, "held"), ignore_errors=True)
+        os.makedirs(os.path.join(self._folder, "held"))
+        for i in range(starts):
+            open(os.path.join(folder, f"{time.time_ns()}_{i}"), "w").close()
+
+        try:
+            yield self
+        finally:
+            for name in os.listdir(folder):
+                try:
+                    os.remove(os.path.join(folder, name))
+                except FileNotFoundError:
+                    pass  # a start took it in the meantime
+
+            self.release()
+
+    def held(self) -> list:
+        """The starts of ``holding`` that waited (or still wait), oldest first: their
+        ``pid``, ``ppid`` and ``commands``.
+        """
+        folder = os.path.join(self._folder, "held")
+        records = []
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
+            if name.endswith(".json"):
+                with open(os.path.join(folder, name)) as fh:
+                    records.append(json.load(fh))
+
+        return records
+
+    def release(self) -> None:
+        """Let the held starts go on."""
+        lock, self._hold = self._hold, None
+
+        if lock is not None:
+            lock.close()
+
     def left_running(self) -> list:
         """The processes of hung starts that still run (a zombie has ended), as ``ps``
         tells on Linux and macOS.
@@ -1407,25 +1946,14 @@ class FakeChimeraX:
                 pass  # it ended in the meantime
 
 
-def _stop_joblib_workers() -> None:
-    """End joblib's worker processes, which keep the environment they started with.
-
-    The dashboard renders several volumes at once in such workers, and each of them
-    starts the ChimeraX that its own ``CHIMERAX_PATH`` names.
-    """
-    from joblib.externals.loky import get_reusable_executor
-
-    get_reusable_executor(kill_workers=True, reuse=False).shutdown(wait=True)
-
-
 @contextmanager
 def fake_chimerax(zdim: int, *, opengl: bool = True):
     """Make a fake the dashboard's ChimeraX, started with ``--offscreen``; yields a
     ``FakeChimeraX``.
 
     Nothing can reach the real program meanwhile: ``CHIMERAX_PATH`` names the fake, and
-    joblib's workers are ended on the way in and out, so that none of them has another
-    ``CHIMERAX_PATH`` than the process itself.
+    the dashboard's render processes are ended on the way in and out, so that none of
+    them keeps another environment than the process itself.
     """
     from cryodrgn.dashboard import chimerax_animation
 
@@ -1436,13 +1964,14 @@ def fake_chimerax(zdim: int, *, opengl: bool = True):
             mp.setenv("CRYODRGN_CHIMERAX_XVFB", "0")
             # Set by the dashboard when --offscreen fails; restored with the rest.
             mp.setenv(chimerax_animation._OFFSCREEN_UNAVAILABLE_ENV, "")
-            _stop_joblib_workers()
+            chimerax_animation.stop_render_workers()
             try:
                 yield fake
             finally:
+                fake.release()
                 fake.stop_what_is_left()
                 chimerax_animation._OFFSCREEN_UNAVAILABLE.discard(fake.path)
-                _stop_joblib_workers()
+                chimerax_animation.stop_render_workers()
 
 
 @contextmanager
@@ -1463,6 +1992,362 @@ def chimerax_stand_in_dashboard(workdir: str, *, opengl: bool = True):
             }
 
 
+# ---------------------------------------------------------------------------
+# A stand-in for Xvfb, the virtual display ChimeraX draws on without --offscreen
+# ---------------------------------------------------------------------------
+
+_STAND_IN_XVFB_SOURCE = r'''#!@PYTHON@ -IS
+"""A stand-in for Xvfb (written by tests/dashboard/stand_ins.py).
+
+usage: Xvfb [:<display>] [-displayfd <fd>] [-screen 0 <WxHxD>] [-nolisten tcp]
+
+It acts as X.Org's Xvfb 1.20 does where the dashboard's start of it depends on it, in
+a folder of the test's own (CRYODRGN_TEST_XVFB_ROOT) that stands for the machine's
+/tmp: no real display is touched. With -displayfd it takes the first display whose
+socket is free (a lock of the kernel's, held while it lives and freed as it dies, as
+the bind of a socket is), writes the number and a newline to the file descriptor once
+it is ready, and makes no lock file. Told a display without it, it takes that display's
+lock file as X.Org does (written aside, then linked into place): when a live server
+holds it, it waits (X.Org's loop sleeps 2 s) and ends with 1, "Server is already
+active"; when a dead one does, it takes it over. SIGTERM and SIGINT end it, its socket
+file and lock removed; SIGKILL leaves them. It logs each start, readiness, refusal and
+end, and lives ten minutes at most.
+"""
+import ctypes
+import fcntl
+import json
+import os
+import select
+import signal
+import sys
+import time
+
+ROOT = os.environ["CRYODRGN_TEST_XVFB_ROOT"]
+LOCKS, SOCKETS = os.path.join(ROOT, "locks"), os.path.join(ROOT, "sockets")
+TAKEN_WAIT_S = float(os.environ.get("CRYODRGN_TEST_XVFB_TAKEN_WAIT_S") or "1")
+NO_DISPLAYFD = os.environ.get("CRYODRGN_TEST_XVFB_NO_DISPLAYFD") == "1"
+TOGETHER = int(os.environ.get("CRYODRGN_TEST_XVFB_TOGETHER") or "1")
+LIFE_S = 600.0
+
+
+def log(**fields):
+    fields.update(pid=os.getpid(), ppid=os.getppid(), t=time.time())
+    with open(os.path.join(ROOT, "log.jsonl"), "a") as fh:
+        fh.write(json.dumps(fields) + "\n")
+
+
+def parent_death_signal():
+    """The signal the kernel is to send this process as the thread that started it
+    ends (Linux), else None.
+    """
+    try:
+        sig = ctypes.c_int(0)
+        ctypes.CDLL(None, use_errno=True).prctl(2, ctypes.byref(sig), 0, 0, 0)
+    except (OSError, AttributeError):
+        return None
+
+    return sig.value
+
+
+def pause(seconds):
+    select.select([], [], [], seconds)  # a signal ends it, by its handler
+
+
+def refuse(option):
+    sys.stderr.write("Unrecognized option: %s\nuse: X [:<display>] [option]\n" % option)
+    sys.exit(1)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+
+    return True
+
+
+def hold_socket(n):
+    """The socket of display n when it is free: a lock this process holds while it
+    lives. Else None.
+    """
+    fd = os.open(os.path.join(SOCKETS, "X%d.held" % n), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+
+        return None
+
+    open(os.path.join(SOCKETS, "X%d" % n), "w").close()
+
+    return fd
+
+
+def take_lock(n):
+    lock = os.path.join(LOCKS, ".X%d-lock" % n)
+    aside = os.path.join(LOCKS, ".tX%d-lock.%d" % (n, os.getpid()))
+    with open(aside, "w") as fh:
+        fh.write("%10d\n" % os.getpid())
+
+    try:
+        while True:
+            try:
+                os.link(aside, lock)
+
+                return lock
+            except FileExistsError:
+                pass
+
+            try:
+                with open(lock) as fh:
+                    holder = int(fh.read().strip())
+            except (OSError, ValueError):
+                holder = None
+
+            if holder is not None and alive(holder):
+                log(event="refused", display=n, why="lock", holder=holder)
+                pause(TAKEN_WAIT_S)
+                sys.stderr.write("Server is already active for display %d\n" % n)
+                sys.exit(1)
+
+            try:
+                os.remove(lock)  # its server is dead: taken over
+            except FileNotFoundError:
+                pass
+    finally:
+        os.remove(aside)
+
+
+def together():
+    """Wait until TOGETHER servers have started (30 s at most): they then take their
+    displays at the same moment.
+    """
+    folder = os.path.join(ROOT, "together")
+    os.makedirs(folder, exist_ok=True)
+    open(os.path.join(folder, str(os.getpid())), "w").close()
+    ends = time.monotonic() + 30
+    while len(os.listdir(folder)) < TOGETHER and time.monotonic() < ends:
+        pause(0.005)
+
+
+def main(argv):
+    display = displayfd = None
+    i = 0
+    while i < len(argv):
+        if argv[i].startswith(":") and argv[i][1:].isdigit():
+            display = int(argv[i][1:])
+        elif argv[i] == "-displayfd" and i + 1 < len(argv) and not NO_DISPLAYFD:
+            displayfd = int(argv[i + 1])
+            i += 1
+        elif argv[i] == "-screen" and i + 2 < len(argv):
+            i += 2
+        elif argv[i] == "-nolisten" and i + 1 < len(argv):
+            i += 1
+        else:
+            refuse(argv[i])
+
+        i += 1
+
+    log(event="start", argv=argv, pdeathsig=parent_death_signal())
+    taken = {"display": None, "lock": None}
+
+    def end(signum, _frame):
+        if taken["display"] is not None:
+            socket = os.path.join(SOCKETS, "X%d" % taken["display"])
+            for path in (socket, taken["lock"]):
+                try:
+                    os.remove(path or "")
+                except FileNotFoundError:
+                    pass
+
+        log(event="end", display=taken["display"], signal=signum)
+        os._exit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, end)
+
+    together()
+    if displayfd is not None and display is None:
+        display = next(n for n in range(1000) if hold_socket(n) is not None)
+    else:
+        display = 0 if display is None else display
+        if displayfd is None:
+            taken["lock"] = take_lock(display)
+
+        if hold_socket(display) is None:
+            if taken["lock"]:
+                os.remove(taken["lock"])
+
+            log(event="refused", display=display, why="socket")
+            sys.stderr.write("Cannot establish any listening sockets\n")
+            sys.exit(1)
+
+    taken["display"] = display
+    log(event="ready", display=display, displayfd=displayfd is not None)
+    if displayfd is not None:
+        os.write(displayfd, b"%d\n" % display)
+        os.close(displayfd)
+
+    pause(LIFE_S)
+    end(None, None)
+
+
+main(sys.argv[1:])
+'''
+
+
+def write_stand_in_xvfb(folder: str) -> str:
+    """Write the stand-in Xvfb into ``folder`` (``bin/Xvfb``, beside the folders that
+    stand for the machine's /tmp); return the folder of the program.
+
+    It takes the options the dashboard gives Xvfb (``-displayfd``, ``-screen``,
+    ``-nolisten``) or a display (``:N``), and what the variables
+    ``CRYODRGN_TEST_XVFB_*`` tell it: its folder (``ROOT``); that it is older than X.Org
+    1.13 and refuses ``-displayfd`` as an option it does not know (``NO_DISPLAYFD``);
+    how many servers start at once and take their displays at the same moment
+    (``TOGETHER``); how long it waits before it ends when its display is taken
+    (``TAKEN_WAIT_S``, 1 s: longer than a start that waits a fixed time to see
+    whether it ends would wait).
+    """
+    for sub in ("bin", "locks", "sockets"):
+        os.makedirs(os.path.join(folder, sub), exist_ok=True)
+
+    path = os.path.join(folder, "bin", "Xvfb")
+    with open(path, "w") as fh:
+        fh.write(_STAND_IN_XVFB_SOURCE.replace("@PYTHON@", sys.executable))
+
+    os.chmod(path, 0o755)
+
+    return os.path.dirname(path)
+
+
+class StandInXvfb:
+    """The stand-in Xvfb of ``stand_in_xvfb``: what its servers said and left."""
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+
+    def log(self) -> list:
+        """Each ``start``, ``ready``, ``refused`` and ``end`` of a server, in order."""
+        path = os.path.join(self.root, "log.jsonl")
+
+        if not os.path.isfile(path):
+            return []
+
+        with open(path) as fh:
+            return [json.loads(line) for line in fh]
+
+    def ready(self) -> dict:
+        """Each server that served a display, by its pid: its ``display`` (a number),
+        ``ppid`` (the process that started it), and ``displayfd`` (it chose the display
+        itself).
+        """
+        return {e["pid"]: e for e in self.log() if e["event"] == "ready"}
+
+    def refused(self) -> list:
+        """The displays of the servers that ended unready, their display taken."""
+        return [e["display"] for e in self.log() if e["event"] == "refused"]
+
+    def ended(self) -> dict:
+        """The signal each server ended with, by its pid: ``None`` for one that lived
+        out its ten minutes. A server that was killed (SIGKILL) is not in it.
+        """
+        return {e["pid"]: e["signal"] for e in self.log() if e["event"] == "end"}
+
+    def serving(self, display: int) -> bool:
+        """Whether a live server holds the socket of ``display``."""
+        held = os.path.join(self.root, "sockets", f"X{display}.held")
+        try:
+            fd = os.open(held, os.O_RDONLY)
+        except FileNotFoundError:
+            return False
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+
+        return False
+
+    def left(self) -> dict:
+        """What servers left behind them: ``locks`` (lock files) and ``sockets`` (the
+        displays whose socket file is there while no live server serves them).
+        """
+        sockets = os.listdir(os.path.join(self.root, "sockets"))
+        displays = [int(name[1:]) for name in sockets if name[1:].isdigit()]
+
+        return {
+            "locks": sorted(os.listdir(os.path.join(self.root, "locks"))),
+            "sockets": sorted(d for d in displays if not self.serving(d)),
+        }
+
+    @staticmethod
+    def ends_within(pid: int, seconds: float) -> bool:
+        """Whether the process ``pid``, of another parent, ends within ``seconds``: it
+        is looked for every 20 ms (a zombie has ended).
+        """
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                with open(f"/proc/{pid}/stat") as stat:
+                    if stat.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        return True
+            except FileNotFoundError:
+                return True
+
+            select.select([], [], [], 0.02)
+
+        return False
+
+    def stop_all(self) -> None:
+        """Kill every server that was started and still runs (a test's leftovers)."""
+        for e in self.log():
+            if e["event"] == "start":
+                try:
+                    os.kill(e["pid"], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+@contextmanager
+def stand_in_xvfb(folder: str, *, displayfd: bool = True, together: int = 1):
+    """The stand-in Xvfb first on ``PATH``, the machine's /tmp it stands for in
+    ``folder`` (``write_stand_in_xvfb``); yields a ``StandInXvfb``.
+
+    With ``displayfd`` False it is older than X.Org 1.13; with ``together``, that many
+    servers take their displays at the same moment. The fake ChimeraX draws in a window
+    only on a display that one of its servers serves. The dashboard's render processes,
+    which take on ``PATH`` as they start, are ended on the way in and out, and so is the
+    virtual display of this process.
+    """
+    from cryodrgn.dashboard import chimerax_animation
+
+    root = os.path.join(folder, "xvfb")
+    xvfb = StandInXvfb(root)
+    programs = write_stand_in_xvfb(root)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PATH", programs + os.pathsep + os.environ.get("PATH", ""))
+        mp.setenv("CRYODRGN_TEST_XVFB_ROOT", root)
+        mp.setenv("CRYODRGN_TEST_XVFB_TOGETHER", str(together))
+
+        if not displayfd:
+            mp.setenv("CRYODRGN_TEST_XVFB_NO_DISPLAYFD", "1")
+
+        chimerax_animation.stop_render_workers()
+        chimerax_animation._shutdown_shared_xvfb()
+        try:
+            yield xvfb
+        finally:
+            chimerax_animation.stop_render_workers()
+            chimerax_animation._shutdown_shared_xvfb()
+            xvfb.stop_all()
+
+
 def _render_from_pixels(rgb: np.ndarray) -> dict:
     """What one picture by the fake ChimeraX says, however it was cropped or rescaled."""
     ys, xs = np.nonzero((rgb < 96).all(axis=2))
@@ -1477,7 +2362,7 @@ def _render_from_pixels(rgb: np.ndarray) -> dict:
     cols = (x0 + middle * (x1 - x0) / n).astype(int)
     blob = np.packbits(rgb[np.ix_(rows, cols)] > 127).tobytes()
     zdim = blob[1]
-    layout = struct.Struct(f"<4B2H5s{zdim}f4B2f12f2H")
+    layout = struct.Struct(f"<4B2H5s{zdim}f4B3f12f2H")
 
     if blob[0] != 1 or layout.size + 4 > len(blob):
         raise ValueError("not a picture by the fake ChimeraX (on a white background)")
@@ -1489,7 +2374,7 @@ def _render_from_pixels(rgb: np.ndarray) -> dict:
 
     f = layout.unpack_from(blob)
     flags, rgba = f[2], f[7 + zdim : 11 + zdim]
-    level, pad = (float(f"{v:.6g}") for v in f[11 + zdim : 13 + zdim])
+    level, pad, dust = (float(f"{v:.6g}") for v in f[11 + zdim : 14 + zdim])
     height, width = rgb.shape[:2]
 
     return {
@@ -1508,15 +2393,15 @@ def _render_from_pixels(rgb: np.ndarray) -> dict:
         "color": "#" + bytes(rgba[: 3 if rgba[3] == 255 else 4]).hex(),
         "color_by_name": bool(flags & 128),
         "level": {"sd" if flags & 16 else "level": level},
-        "camera": list(f[13 + zdim : 25 + zdim]),
+        "camera": list(f[14 + zdim : 26 + zdim]),
         "view": "matrix" if flags & 8 else "orient",
         "fit": pad if flags & 2 else None,
         "frame": f[4],
         "name": f[3],
         "offscreen": bool(flags & 1),
-        "dust": bool(flags & 4),
+        "dust": dust if flags & 4 else None,
         "soft_light": bool(flags & 64),
-        "size": [f[25 + zdim], f[26 + zdim]],
+        "size": [f[26 + zdim], f[27 + zdim]],
     }
 
 
@@ -1534,7 +2419,8 @@ def read_render_frames(src, *, empty: bool = False) -> list:
     matrix camera``, ``"orient"`` when with ``view orient`` and turns), ``fit`` (the
     padding of a ``view pad`` since, else ``None``), ``frame`` (images saved before it
     for the same open volume), ``name`` (the number in the name the volume was opened
-    under), ``offscreen``, ``dust``, ``soft_light`` and ``size`` (as asked for). A frame
+    under), ``offscreen``, ``dust`` (the size of the specks hidden, in A: ``surface
+    dust``; ``None`` when none are), ``soft_light`` and ``size`` (as asked for). A frame
     that shows nothing (an empty scene) is ``None`` with ``empty``, else an error.
     """
     from PIL import Image, ImageSequence

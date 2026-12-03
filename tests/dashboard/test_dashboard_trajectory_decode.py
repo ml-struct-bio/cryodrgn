@@ -35,7 +35,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from cryodrgn import utils
 from cryodrgn.dashboard import app as dash_app
 from cryodrgn.dashboard.volume_slice_viewer import (
     apply_reconstruction_window,
@@ -50,7 +49,12 @@ from cryodrgn.dashboard.volume_slice_viewer import (
     vtk_transfer_volume_payload,
 )
 from tests.dashboard.conftest import _monkeypatch_explorer_volumes_eligible
-from tests.dashboard.stand_ins import _fake_decoder, _fake_renderer, read_identity
+from tests.dashboard.stand_ins import (
+    _fake_decoder,
+    _fake_renderer,
+    read_identity,
+    stand_in_gpu,
+)
 from tests.dashboard.trajectory_support import (
     ANCHORS,
     ask,
@@ -58,6 +62,7 @@ from tests.dashboard.trajectory_support import (
     path_for,
     refused,
 )
+from tests.dashboard.volumes_support import Brake, JobClock
 
 pytestmark = pytest.mark.dashboard
 
@@ -350,6 +355,58 @@ class TestTrajectoryVolumes:
             latents_saved(saved["files"], zdim), latents, rtol=1e-6
         )
 
+    def test_the_cached_volumes_come_in_replies_that_a_page_can_read(
+        self, decoding_client, monkeypatch
+    ):
+        """Seven volumes, three to a reply (a page reads a reply into one string, and
+        V8 makes none longer than 47 volumes of 128 px): each reply says where the next
+        begins, and the replies hold every volume once, in its slot. (One reply held
+        them all.)
+        """
+        from cryodrgn.dashboard import volume_slice_viewer
+
+        one = 4 * ((4 * VOLUME_SIZE**3 + 2) // 3)  # a volume's base64 characters
+        monkeypatch.setattr(volume_slice_viewer, "VOLUME_REPLY_CHARS", 3 * one)
+        body = dict(ANCHORS, n_points=2, render_backend="vtk")
+        decoded = volumes_for(decoding_client, **body, omit_volume_transfer=True)
+        from_cache = dict(volumes_from_cache=True, **only(decoded, "volume_cache_id"))
+        replies = [volumes_for(decoding_client, **body, **from_cache)]
+        while "next" in replies[-1]:
+            first = replies[-1]["next"]
+            replies.append(volumes_for(decoding_client, **from_cache, first=first))
+
+        assert {
+            "replies": [
+                (r.get("first"), len(r["volumes"]), r.get("total")) for r in replies
+            ],
+            "slots": [v["index"] for r in replies for v in r["volumes"]],
+            "slot_indices": [i for r in replies for i in r["slot_indices"]],
+            "most characters": max(
+                sum(len(v["volume_b64"]) for v in r["volumes"]) for r in replies
+            ),
+        } == {
+            "replies": [(0, 3, 7), (3, 3, 7), (6, 1, 7)],
+            "slots": list(range(7)),
+            "slot_indices": list(range(7)),
+            "most characters": 3 * one,
+        }
+
+    @pytest.mark.parametrize(
+        "first, message",
+        [
+            (-1, "first must be a whole number, 0 or more."),
+            ("2", "first must be a whole number, 0 or more."),
+            (5, "first must be from 0 to 4."),
+        ],
+        ids=["below 0", "not a number", "past the last volume"],
+    )
+    def test_cached_volumes_from_one_that_is_not_there_are_refused(
+        self, decoding_client, first, message
+    ):
+        token = self.rendered(decoding_client)["volume_cache_id"]
+        asked = dict(volume_cache_id=token, volumes_from_cache=True, first=first)
+        assert volumes_for(decoding_client, 400, **asked) == {"error": message}
+
     def test_the_view_the_user_turned_to_is_the_one_chimerax_is_given(
         self, decoding_client, chimerax_asked
     ):
@@ -638,16 +695,17 @@ class TestTrajectoryVolumes:
 class StandInJob:
     """The stand-ins one level further down, at the two calls a job makes per volume, so
     that the server's own bookkeeping of the job runs: its count of volumes decoded and
-    rendered, and the images it hands out while the job goes on.
+    rendered, and the images it hands out while the job goes on. The decode is the
+    stand-in GPU's, in the dashboard's decode workers.
 
     ``during`` collects what the polling routes answered at chosen moments of a job."""
 
-    def __init__(self, app_client, zdim: int, job_id: str) -> None:
+    def __init__(self, app_client, zdim: int, job_id: str, gpu) -> None:
         self.client = app_client
         self.job_id = job_id
         self.during: dict = {}
         self.first_image_handed_out = threading.Event()
-        self._decode = _fake_decoder(VOLUME_SIZE)
+        self._gpu = gpu
         self._draw = _fake_renderer(zdim)
         self._renders = 0
         self._counting = threading.Lock()
@@ -666,14 +724,30 @@ class StandInJob:
         thread.join()
         return answer[0]
 
-    def decode_worker(self, run, z_values, out_dir, *, device=0, vol_start_index=1):
-        """Stands in for ``_decode_z_values_worker``, which is given what a decode
-        needs of the run (``DecodeRun``), not the loaded run: the latent vectors come
-        from the run's folder.
+    def decode(self, **body) -> dict:
+        """The volumes of a path, asked for as the page asks: the decode is held at its
+        first volume until a poll has said how far the job is (``during``,
+        ``"decoding"``).
         """
-        self.during["decoding"] = self.poll("trajectory_volumes_decode_progress")
-        latents = utils.load_pkl(os.path.join(run.workdir, f"z.{run.epoch}.pkl"))
-        self._decode(SimpleNamespace(z=latents), z_values, out_dir)
+        brake = self._gpu.hold = Brake()
+
+        def poll_then_let_go() -> None:
+            try:
+                brake.arrived(1)
+                self.during["decoding"] = self.poll(
+                    "trajectory_volumes_decode_progress"
+                )
+            finally:
+                brake.let_through(100)
+
+        polling = threading.Thread(target=poll_then_let_go)
+        polling.start()
+        try:
+            return volumes_for(self.client, **body, decode_job_id=self.job_id)
+        finally:
+            brake.wake()  # in case the request ended before its first volume
+            polling.join(60)
+            self._gpu.hold = None
 
     def render_one(self, mrc_path, out_png, dpi=100, **view):
         """The first image is drawn at once. The second waits until the server has put
@@ -699,10 +773,6 @@ class StandInJob:
             self.first_image_handed_out.set()
 
         monkeypatch.delenv("CRYODRGN_DASHBOARD_VOLUME_PIPELINE", raising=False)
-        monkeypatch.setattr(particle_explorer, "cuda_gpu_count_for_decode", lambda: 1)
-        monkeypatch.setattr(
-            particle_explorer, "_decode_z_values_worker", self.decode_worker
-        )
         monkeypatch.setattr(particle_explorer, "render_static_png", self.render_one)
         monkeypatch.setattr(
             particle_explorer, "volume_job_partial_set_image", hand_out_and_tell
@@ -719,9 +789,10 @@ class TestTrajectoryVolumeJobPolling:
     ROUTES = ["trajectory_volumes_decode_progress", "trajectory_volumes_partial"]
 
     @pytest.fixture
-    def job(self, client, dashboard_experiment, monkeypatch) -> StandInJob:
+    def job(self, client, dashboard_experiment, dashboard_workdir, monkeypatch):
         zdim = int(dashboard_experiment.z.shape[1])
-        return StandInJob(client, zdim, "job-7").install(monkeypatch)
+        with stand_in_gpu(dashboard_workdir) as gpu:
+            yield StandInJob(client, zdim, "job-7", gpu).install(monkeypatch)
 
     @pytest.mark.parametrize("route", ROUTES)
     @pytest.mark.parametrize("query", [{}, {"job_id": ""}, {"job_id": "   "}])
@@ -745,9 +816,31 @@ class TestTrajectoryVolumeJobPolling:
         r = client.get(f"/api/{route}", query_string={"job_id": "expired"})
         assert (r.status_code, r.get_json()) == (200, {"ok": False, "error": message})
 
+    def test_a_job_never_ended_is_let_go_when_another_begins_a_day_on(
+        self, client, monkeypatch
+    ):
+        """A job is known until the route that began it ends it, however long it runs
+        (it was forgotten ten minutes after it began). One that was never ended would be
+        kept for ever: the server lets it go when another job begins, a day on.
+        """
+        from cryodrgn.dashboard import particle_explorer, volume_caches
+
+        clock = JobClock(monkeypatch)
+        polled = "/api/trajectory_volumes_decode_progress?job_id=never-ended"
+        particle_explorer.volume_job_progress_register("never-ended", 5, 1, "decode")
+        try:
+            clock.ahead = volume_caches.STALE_JOB_S + 60.0
+            a_day_on = client.get(polled).get_json()["ok"]
+            particle_explorer.volume_job_progress_register("another", 1, 1, "decode")
+            particle_explorer.volume_job_progress_unregister("another")
+            after_another = client.get(polled).get_json()["ok"]
+        finally:
+            particle_explorer.volume_job_progress_unregister("never-ended")
+        assert (a_day_on, after_another) == (True, False)
+
     def test_a_decode_for_the_viewers_reports_how_far_it_is_until_it_ends(self, job):
         """Polled before the first volume is written: five to decode, none done."""
-        reply = volumes_for(job.client, **FIVE, decode_job_id=job.job_id)
+        reply = job.decode(**FIVE)
         assert len(reply["volumes"]) == 5
         assert job.during["decoding"] == {
             "status": 200,
@@ -836,6 +929,24 @@ class TestTrajectoryVolumeJobPolling:
             "total": 9,
         }
         assert job.during["second render"]["total"] == 5
+
+    @pytest.mark.parametrize(
+        "drawn, phase",
+        [({}, "decode"), ({"render_backend": "chimerax"}, "pipeline")],
+        ids=["for the viewers", "decoded and drawn"],
+    )
+    def test_one_volume_is_said_to_be_decoded_on_one_gpu_of_two(
+        self, client, dashboard_experiment, dashboard_workdir, monkeypatch, drawn, phase
+    ):
+        zdim = int(dashboard_experiment.z.shape[1])
+        with stand_in_gpu(dashboard_workdir, gpus=2) as gpu:
+            job = StandInJob(client, zdim, "job-1", gpu).install(monkeypatch)
+            job.decode(**FIVE, decode_indices=[1], chimerax_cpus=4, **drawn)
+        assert only(job.during["decoding"], "phase", "total", "n_gpus") == {
+            "phase": phase,
+            "total": 1,
+            "n_gpus": 1,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -932,7 +1043,9 @@ class TestCatalogWithoutPc1Volumes:
     """The trajectory creator opens on the PC1 traversal of ``analyze.N/pc1``. A run
     whose ``vol_*.mrc`` files are missing (never generated, or deleted to save space)
     keeps that path: the catalog still lists the PC1 samples, and says how to get the
-    volumes back."""
+    volumes back, as analyze made them (``test_dashboard_volume_requests.py`` runs the
+    command).
+    """
 
     @staticmethod
     def catalog(workdir: str, monkeypatch, query: str = "") -> dict:
@@ -974,7 +1087,122 @@ class TestCatalogWithoutPc1Volumes:
             f"{pc1}/z_values.txt",
             "-o",
             pc1,
+            "--Apix",
+            "0.46875",  # analyze's, as its volumes' headers show
         ]
+
+    @pytest.mark.parametrize(
+        "damage, options",
+        [("cut short", []), ("a link to nothing", ["--Apix", "0.46875"])],
+    )
+    def test_a_header_that_cannot_be_read_leaves_the_catalog_whole(
+        self,
+        dashboard_workdir,
+        dashboard_experiment,
+        tmp_path,
+        monkeypatch,
+        damage,
+        options,
+    ):
+        """The command's options are read off the header of analyze's first k-means
+        volume. When it cannot be read, the command comes without them, and the
+        catalog, made and then kept, still lists the PC1 samples. A link to a file that
+        is gone is passed over: the next volume's header gives them, and analyze's
+        numbering is kept.
+        """
+        import shlex
+
+        workdir = _copy_run_without_pc1_volumes(
+            dashboard_workdir, tmp_path / "cryo_out", keep_z_values=True
+        )
+        exp = dashboard_experiment
+        kmeans = f"analyze.{exp.epoch}/kmeans{exp.kmeans_folder_id}"
+        first = os.path.join(workdir, kmeans, "vol_001.mrc")
+
+        if damage == "cut short":
+            os.truncate(first, 100)
+        else:
+            os.remove(first)
+            os.symlink(first + ".gone", first)
+
+        listed = [self.catalog(workdir, monkeypatch) for _ in range(2)]
+
+        def state(reply: dict) -> dict:
+            command = reply["pc1_volumes"]["restore_command"].partition(" && ")[2]
+            words = shlex.split(command)
+
+            return {
+                "PC1 samples": [
+                    (e["id"], e["has_volume"])
+                    for e in reply["catalog"]
+                    if e["id"].startswith("pc1:")
+                ],
+                "options": words[words.index("-o") + 2 :],
+            }
+
+        assert [state(reply) for reply in listed] == 2 * [
+            {
+                "PC1 samples": [(f"pc1:{i}", False) for i in range(10)],
+                "options": options,
+            }
+        ]
+
+    def test_a_slow_read_of_analyzes_header_keeps_no_other_request_waiting(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ):
+        """The command's options are read off a header of analyze's at each catalog
+        request, also when the catalog itself is kept: on a slow disk, a request for
+        the markers is answered meanwhile.
+        """
+        from cryodrgn.dashboard import particle_explorer
+
+        workdir = _copy_run_without_pc1_volumes(
+            dashboard_workdir, tmp_path / "cryo_out", keep_z_values=True
+        )
+        _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=True)
+        app = dash_app.create_app(workdir=workdir)
+        replies = {}
+
+        def ask_for(what: str, route: str) -> None:
+            with app.test_client() as client:
+                replies[what] = client.get(f"/api/volume_viewer/{route}").status_code
+
+        ask_for("catalog, made", "analyze_volumes")
+        reading, may_read = threading.Event(), threading.Event()
+        header_options = particle_explorer.header_options
+
+        def slow_header_options(*args, **kwargs):
+            reading.set()
+            may_read.wait(240)
+
+            return header_options(*args, **kwargs)
+
+        monkeypatch.setattr(particle_explorer, "header_options", slow_header_options)
+        kept = threading.Thread(
+            target=ask_for, args=("catalog, kept", "analyze_volumes")
+        )
+        markers = threading.Thread(target=ask_for, args=("markers", "analyze_markers"))
+        kept.start()
+        try:
+            came = reading.wait(60)
+            markers.start()
+            markers.join(60)
+            meanwhile = not markers.is_alive() and kept.is_alive()
+        finally:
+            may_read.set()
+            for thread in (kept, markers):
+                if thread.ident is not None:  # started
+                    thread.join(60)
+
+        assert {
+            "the kept catalog reads the header": came,
+            "the markers are answered meanwhile": meanwhile,
+            "replies": replies,
+        } == {
+            "the kept catalog reads the header": True,
+            "the markers are answered meanwhile": True,
+            "replies": {"catalog, made": 200, "catalog, kept": 200, "markers": 200},
+        }
 
     def test_missing_volumes_keep_the_pc1_samples_in_the_catalog(
         self, workdir_without_pc1_volumes, monkeypatch
@@ -987,6 +1215,104 @@ class TestCatalogWithoutPc1Volumes:
             for i in range(10)
         ]
         assert all(len(latent_of[e["id"]]) == 4 for e in pc1)
+
+    def test_volumes_restored_while_the_dashboard_runs_are_seen(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ):
+        """The catalog is asked for again once the PC1 volumes are back: it lists them,
+        and offers no command.
+        """
+        import shutil
+
+        workdir = _copy_run_without_pc1_volumes(
+            dashboard_workdir, tmp_path / "cryo_out", keep_z_values=True
+        )
+        missing = self.catalog(workdir, monkeypatch)
+        pc1 = os.path.join(workdir, missing["pc1_volumes"]["dir"])
+        made = os.path.join(dashboard_workdir, missing["pc1_volumes"]["dir"])
+        for name in os.listdir(made):
+            if name.endswith(".mrc"):
+                shutil.copy2(os.path.join(made, name), os.path.join(pc1, name))
+        restored = self.catalog(workdir, monkeypatch)
+
+        def state(listed: dict) -> dict:
+            pc1_entries = [e for e in listed["catalog"] if e["id"].startswith("pc1:")]
+
+            return {
+                **only(listed["pc1_volumes"], "n_volumes", "restore_command"),
+                "on disk": [e["has_volume"] for e in pc1_entries],
+            }
+
+        assert [state(missing)["n_volumes"], state(restored)] == [
+            0,
+            {"n_volumes": 10, "restore_command": None, "on disk": [True] * 10},
+        ]
+
+    @pytest.mark.parametrize(
+        "route",
+        ["analyze_markers", "analyze_volumes"],
+        ids=["the markers", "the catalog with its markers"],
+    )
+    def test_a_volume_written_as_its_folder_is_listed_is_marked_next_time(
+        self, dashboard_workdir, dashboard_experiment, tmp_path, monkeypatch, route
+    ):
+        """``cryodrgn eval_vol`` writes the last PC1 volume just after a request for
+        the markers has listed the folder: the next requests mark every volume the
+        catalog lists.
+        """
+        import shutil
+        import time
+
+        from cryodrgn.dashboard import volume_slice_viewer
+
+        workdir = _copy_run_without_pc1_volumes(
+            dashboard_workdir, tmp_path / "cryo_out", keep_z_values=True
+        )
+        folder = f"analyze.{dashboard_experiment.epoch}/pc1"
+        made = os.path.join(dashboard_workdir, folder)
+        pc1 = os.path.join(workdir, folder)
+        names = sorted(name for name in os.listdir(made) if name.endswith(".mrc"))
+        for name in names[:-1]:
+            shutil.copy2(os.path.join(made, name), pc1)
+        # Folder times move in clock ticks: an hour back, pc1's shows the next write.
+        an_hour_ago = time.time_ns() - 3600 * 10**9
+        os.utime(pc1, ns=(an_hour_ago, an_hour_ago))
+        list_volumes, last = volume_slice_viewer._sorted_vol_mrc_paths, names[-1]
+
+        def listed_as_the_last_volume_is_written(directory: str) -> list:
+            found = list_volumes(directory)
+
+            if directory.endswith("pc1") and last not in os.listdir(directory):
+                shutil.copy2(os.path.join(made, last), directory)
+
+            return found
+
+        def marked(asked: str) -> list:
+            reply = client.get(f"/api/volume_viewer/{asked}").get_json()
+
+            return [m["vol_id"] for m in reply["markers"]]
+
+        monkeypatch.setattr(
+            volume_slice_viewer,
+            "_sorted_vol_mrc_paths",
+            listed_as_the_last_volume_is_written,
+        )
+        _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=True)
+        with dash_app.create_app(workdir=workdir).test_client() as client:
+            raced = client.get(f"/api/volume_viewer/{route}").status_code
+            query = "/api/volume_viewer/analyze_volumes?include_markers=0"
+            catalog = [e["id"] for e in client.get(query).get_json()["catalog"]]
+            after = [marked("analyze_markers"), marked("analyze_volumes")]
+
+        assert {
+            "asked as the volume was written": raced,
+            "PC1 volumes listed": sum(vol_id.startswith("pc1:") for vol_id in catalog),
+            "marked next time": after,
+        } == {
+            "asked as the volume was written": 200,
+            "PC1 volumes listed": 10,
+            "marked next time": [catalog, catalog],
+        }
 
     def test_a_run_without_a_pc1_traversal_is_offered_no_command(
         self, dashboard_workdir, tmp_path, monkeypatch
@@ -1048,6 +1374,31 @@ class TestVolumeRoutes:
         ).get_json()
         assert whole["volumes"][ids[0]]["volume_b64"] == single["volume_b64"]
 
+    def test_several_volumes_come_in_replies_that_a_page_can_read(
+        self, flask_client, monkeypatch
+    ):
+        """Five catalog volumes, two to a reply: each reply holds the first of the
+        volumes asked for, and says from which of them to ask again. (One reply held
+        as many as were asked for.)
+        """
+        from cryodrgn.dashboard import volume_slice_viewer
+
+        batch = "/api/volume_viewer/analyze_volumes_batch"
+        catalog = flask_client.get(
+            "/api/volume_viewer/analyze_volumes?include_markers=0"
+        ).get_json()["catalog"]
+        ids = [entry["id"] for entry in catalog[:5]]
+        one = flask_client.post(batch, json={"ids": ids[:1]}).get_json()["volumes"]
+        chars = len(one[ids[0]]["volume_b64"])
+        monkeypatch.setattr(volume_slice_viewer, "VOLUME_REPLY_CHARS", 2 * chars)
+        replies, asked = [], ids
+        while asked:
+            reply = flask_client.post(batch, json={"ids": asked}).get_json()
+            replies.append(sorted(reply["volumes"]))
+            asked = asked[reply["next"] :] if "next" in reply else []
+
+        assert replies == [sorted(ids[:2]), sorted(ids[2:4]), ids[4:]]
+
     @pytest.mark.parametrize(
         "path, payload",
         [
@@ -1104,7 +1455,7 @@ class TestCatalogMarkers:
         self, dashboard_experiment
     ):
         catalog = discover_analyze_volume_catalog(dashboard_experiment)
-        markers = discover_analyze_volume_markers(dashboard_experiment, catalog)
+        markers = discover_analyze_volume_markers(dashboard_experiment)
         kmeans = [m for m in markers if m["kind"] == "kmeans"]
         pcs = [m for m in markers if m["kind"] == "pc"]
         assert len(markers) == len(catalog) and kmeans and pcs
@@ -1276,3 +1627,25 @@ class TestReconstructionWindow:
         )
         expected = spherical_window_mask_3d(D=16, in_rad=0.85, out_rad=0.99)
         np.testing.assert_allclose(windowed, expected)
+
+
+class TestVolumesOfAReply:
+    """Table: what a volume adds to a reply, and how long a reply can grow."""
+
+    @pytest.mark.parametrize("box", [64, 96, 128, 160])
+    def test_a_volume_is_counted_at_the_size_it_is_sent_at(self, tmp_path, box):
+        """Volumes over 128 px are sent averaged down to 128. A reply of the most
+        volumes of any box stays far below the longest string V8 makes, 2**29 - 24
+        characters, into which a page reads the reply.
+        """
+        from cryodrgn.dashboard import volume_slice_viewer
+        from cryodrgn.mrcfile import write_mrc
+
+        vol = np.random.default_rng(box).random((box, box, box), dtype=np.float32)
+        write_mrc(str(tmp_path / "vol.mrc"), vol)
+        counted = volume_slice_viewer.sent_volume_chars(str(tmp_path / "vol.mrc"))
+        most = volume_slice_viewer.VOLUME_REPLY_CHARS // counted * counted
+        assert (counted, max(counted, most) < (2**29 - 24) // 4) == (
+            len(vtk_transfer_volume_payload(vol)["volume_b64"]),
+            True,
+        )

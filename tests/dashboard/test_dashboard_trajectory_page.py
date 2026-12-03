@@ -82,7 +82,7 @@ def as_shown(dashboard_experiment):
     paths = {entry["id"]: entry["path"] for entry in catalog}
     centres = {
         int(marker["plot_row"]): catalog_identity(paths[marker["vol_id"]])
-        for marker in discover_analyze_volume_markers(dashboard_experiment, catalog)
+        for marker in discover_analyze_volume_markers(dashboard_experiment)
         if marker["kind"] == "kmeans"
     }
     return lambda rows: [centres.get(row, row) for row in rows]
@@ -695,6 +695,26 @@ class TestTrajectoryCreatorJourneys:
         assert traj.comes_to(
             "s.list_ids.length === s.path_points && s.path_points === s.ticks"
         ), traj.state("list_ids", "path_points", "ticks")
+
+    @pytest.mark.parametrize("tab", ["waypoint", "direct"])
+    def test_a_particle_double_clicked_on_a_zoomed_plot_is_added_and_the_zoom_stays(
+        self, traj, dashboard_experiment, tab
+    ):
+        """A double click on a particle puts a point of the path at it. Plotly's own
+        double click, which took the plot back to its whole view as well, is off.
+        """
+        traj.choose_tab(tab)
+        traj.zoom_in()
+        zoomed = traj.plot_view()
+        before = traj.state("path_points")["path_points"]
+        row = traj.double_click_with_the_pointer()
+        # The direct tab keeps the points of its path to three decimals.
+        gaps = traj.path_xy() - dashboard_experiment.plot_df[["PC1", "PC2"]].values[row]
+        assert {
+            "points added": traj.state("path_points")["path_points"] - before,
+            "one at the particle": bool(np.abs(gaps).max(axis=1).min() < 1e-3),
+            "view": traj.plot_view(),
+        } == {"points added": 1, "one at the particle": True, "view": zoomed}
 
     @pytest.mark.parametrize(
         "kept, add",

@@ -11,13 +11,20 @@ as in ``test_dashboard_volumes.py``, where the same pages are driven by a user.
 
 import base64
 import io
+import json
 import os
+import queue
+import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from contextlib import ExitStack, nullcontext
+import urllib.request
+from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from itertools import combinations
 from dataclasses import replace
 from types import SimpleNamespace
@@ -25,25 +32,28 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from cryodrgn.dashboard import chimerax_animation, particle_explorer
+from cryodrgn.dashboard import chimerax_animation, decode_workers, particle_explorer
 from cryodrgn.dashboard.app import create_app
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
-from cryodrgn.mrcfile import parse_mrc
+from cryodrgn.mrcfile import parse_mrc, write_mrc
 from tests.dashboard.conftest import DASHBOARD_ANALYZE_EPOCH
 from tests.dashboard.stand_ins import (
-    RENDER_ENDS_DECODE_WORKERS,
+    HOLD_DECODES,
+    MARK_DECODES,
     THREAD_VARIABLES,
     FakeChimeraX,
-    _stop_joblib_workers,
     catalog_identity,
+    decode_marks,
+    fails_while,
     fake_chimerax,
-    joblib_worker_pids,
     read_render,
     read_render_frames,
     read_stand_in_volume,
     stand_in_gpu,
+    stand_in_xvfb,
     write_fake_chimerax,
+    writes_no_volume,
 )
 from tests.dashboard.volumes_support import (
     ANALYZE,
@@ -51,6 +61,7 @@ from tests.dashboard.volumes_support import (
     Brake,
     CATALOG,
     EXPLORER,
+    JobClock,
     SKETCH_VOLUMES,
     TRAJECTORY,
     after_turns,
@@ -70,12 +81,6 @@ from tests.dashboard.volumes_support import (
     unreadable,
 )
 
-
-# A known defect: one request's failed decode share stops another's.
-ONE_FAILED_SHARE_STOPS_THE_OTHERS = (
-    "a share of one decode that fails makes joblib stop the workers that every request "
-    "shares: the shares of another page's decode, under way on them, fail with it"
-)
 
 # A path through four particles, as the trajectory creator's direct tab asks for it.
 PATH = {"x": "PC1", "y": "PC2", "mode": "direct", "n_points": 0}
@@ -201,6 +206,25 @@ def read_until(read, wanted, request: threading.Thread, seconds: float = 20.0):
         assert request.is_alive() and time.monotonic() < deadline, value
 
 
+def soon(probe, seconds: float = 60.0):
+    """What ``probe()`` says once it holds, or after ``seconds``: it is asked every
+    50 ms, for what another process does.
+    """
+    deadline = time.monotonic() + seconds
+    pause = threading.Event()
+    while True:
+        value = probe()
+
+        if value or time.monotonic() > deadline:
+            return value
+
+        pause.wait(0.05)
+
+
+# Why a test runs on Linux only.
+LINUX_ONLY = "the signal a process is sent as its parent ends is Linux's"
+
+
 # ---------------------------------------------------------------------------
 # Server replies: what the pages ask the server for, and what cannot be seen in a page
 # ---------------------------------------------------------------------------
@@ -255,12 +279,13 @@ class TestExplorerVolumeRequests:
         stills = images_of(made)
         assert shown(stills) == rows == made["rows"]
         assert latents(stills) == pytest.approx(np.asarray(run.z)[rows], abs=1e-5)
-        # As ChimeraX is asked to draw: its default blue at two sigma, soft light, small
-        # specks removed; 500 pixels square, cropped to the drawing.
+        # As ChimeraX is asked to draw: its default blue at two sigma, soft light,
+        # specks of up to 3 A removed (``TestSpecksHidden``); 500 pixels square,
+        # cropped to the drawing.
         looks = {
             (i["color"], str(i["level"]), i["dust"], i["soft_light"]) for i in stills
         }
-        assert looks == {("#6495ed", "{'sd': 2.0}", True, True)}
+        assert looks == {("#6495ed", "{'sd': 2.0}", 3.0, True)}
         assert {
             (*i["pixels"], i["box"][0] < 0.08 < 0.92 < i["box"][2]) for i in stills
         } == {(500, 500, True)}
@@ -350,10 +375,11 @@ class TestExplorerVolumeRequests:
     def test_a_decode_that_leaves_no_volume_is_an_error_and_leaves_no_folder(
         self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
     ):
-        from cryodrgn import analysis
         from cryodrgn.dashboard.tempdirs import session_root
 
-        monkeypatch.setattr(analysis, "gen_volumes", lambda *_a, **_k: None)
+        monkeypatch.setattr(
+            particle_explorer, "_decode_z_values_worker", writes_no_volume
+        )
         before = sorted(os.listdir(session_root()))
         status, reply = post(client, EXPLORER, rows=[3, 7], mode="static")
         assert status == 500
@@ -511,6 +537,74 @@ class TestDecodedPathRequests:
         assert shown(images_of(answer["reply"])) == PATH_ROWS
         assert (read("partial")["ok"], read("decode_progress")["ok"]) == (False, False)
 
+    @pytest.mark.parametrize(
+        "how", ["decoded and drawn at once", "decoded, then drawn", "drawn again"]
+    )
+    def test_the_progress_of_a_drawing_counts_the_cpus_it_draws_on(
+        self, client, stand_ins, monkeypatch: pytest.MonkeyPatch, how
+    ):
+        """Four volumes asked for on sixteen CPUs are drawn four at once: so the
+        progress says, asked for while the first is drawn (held).
+        """
+        at_once = "1" if how == "decoded and drawn at once" else "0"
+        monkeypatch.setenv("CRYODRGN_DASHBOARD_VOLUME_PIPELINE", at_once)
+        token = self.decode(client)["volume_cache_id"] if how == "drawn again" else None
+        answer: dict = {}
+
+        def draw() -> None:
+            body = dict(chimerax_cpus=16, decode_job_id="cpus")
+            with client.application.test_client() as other:
+                if token:
+                    answer["reply"] = self.again(other, token, **body)
+                else:
+                    answer["reply"] = (200, self.decode(other, **body))
+
+        with stand_ins.chimerax.holding() as held:
+            request = threading.Thread(target=draw)
+            request.start()
+            read_until(held.held, bool, request)
+            progress = client.get("/api/trajectory_volumes_decode_progress?job_id=cpus")
+            held.release()
+            request.join(60)
+
+        assert (answer["reply"][0], progress.get_json()["n_cpus"]) == (200, 4)
+
+    def test_a_decode_that_runs_for_minutes_reports_its_progress_all_along(
+        self, client, stand_ins, monkeypatch
+    ):
+        """Eleven minutes into a decode for the viewers of which no volume is done yet:
+        the progress says so. (The server forgot a job ten minutes after it began.)
+        """
+        clock = JobClock(monkeypatch)
+        brake = stand_ins.gpu.hold = Brake()
+        answer: dict = {}
+        job = GENERATE["decode_job_id"]
+        polled = f"/api/trajectory_volumes_decode_progress?job_id={job}"
+
+        def decode() -> None:
+            with client.application.test_client() as other:
+                answer["status"] = post(other, TRAJECTORY, **GENERATE)[0]
+
+        request = threading.Thread(target=decode)
+        request.start()
+        try:
+            read_until(
+                lambda: client.get(polled).get_json(), lambda s: s["ok"], request
+            )
+            clock.ahead = 11 * 60.0
+            later = client.get(polled).get_json()
+        finally:
+            brake.let_through(100)
+            request.join(60)
+            stand_ins.gpu.hold = None
+        assert (later, answer) == (
+            {
+                **dict(ok=True, phase="decode", total=7, done=0, percent=0.0),
+                **dict(workers=1, n_gpus=1, rerender=False),
+            },
+            {"status": 200},
+        )
+
     def test_another_view_level_or_colour_is_drawn_from_the_decoded_files(self, client):
         token = self.decode(client)["volume_cache_id"]
         files = particle_explorer._mrc_cache.entries[token]["vol_files"]
@@ -612,6 +706,27 @@ class TestDecodedPathRequests:
         )
         assert stand_ins.chimerax.launches() == []
 
+    def test_volumes_decoded_together_are_drawn_in_the_paths_order(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The volumes that one look at a decode's folder finds are taken in the order
+        of the path, whatever order the file system lists them in (GPFS lists them in
+        no order of their names).
+        """
+        for i in (1, 2, 3, 10):
+            (tmp_path / f"vol_{i:03d}.mrc").write_bytes(b"")
+        listed = os.scandir
+
+        @contextmanager
+        def backwards(path):
+            with listed(path) as entries:
+                yield iter(sorted(entries, key=lambda e: e.name, reverse=True))
+
+        monkeypatch.setattr(particle_explorer.os, "scandir", backwards)
+        found = particle_explorer._scan_decoded_mrc_paths(str(tmp_path))
+
+        assert list(found) == [0, 1, 2, 9]  # the indices from 0, as the slots
+
 
 # The points of a path decoded for the viewers, as the trajectory creator's Generate
 # asks for them, and the explorer's grid of three particles, as the explorer asks.
@@ -651,9 +766,9 @@ def two_stand_in_gpus(run_folder):
 
 class TestDecodesSharedOutBetweenGpus:
     """On a machine with two GPUs or more the server shares a decode of several volumes
-    out between joblib's worker processes, one share a GPU: what it sends them has to
-    be picklable, and each share has to come back in its place. Two stand-in GPUs
-    decode here.
+    out between its decode workers, one share a GPU: what it sends them has to be
+    picklable, and each share has to come back in its place. Two stand-in GPUs decode
+    here.
     """
 
     @pytest.mark.parametrize("asked", list(SHARED_OUT))
@@ -682,20 +797,20 @@ class TestDecodesSharedOutBetweenGpus:
         if "images" in reply:  # what ChimeraX drew, slot by slot
             assert latents(images_of(reply)) == pytest.approx(points, abs=1e-5)
 
-    @pytest.mark.xfail(strict=True, reason=RENDER_ENDS_DECODE_WORKERS)
     def test_a_render_between_two_decodes_keeps_the_decode_workers(
         self, two_stand_in_gpus, monkeypatch: pytest.MonkeyPatch
     ):
         """A path decoded for the viewers, drawn again on four CPUs, then decoded
-        reversed: the second decode is given the workers of the first.
+        reversed: the second decode is given the workers of the first. The drawing is
+        done by processes of its own.
         """
         for variable in THREAD_VARIABLES:
             monkeypatch.delenv(variable, raising=False)
-        _stop_joblib_workers()
+        decode_workers.stop()
         again = dict(GENERATE, anchor_indices=PATH_ROWS[::-1], decode_job_id="again")
         with create_app(workdir=two_stand_in_gpus.run).test_client() as flask_client:
             first = ask(flask_client, TRAJECTORY, **GENERATE)
-            before = joblib_worker_pids()
+            before = decode_workers.pids()
             ask(
                 flask_client,
                 TRAJECTORY,
@@ -705,10 +820,9 @@ class TestDecodesSharedOutBetweenGpus:
                 chimerax_cpus=4,
             )
             ask(flask_client, TRAJECTORY, **again)
-            after = joblib_worker_pids()
+            after = decode_workers.pids()
         assert len(before) == 2 and after == before
 
-    @pytest.mark.xfail(strict=True, reason=ONE_FAILED_SHARE_STOPS_THE_OTHERS)
     def test_a_failed_share_of_one_decode_leaves_another_decode_alone(
         self, two_stand_in_gpus, run_folder, dashboard_workdir, tmp_path
     ):
@@ -730,7 +844,6 @@ class TestDecodesSharedOutBetweenGpus:
                 body = dict(GENERATE, decode_job_id=name)
                 replies[name] = post(flask_client, TRAJECTORY, **body)[0]
 
-        _stop_joblib_workers()
         held = threading.Thread(target=decode, args=("first", first))
         held.start()
         try:
@@ -738,13 +851,13 @@ class TestDecodesSharedOutBetweenGpus:
             while time.monotonic() < ends and (
                 not any(n.startswith("held_") for n in os.listdir(first))
             ):
-                time.sleep(0.05)
+                held.join(0.05)  # which would mean that it is never held
             decode("second", second)
+            answered = dict(replies)  # while the first's second share is held
         finally:
             os.remove(os.path.join(first, HOLD_DECODES))
             held.join(60)
-            _stop_joblib_workers()
-        assert replies == {"second": 500, "first": 200}
+        assert answered == {"second": 500} and replies == {"second": 500, "first": 200}
 
 
 @pytest.fixture(scope="module")
@@ -771,9 +884,8 @@ def drgnai_run_folder(dashboard_workdir, run, tmp_path_factory) -> str:
 class TestADrgnaiRunOnTwoGpus:
     """The dashboard decodes a ``cryodrgn abinit`` (DRGN-AI) run with its own code, not
     with ``eval_vol``: here ``stand_in_gpu`` only says how many GPUs there are, and the
-    decode runs for real, on the CPU. On two GPUs the path is shared out between
-    joblib's worker processes, and its volumes are those decoded on one GPU, each in
-    its place.
+    decode runs for real, on the CPU. On two GPUs the path is shared out between two
+    decode workers, and its volumes are those decoded on one GPU, each in its place.
     """
 
     def test_a_path_decoded_on_two_gpus_is_the_path_decoded_on_one(
@@ -782,11 +894,11 @@ class TestADrgnaiRunOnTwoGpus:
         import torch
 
         folder = drgnai_run_folder
-        # No GPU here, nor in joblib's worker processes, which are started anew.
+        # No GPU here, nor in the decode workers, which are started anew.
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
         decoded = {}
-        _stop_joblib_workers()
+        decode_workers.stop()
         try:
             for gpus in (1, 2):
                 with stand_in_gpu(folder, gpus=gpus):
@@ -796,7 +908,7 @@ class TestADrgnaiRunOnTwoGpus:
                 volumes = [parse_mrc(path)[0] for path in kept["vol_files"]]
                 decoded[gpus] = np.stack([np.asarray(v) for v in volumes])
         finally:
-            _stop_joblib_workers()
+            decode_workers.stop()
 
         np.testing.assert_allclose(decoded[2], decoded[1], rtol=1e-5, atol=1e-6)
         # No two points share a volume, so one in another's place would show.
@@ -832,6 +944,15 @@ ANALYZED_WITH = {
         "low_pass": 9.0,
         "crop": 20,
     },
+}
+
+
+# What analyze may have made a run's volumes with, for the command that restores its PC1
+# volumes: options that the volumes' headers show, and options only their values show.
+RESTORED = {
+    "a pixel size, numbered from 0": {"Apix": 2.5, "vol_start_index": 0},
+    "a smaller box, cropped": {"downsample": 24, "crop": 16},
+    "all of them": ANALYZED_WITH["all of them"],
 }
 
 
@@ -956,6 +1077,21 @@ class TestDecodesFollowAnalyze:
     run for real, on the CPU, of small runs.
     """
 
+    def test_a_volume_of_analyzes_that_is_gone_is_passed_over(self, tmp_path):
+        """The first volume of a k-means folder is a link to a file that is gone: the
+        options are read off the second, at its own point.
+        """
+        from cryodrgn.dashboard.analyze_volume_options import analyze_volume_probe
+
+        kmeans = tmp_path / "analyze.0" / "kmeans2"
+        kmeans.mkdir(parents=True)
+        np.savetxt(kmeans / "z_values.txt", [[0.0, 1.0], [2.0, 3.0]])
+        (kmeans / "vol_000.mrc").symlink_to(tmp_path / "gone.mrc")
+        write_mrc(str(kmeans / "vol_001.mrc"), np.zeros((4, 4, 4), np.float32))
+        path, z = analyze_volume_probe(str(kmeans.parent), first=(str(kmeans),))
+
+        assert (os.path.basename(path), z.tolist()) == ("vol_001.mrc", [2.0, 3.0])
+
     @pytest.mark.parametrize("given", list(ANALYZED_WITH))
     def test_the_options_analyze_was_given_are_found_and_followed(
         self, dashboard_workdir, tmp_path, given
@@ -1049,6 +1185,150 @@ class TestDecodesFollowAnalyze:
             False: VolumeOptions(apix=1.0),
         }
 
+    def test_the_decode_of_analyzes_point_leaves_no_folder_behind(
+        self, dashboard_workdir, tmp_path
+    ):
+        """It runs in the first GPU's decode worker, which may be stopped at any moment
+        (``SIGKILL``), with none of its own exit hooks: it writes in a folder of the
+        server's, which the server removes.
+        """
+        from cryodrgn.dashboard.analyze_volume_options import VolumeOptions
+
+        run = small_classic_run(dashboard_workdir, tmp_path / "run")
+        exp, _ = analyzed(run, str(tmp_path / "analyze.0"))
+        decode_workers.stop()
+        found = particle_explorer.volume_options_of(exp, run)
+        worker = decode_workers.pids()[0]
+        decode_workers.stop()
+        left = [
+            name
+            for name in os.listdir(tempfile.gettempdir())
+            if name.startswith("cryodrgn_dashboard_") and f"_{worker}_" in name
+        ]
+
+        assert (found, left) == (VolumeOptions(apix=CTF_APIX), [])
+
+    @pytest.mark.parametrize(
+        "decoded", [False, True], ids=["no decode yet", "after a decode"]
+    )
+    @pytest.mark.parametrize("given", list(RESTORED))
+    def test_the_command_that_restores_pc1_volumes_remakes_analyzes(
+        self,
+        dashboard_workdir,
+        tmp_path,
+        monkeypatch: pytest.MonkeyPatch,
+        given,
+        decoded,
+    ):
+        """The trajectory creator's catalog offers it when the PC1 volumes are gone. It
+        carries the options decodes follow: those a decode has worked out, else those
+        analyze's headers show. The volumes it makes are analyze's, in their headers
+        always, in their values unless analyze flipped, inverted or filtered them and
+        no decode has said so yet.
+        """
+        import argparse
+        import shlex
+
+        from cryodrgn import analysis
+        from cryodrgn.commands import eval_vol
+        from cryodrgn.dashboard.volume_slice_viewer import analyze_pc1_volume_status
+
+        options = {"Apix": CTF_APIX, **RESTORED[given]}
+        run = small_classic_run(dashboard_workdir, tmp_path / "run")
+        analyze_dir = os.path.join(run.workdir, f"analyze.{SMALL_EPOCH}")
+        made, _ = analyzed(run, analyze_dir, **options)
+        pc1, gone = os.path.join(analyze_dir, "pc1"), str(tmp_path / "gone")
+        os.makedirs(pc1)
+        points = np.random.default_rng(5).normal(size=(3, run.zdim))
+        np.savetxt(os.path.join(pc1, "z_values.txt"), points)
+        weights = os.path.join(run.workdir, f"weights.{SMALL_EPOCH}.pkl")
+        config = os.path.join(run.workdir, "config.yaml")
+        zfile = os.path.join(pc1, "z_values.txt")
+        analysis.gen_volumes(weights, config, zfile, pc1, **options)
+        shutil.copytree(pc1, gone, ignore=shutil.ignore_patterns("*.txt"))
+        for name in os.listdir(gone):
+            os.remove(os.path.join(pc1, name))
+        exp = SimpleNamespace(
+            workdir=run.workdir,
+            epoch=SMALL_EPOCH,
+            analyze_dir=analyze_dir,
+            kmeans_dir=made.kmeans_dir,
+            z=np.zeros((1, run.zdim)),
+            train_configs=run.train_configs,
+        )
+
+        if decoded:
+            particle_explorer.volume_options_of(exp, run)
+
+        command = analyze_pc1_volume_status(exp)["restore_command"]
+        folder, _, restore = command.partition(" && ")
+        monkeypatch.chdir(shlex.split(folder)[1])
+        parser = argparse.ArgumentParser()
+        eval_vol.add_args(parser)
+        eval_vol.main(parser.parse_args(shlex.split(restore)[2:]))
+        names = sorted(os.listdir(gone))
+        remade = sorted(name for name in os.listdir(pc1) if name.endswith(".mrc"))
+        pairs = [
+            (parse_mrc(os.path.join(pc1, name)), parse_mrc(os.path.join(gone, name)))
+            for name in names
+            if name in remade
+        ]
+
+        def header(read) -> tuple:
+            return read[1].apix, read[1].fields["nx"], read[1].origin
+
+        def values(read, other) -> bool:
+            scale = float(np.abs(other[0]).max())
+
+            return read[0].shape == other[0].shape and np.allclose(
+                read[0], other[0], rtol=1e-5, atol=1e-5 * scale
+            )
+
+        assert {
+            "files": remade,
+            "headers": [header(a) == header(b) for a, b in pairs],
+            "values": [values(a, b) for a, b in pairs],
+        } == {
+            "files": names,
+            "headers": [True] * 3,
+            "values": [decoded or given != "all of them"] * 3,
+        }
+
+    def test_the_command_reads_the_ctf_parameters_until_the_options_are_known(
+        self, dashboard_workdir, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Every volume of analyze's deleted, the PC1 traversal kept: the command each
+        catalog request offers carries analyze's defaults, read off the CTF parameters
+        until a decode has worked them out, and not after.
+        """
+        from cryodrgn import utils
+        from cryodrgn.dashboard.volume_slice_viewer import analyze_pc1_volume_status
+
+        run = small_classic_run(dashboard_workdir, tmp_path / "run")
+        analyze_dir = os.path.join(run.workdir, f"analyze.{SMALL_EPOCH}")
+        made, points = analyzed(run, analyze_dir, skip_vol=True)
+        os.makedirs(os.path.join(analyze_dir, "pc1"))
+        np.savetxt(os.path.join(analyze_dir, "pc1", "z_values.txt"), points)
+        exp = SimpleNamespace(
+            workdir=run.workdir,
+            epoch=SMALL_EPOCH,
+            analyze_dir=analyze_dir,
+            kmeans_dir=made.kmeans_dir,
+            z=np.zeros((1, run.zdim)),
+            train_configs=run.train_configs,
+        )
+        read, load_pkl = [], utils.load_pkl
+        monkeypatch.setattr(utils, "load_pkl", lambda f: read.append(f) or load_pkl(f))
+        offered = [analyze_pc1_volume_status(exp)["restore_command"]]
+        particle_explorer.volume_options_of(exp, run)  # as the first decode does
+        offered += [analyze_pc1_volume_status(exp)["restore_command"] for _ in range(2)]
+
+        assert offered[0].endswith(f" --Apix {CTF_APIX}")
+        assert (offered, read) == (
+            [offered[0]] * 3,
+            [run.train_configs["dataset_args"]["ctf"]] * 2,
+        )
+
     def test_a_volume_its_point_does_not_decode_to_gives_only_what_its_header_holds(
         self, dashboard_workdir, tmp_path, caplog
     ):
@@ -1069,24 +1349,19 @@ class TestDecodesFollowAnalyze:
         assert "does not reproduce it" in caplog.text
 
     def test_a_decode_whose_options_cannot_be_worked_out_fails_until_they_can(
-        self, run_folder, run, monkeypatch: pytest.MonkeyPatch
+        self, run_folder, run, monkeypatch: pytest.MonkeyPatch, tmp_path
     ):
         """The decode of analyze's point fails (the GPU is out of memory, say): the
         decode that asked fails too, saying why, rather than decode otherwise than
         analyze did. The next decode works the options out again.
         """
         monkeypatch.setattr(particle_explorer, "_OPTIONS_OF_RUNS", {})
-        failures = ["CUDA out of memory"]
+        marker = tmp_path / "fails once"
+        marker.touch()
         one = dict(GRID, rows=[3])
         with stand_in_gpu(run_folder) as gpu, fake_chimerax(gpu.zdim):
             probe = particle_explorer._decode_raw_volume  # the stand-in GPU's
-
-            def failing_once(*args, **kwargs):
-                if failures:
-                    raise RuntimeError(failures.pop())
-
-                return probe(*args, **kwargs)
-
+            failing_once = partial(fails_while, str(marker), probe)
             with pytest.MonkeyPatch.context() as mp:
                 mp.setattr(particle_explorer, "_decode_raw_volume", failing_once)
                 with create_app(workdir=run_folder).test_client() as flask_client:
@@ -1690,6 +1965,9 @@ class TestStartingChimerax:
         assert self.starts(machine.chimerax) == [(start, 0)]
 
     def test_without_xvfb_on_a_machine_with_no_display_the_user_is_told(self, machine):
+        """What helps is named: Xvfb, or ``--offscreen``. A display of the user's is
+        not, as ChimeraX never draws on one.
+        """
         machine.env.undo()
         machine.env.delenv("CRYODRGN_CHIMERAX_XVFB")
         machine.env.setenv("DISPLAY", "")
@@ -1697,6 +1975,8 @@ class TestStartingChimerax:
         status, reply = post(machine.client, CATALOG, ids=["kmeans:0"])
         assert (status, reply["need_chimerax"]) == (503, True)
         assert "Xvfb was not found on PATH" in reply["error"]
+        assert "CRYODRGN_CHIMERAX_XVFB=0" in reply["error"]
+        assert "DISPLAY" not in reply["error"]
         assert self.starts(machine.chimerax) == []
 
     @pytest.mark.parametrize("place", REQUESTS)
@@ -1720,8 +2000,9 @@ class TestStartingChimerax:
         self, run_folder, tmp_path, gpus, asked, drawn
     ):
         """A dashboard started without ``CHIMERAX_PATH`` takes the path from the user.
-        On two GPUs the explorer's grid is decoded in joblib's worker processes before
-        it is refused; once the path is named, two of its three images are drawn there.
+        On two GPUs the explorer's grid is decoded in the decode workers before it is
+        refused; once the path is named, two of its three images are drawn in the render
+        processes.
         """
         url, body = asked
         with stand_in_gpu(run_folder, gpus=gpus) as gpu, fake_chimerax(
@@ -1763,6 +2044,100 @@ class TestStartingChimerax:
         assert [len(fake.launches()) for fake in named] == [3, 3]
 
 
+class TestVirtualDisplays:
+    """Without ``--offscreen`` ChimeraX draws in a window on a virtual display: each
+    process that draws starts an Xvfb of its own (here the stand-in of
+    ``stand_in_xvfb``), which chooses a free display itself and ends with that process.
+    """
+
+    @staticmethod
+    def drawing(flask_client) -> list:
+        """Two catalog volumes on two CPUs, in two render processes: the images."""
+        body = dict(ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
+
+        return images_of(ask(flask_client, CATALOG, **body))
+
+    def test_render_processes_starting_at_once_each_draw_on_a_display_of_their_own(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Their two servers take their displays at the same moment."""
+        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
+        with stand_in_xvfb(str(tmp_path), together=2) as xvfb:
+            images = self.drawing(client)
+            launches = stand_ins.chimerax.launches()
+
+        servers = xvfb.ready().values()
+        served = {(f":{s['display']}", s["ppid"]) for s in servers}
+        drawn = [(c["display"], c["ppid"]) for c in launches]
+        assert {
+            "images": len(images),
+            "displays taken": xvfb.refused(),
+            "chosen by the server": {s["displayfd"] for s in servers},
+            "served by the drawing process's own": [where in served for where in drawn],
+            "processes, displays": (
+                len({p for _, p in drawn}),
+                len({d for d, _ in drawn}),
+            ),
+        } == {
+            "images": 2,
+            "displays taken": [],
+            "chosen by the server": {True},
+            "served by the drawing process's own": [True, True],
+            "processes, displays": (2, 2),
+        }
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason=LINUX_ONLY)
+    def test_a_killed_render_process_takes_its_virtual_display_with_it(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The kernel tells its server to end (SIGTERM), which then removes its socket.
+        The next drawing starts render processes anew.
+        """
+        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
+        with stand_in_xvfb(str(tmp_path)) as xvfb:
+            self.drawing(client)
+            processes = {c["ppid"] for c in stand_ins.chimerax.launches()}
+            server, process, display = next(
+                (pid, s["ppid"], s["display"])
+                for pid, s in xvfb.ready().items()
+                if s["ppid"] in processes
+            )
+            os.kill(process, signal.SIGKILL)
+            ended = xvfb.ends_within(server, 10.0)
+            socket = os.path.exists(os.path.join(xvfb.root, "sockets", f"X{display}"))
+            again = self.drawing(client)
+
+        assert {
+            "its server ended": ended,
+            "by": xvfb.ended().get(server),
+            "its socket left": socket,
+            "drawn again": len(again),
+        } == {
+            "its server ended": True,
+            "by": signal.SIGTERM,
+            "its socket left": False,
+            "drawn again": 2,
+        }
+
+    def test_an_xvfb_that_cannot_choose_a_display_is_named_in_the_reply(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An Xvfb older than X.Org 1.13 (2012): the page asks for ChimeraX (HTTP 503),
+        as when there is no Xvfb, and the error says what to do: a newer Xvfb, or
+        ``--offscreen``, not a display of the user's, which ChimeraX never draws on.
+        """
+        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
+        with stand_in_xvfb(str(tmp_path), displayfd=False) as xvfb:
+            status, reply = post(client, CATALOG, ids=["kmeans:0"])
+
+        named = "cannot choose a display of its own (-displayfd, an option of X.Org's"
+        assert (status, reply.get("need_chimerax")) == (503, True)
+        assert named in reply["error"] and "install a newer Xvfb" in reply["error"]
+        assert "CRYODRGN_CHIMERAX_XVFB=0" in reply["error"]
+        assert "DISPLAY" not in reply["error"]
+        assert (stand_ins.chimerax.launches(), xvfb.ready()) == ([], {})
+
+
 def animations_with_a_bad_file(mode: str):
     def request(flask_client, run_folder):
         with unreadable(sketch_volume(run_folder, 2)):
@@ -1802,9 +2177,10 @@ def redraw_after_a_decoded_file_went(gone: int):
 
 
 # What fails, what ChimeraX says about it, and how often ChimeraX is started in all: a
-# failure on the second of three volumes must not start a third. The catalog volumes and
-# the decoded files are drawn with no level: a first file that cannot be read is left to
-# ChimeraX, whose words are clearer than those of the server's own reader.
+# failure on the second of three volumes must not start a third, nor, of a path
+# decoded and drawn at once, of four. The catalog volumes and the decoded files are
+# drawn with no level: a first file that cannot be read is left to ChimeraX, whose
+# words are clearer than those of the server's own reader.
 FAILURES = {
     "landscape cycle": (animations_with_a_bad_file("cycle"), "MRC file is trunc", 2),
     "rotating grid": (animations_with_a_bad_file("rotate_each"), "MRC file is tr", 1),
@@ -1818,7 +2194,7 @@ FAILURES = {
         "MRC file is truncated.",
         1,
     ),
-    "decoded path": (path_with_a_bad_colour, "Invalid color name or specifier", 4),
+    "decoded path": (path_with_a_bad_colour, "Invalid color name or specifier", 2),
     "decoded file gone": (redraw_after_a_decoded_file_went(1), "No such file/path", 6),
     "first decoded file gone": (
         redraw_after_a_decoded_file_went(0),
@@ -1854,12 +2230,54 @@ def hung(stand_ins) -> list:
     return [c for c in stand_ins.chimerax.launches() if c["hung"]]
 
 
+class ChimeraxSlots:
+    """ChimeraX's slots in the server's process (``_CHIMERAX_SLOT_SEM``), as many as
+    ``slots``, which count the renders that wait for one. A render that took its slot
+    at once and fails in it hands the slot to one that waits, and goes on only once
+    that one has left the slot again: whether that one starts ChimeraX depends only on
+    what the failing render did before it gave the slot back.
+    """
+
+    def __init__(self, slots: int) -> None:
+        self._free = threading.Semaphore(slots)
+        self._lock = threading.Condition()
+        self._waited = threading.local()
+        self._left_after_waiting = 0
+        self.waiting = 0
+
+    def __enter__(self) -> None:
+        with self._lock:
+            self.waiting += 1
+
+        self._waited.value = not self._free.acquire(blocking=False)
+
+        if self._waited.value:
+            self._free.acquire()
+
+        with self._lock:
+            self.waiting -= 1
+
+    def __exit__(self, failed, *exc) -> None:
+        with self._lock:
+            hands_over = failed is not None and not self._waited.value
+            hands_over = hands_over and self.waiting > 0
+            seen = self._left_after_waiting
+
+        self._free.release()
+
+        with self._lock:
+            if self._waited.value:
+                self._left_after_waiting += 1
+                self._lock.notify_all()
+            elif hands_over:
+                self._lock.wait_for(lambda: self._left_after_waiting > seen, 60)
+
+
 # A dashboard of a few lines that waits for ChimeraX ``wait``s way, stopped by Ctrl-C.
 CTRL_C_SCRIPT = """
 import time
 from concurrent.futures import ThreadPoolExecutor
-from joblib import Parallel, delayed
-from cryodrgn.dashboard.chimerax_animation import run_chimerax_cmds
+from cryodrgn.dashboard.chimerax_animation import render_in_pool, run_chimerax_cmds
 
 
 def draw(_=None):
@@ -1871,7 +2289,7 @@ def draw(_=None):
 CTRL_C_WHILE = {
     "in the server's thread": "draw()",
     "in a thread pool": "ThreadPoolExecutor(1).submit(draw)\ntime.sleep(600)",
-    "in joblib's workers": "Parallel(n_jobs=2)(delayed(draw)(i) for i in range(2))",
+    "in the render processes": "render_in_pool(draw, [(0,), (1,)], n_jobs=2)",
 }
 
 
@@ -1926,12 +2344,12 @@ class TestWhenChimeraxFails:
     def test_ctrl_c_stops_the_chimerax_still_running(self, stand_ins, tmp_path, where):
         """ChimeraX starts in a session of its own, which the terminal's Ctrl-C does not
         reach: a dashboard stopped with Ctrl-C stops the ChimeraX it waits for, whether
-        it waits in the server's thread, in a thread pool, or in joblib's workers.
+        it waits in the server's thread, in a thread pool, or in the render processes.
         """
         script = tmp_path / "dashboard.py"
         script.write_text(CTRL_C_SCRIPT.format(wait=CTRL_C_WHILE[where]))
         package = os.path.dirname(os.path.dirname(chimerax_animation.__file__))
-        starts = 2 if "joblib" in where else 1
+        starts = 2 if "render processes" in where else 1
         stand_ins.chimerax.forget()
         with stand_ins.chimerax.hanging(starts, cap_s=60.0):
             dashboard = subprocess.Popen(
@@ -2021,6 +2439,562 @@ class TestWhenChimeraxFails:
         assert answer["reply"][0] == 500
         assert "Invalid color name or specifier" in answer["reply"][1]["error"]
         assert in_vain == []
+
+    def test_a_failure_on_a_path_drawn_as_it_is_decoded_is_answered_at_once(
+        self, run_folder, tmp_path
+    ):
+        """The first image fails (a colour that is none) while the decode waits after
+        its first volume: the reply comes at once, and the request's folder is removed.
+        The decode, let go, stops at its next volume, which it cannot write, and makes
+        no folder again. (A share on another GPU, under way or not started when its
+        request fails, writes nothing either; a decode that starts once its request's
+        folder is gone does nothing at all: ``test_dashboard_decode_workers.py``,
+        ``test_a_decode_that_starts_after_its_folder_is_gone_does_nothing``.)
+        """
+        from cryodrgn.dashboard.tempdirs import session_root
+
+        run = linked_run(run_folder, str(tmp_path / "run"))
+        open(os.path.join(run, MARK_DECODES), "w").close()
+        url, body = REQUESTS["path"]
+        body = dict(body, view_matrix=None, n_points=0, volume_colors=["none"])
+        before = set(os.listdir(session_root()))
+        answer: dict = {}
+
+        def decode() -> None:
+            with create_app(workdir=run).test_client() as flask_client:
+                answer["reply"] = post(flask_client, url, **body)
+
+        with stand_in_gpu(run) as gpu, fake_chimerax(gpu.zdim) as chimerax:
+            brake = gpu.hold = Brake()
+            request = threading.Thread(target=decode)
+            request.start()
+            try:
+                brake.let_through(1)
+                request.join(60)
+                answered_while_it_waits = not decode_marks(run)["decode_ended"]
+            finally:
+                brake.let_through(100)
+                gpu.hold = None
+
+            starts = len(chimerax.launches())
+            soon(lambda: decode_marks(run)["decode_ended"])
+            marks = decode_marks(run)
+
+        status, reply = answer["reply"]
+        assert {
+            "reply": (status, "Invalid color name or specifier" in reply["error"]),
+            "ChimeraX starts": starts,
+            "answered while the decode waits": answered_while_it_waits,
+            "decodes ended": len(marks["decode_ended"]),
+            "its next volume failed": len(marks["failed_in_a_removed_folder"]),
+            "folders left": set(os.listdir(session_root())) - before,
+        } == {
+            "reply": (500, True),
+            "ChimeraX starts": 1,
+            "answered while the decode waits": True,
+            "decodes ended": 1,
+            "its next volume failed": 1,
+            "folders left": set(),
+        }
+
+    def test_a_failed_paths_folder_goes_even_as_its_decode_writes_its_next_volume(
+        self, run_folder, tmp_path
+    ):
+        """The first image of a path drawn as it decodes fails, and the decode goes on
+        to its next volume while the request's folder is removed: once the folder's
+        files are gone, before the folder itself. The folder goes all the same, and the
+        decode stops at that volume, which it cannot write: it does not fill a folder
+        that volume would keep with the rest of the path.
+        """
+        from cryodrgn.dashboard.tempdirs import session_root
+
+        run = linked_run(run_folder, str(tmp_path / "run"))
+        open(os.path.join(run, MARK_DECODES), "w").close()
+        url, body = REQUESTS["path"]
+        body = dict(body, view_matrix=None, n_points=0, volume_colors=["none"])
+        before = set(os.listdir(session_root()))
+        rmdir = os.rmdir
+        raced: list = []
+        answer: dict = {}
+
+        def removing(path, *args, **kwargs):
+            """Before the request's folder itself goes, its decode writes its next
+            volume (in the folder) or fails to.
+            """
+            name = os.path.basename(path)
+            ours = name.startswith("cryodrgn_trajectory_mrc_") and name not in before
+
+            if ours and not raced:
+                raced.append(name)
+                brake.let_through(1)
+                soon(lambda: os.listdir(path) or decode_marks(run)["decode_ended"])
+
+            return rmdir(path, *args, **kwargs)
+
+        def decode() -> None:
+            with create_app(workdir=run).test_client() as flask_client:
+                answer["reply"] = post(flask_client, url, **body)
+
+        with stand_in_gpu(run) as gpu, fake_chimerax(gpu.zdim):
+            brake = gpu.hold = Brake()
+            request = threading.Thread(target=decode)
+            try:
+                with pytest.MonkeyPatch.context() as mp:
+                    mp.setattr(os, "rmdir", removing)
+                    request.start()
+                    brake.let_through(1)
+                    request.join(60)
+            finally:
+                brake.let_through(100)
+                gpu.hold = None
+
+            soon(lambda: decode_marks(run)["decode_ended"])
+            marks = decode_marks(run)
+
+        status, reply = answer["reply"]
+        assert {
+            "reply": (status, "Invalid color name or specifier" in reply["error"]),
+            "the folder removed as the decode went on": len(raced),
+            "decodes ended": len(marks["decode_ended"]),
+            "its next volume failed": len(marks["failed_in_a_removed_folder"]),
+            "folders left": set(os.listdir(session_root())) - before,
+        } == {
+            "reply": (500, True),
+            "the folder removed as the decode went on": 1,
+            "decodes ended": 1,
+            "its next volume failed": 1,
+            "folders left": set(),
+        }
+
+    def test_after_a_failure_the_renders_that_wait_for_a_chimerax_slot_start_none(
+        self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A path of eight points drawn as it decodes, on eight CPUs, renders in the
+        server's process, where ChimeraX has four slots: four renders hold them, their
+        starts held, and four wait for one. Every colour is refused: the four held fail,
+        each handing its slot straight to one that waits, and the four that waited
+        start no ChimeraX.
+        """
+        slots = ChimeraxSlots(4)
+        monkeypatch.setattr(chimerax_animation, "_CHIMERAX_SLOT_SEM", slots)
+        url, body = REQUESTS["path"]
+        rows = [5, 9, 20, 31, 3, 7, 11, 13]
+        colours = ["nosuchcolour"] * len(rows)
+        body = dict(body, anchor_indices=rows, chimerax_cpus=8, volume_colors=colours)
+        answer: dict = {}
+
+        def draw() -> None:
+            with client.application.test_client() as flask_client:
+                answer["reply"] = post(flask_client, url, **body)
+
+        with stand_ins.chimerax.holding(starts=4) as held:
+            request = threading.Thread(target=draw)
+            request.start()
+            read_until(
+                lambda: (len(held.held()), slots.waiting),
+                lambda seen: seen == (4, 4),
+                request,
+                60,
+            )
+            held.release()
+            request.join(60)
+
+        status, reply = answer["reply"]
+        launches = stand_ins.chimerax.launches()
+        assert {
+            "reply": (status, "Invalid color name or specifier" in reply["error"]),
+            "ChimeraX starts": len(launches),
+            "failed": len([c for c in launches if c["errors"]]),
+        } == {"reply": (500, True), "ChimeraX starts": 4, "failed": 4}
+
+    def test_after_the_decode_fails_the_renders_that_wait_for_a_slot_start_none(
+        self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A path of twelve points drawn as it decodes, on eight CPUs: four renders hold
+        ChimeraX's four slots, their starts held, and four wait for one, when the decode
+        worker dies at the ninth volume. The four that wait start no ChimeraX, and the
+        request fails with the decode.
+        """
+        slots = ChimeraxSlots(4)
+        monkeypatch.setattr(chimerax_animation, "_CHIMERAX_SLOT_SEM", slots)
+        url, body = REQUESTS["path"]
+        rows = [5, 9, 20, 31, 3, 7, 11, 13, 15, 17, 19, 21]
+        body = dict(body, anchor_indices=rows, chimerax_cpus=8)
+        answer: dict = {}
+
+        def draw() -> None:
+            with client.application.test_client() as flask_client:
+                answer["reply"] = post(flask_client, url, **body)
+
+        def decoding() -> bool:
+            named = particle_explorer.PIPELINE_DECODE_THREAD
+
+            return any(thread.name == named for thread in threading.enumerate())
+
+        brake = stand_ins.gpu.hold = Brake()
+        try:
+            with stand_ins.chimerax.holding(starts=4) as held:
+                request = threading.Thread(target=draw)
+                request.start()
+                brake.let_through(8)
+                read_until(
+                    lambda: (len(held.held()), slots.waiting),
+                    lambda seen: seen == (4, 4),
+                    request,
+                    60,
+                )
+                os.kill(decode_workers.pids()[0], signal.SIGKILL)
+                read_until(decoding, lambda alive: not alive, request, 60)
+                held.release()
+                request.join(60)
+        finally:
+            stand_ins.gpu.hold = None
+
+        status, reply = answer["reply"]
+        assert {
+            "reply": (status, "decode worker of GPU 0" in reply["error"]),
+            "ChimeraX starts": len(stand_ins.chimerax.launches()),
+        } == {"reply": (500, True), "ChimeraX starts": 4}
+
+
+# A dashboard of a few lines, in a process of its own: two drawings that wait for each
+# other do so for ever, and the test would with them. Each line on its standard input is
+# a page's drawing of catalog volumes (its name and its request), which it starts in a
+# thread of its own; it prints each reply as it comes: the name, the status and the
+# number of images.
+TWO_PAGES = """
+import json
+import sys
+import threading
+
+from cryodrgn.dashboard.app import create_app
+
+app = create_app(workdir=sys.argv[1])
+
+
+def draw(name, body):
+    with app.test_client() as client:
+        reply = client.post(
+            "/api/volume_viewer/analyze_volumes_chimerax_batch", json=body
+        )
+
+    images = (reply.get_json() or {}).get("images") or []
+    print(json.dumps([name, reply.status_code, len(images)]), flush=True)
+
+
+for line in sys.stdin:
+    threading.Thread(target=draw, args=json.loads(line), daemon=True).start()
+"""
+
+# How it prints a reply.
+REPLY = r'^\["\w+", \d+, \d+\]$'
+
+# The dashboard as ``cryodrgn dashboard`` serves it (``run_server``), on a port it
+# chooses and prints, with the access token it is given.
+SERVER = """
+import sys
+
+from cryodrgn.dashboard.app import run_server
+
+run_server(sys.argv[1], port=0, access_token=sys.argv[2])
+"""
+
+
+def code_under_test() -> dict:
+    """The environment of a Python process that imports the code under test."""
+    package = os.path.dirname(os.path.dirname(chimerax_animation.__file__))
+
+    return dict(os.environ, PYTHONPATH=os.path.dirname(package))
+
+
+def lines_of(process: subprocess.Popen) -> queue.Queue:
+    """What ``process`` prints, line by line, as it comes (``None`` at its end)."""
+    lines: queue.Queue = queue.Queue()
+
+    def read() -> None:
+        for line in process.stdout:
+            lines.put(line.rstrip("\n"))
+
+        lines.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+
+    return lines
+
+
+def next_line(lines: queue.Queue, seconds: float, pattern: str = "") -> str | None:
+    """The next line that matches ``pattern`` within ``seconds``: else ``None``."""
+    ends = time.monotonic() + seconds
+    while True:
+        try:
+            line = lines.get(timeout=max(0.0, ends - time.monotonic()))
+        except queue.Empty:
+            return None
+
+        if line is None or re.search(pattern, line):
+            return line
+
+
+def running(pids) -> list:
+    """Those of ``pids`` that still run (a zombie has ended), as ``ps`` tells."""
+    alive = []
+    for pid in pids:
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+
+        if state and not state.startswith("Z"):
+            alive.append(pid)
+
+    return alive
+
+
+class TestPagesThatDrawAtOnce:
+    """Several pages draw at once, each on as many CPUs as it asks for, while others
+    decode: the drawings share the dashboard's render processes, which no decode uses.
+    """
+
+    def test_a_failed_drawing_leaves_another_pages_decode_alone(
+        self, two_stand_in_gpus, run_folder
+    ):
+        """The first page decodes a path on two GPUs, the share of the second held;
+        meanwhile the second draws two catalog volumes on two CPUs, one unreadable.
+        """
+        hold = os.path.join(run_folder, HOLD_DECODES)
+        held_before = set(os.listdir(run_folder))
+        replies = {}
+
+        def held() -> list:
+            return [n for n in os.listdir(run_folder) if n.startswith("held_")]
+
+        def decode() -> None:
+            with create_app(workdir=run_folder).test_client() as flask_client:
+                replies["decode"] = post(flask_client, TRAJECTORY, **GENERATE)[0]
+
+        with open(hold, "w") as fh:
+            fh.write("1")
+
+        decode_workers.stop()
+        page = threading.Thread(target=decode)
+        page.start()
+        try:
+            read_until(lambda: set(held()) - held_before, bool, page, 60)
+            workers = decode_workers.pids()
+            failing = os.path.join(run_folder, ANALYZE, "pc1", "vol_002.mrc")
+            with unreadable(failing), create_app(workdir=run_folder).test_client() as c:
+                status, reply = post(
+                    c, CATALOG, ids=["pc1:0", "pc1:1"], chimerax_cpus=2
+                )
+                replies["drawing"] = status
+        finally:
+            os.remove(hold)
+            page.join(60)
+            for name in set(held()) - held_before:
+                os.remove(os.path.join(run_folder, name))
+
+        assert {
+            "replies": replies,
+            "ChimeraX's words": "MRC file is truncated" in reply["error"],
+            "decode workers kept": (len(workers), decode_workers.pids() == workers),
+        } == {
+            "replies": {"drawing": 500, "decode": 200},
+            "ChimeraX's words": True,
+            "decode workers kept": (2, True),
+        }
+
+    def test_a_failed_drawing_leaves_another_pages_drawing_alone(
+        self, client, stand_ins, run_folder
+    ):
+        """The first page draws four catalog volumes on two CPUs, its first ChimeraX
+        start held; meanwhile the second draws two on two CPUs, one of them unreadable.
+        """
+        first = {}
+
+        def draw() -> None:
+            body = dict(ids=["pc1:0", "pc1:2", "pc1:3", "pc1:4"], chimerax_cpus=2)
+            with client.application.test_client() as flask_client:
+                first["reply"] = post(flask_client, CATALOG, **body)
+
+        with stand_ins.chimerax.holding() as held:
+            page = threading.Thread(target=draw)
+            page.start()
+            read_until(held.held, bool, page)
+            with unreadable(os.path.join(run_folder, ANALYZE, "pc2", "vol_002.mrc")):
+                second = post(client, CATALOG, ids=["pc2:0", "pc2:1"], chimerax_cpus=2)
+
+            held.release()
+            page.join(60)
+
+        status, reply = first["reply"]
+        assert {
+            "first": (status, len(reply.get("images", []))),
+            "second": (second[0], "MRC file is truncated" in second[1]["error"]),
+        } == {"first": (200, 4), "second": (500, True)}
+
+    def test_after_a_failure_the_renders_that_wait_for_a_render_process_start_none(
+        self, client, stand_ins, run_folder, catalog
+    ):
+        """The first page draws seven catalog volumes on seven CPUs, their ChimeraX
+        starts held: seven of the eight render processes are busy. Meanwhile the second
+        draws four on four CPUs, which wait for the eighth and take their turns there:
+        the second of them fails (its file is unreadable), and the two after it start
+        no ChimeraX.
+        """
+        busy = chimerax_animation.RENDER_POOL_SIZE - 1
+        others = [i for i in catalog if not i.startswith("pc1:")][:busy]
+        pc1 = os.path.join(run_folder, ANALYZE, "pc1")
+        unread = [os.path.join(pc1, f"vol_00{n}.mrc") for n in (2, 3, 4)]
+        first: dict = {}
+
+        def draw() -> None:
+            body = dict(ids=others, chimerax_cpus=busy)
+            with client.application.test_client() as flask_client:
+                first["reply"] = post(flask_client, CATALOG, **body)
+
+        chimerax_animation.stop_render_workers()  # eight new processes, none busy
+        with stand_ins.chimerax.holding(starts=busy) as held:
+            page = threading.Thread(target=draw)
+            page.start()
+            read_until(held.held, lambda h: len(h) == busy, page, 60)
+            with ExitStack() as files:
+                for path in unread:
+                    files.enter_context(unreadable(path))
+                body = dict(ids=["pc1:0", "pc1:1", "pc1:2", "pc1:3"], chimerax_cpus=4)
+                second = post(client, CATALOG, **body)
+
+            drawn = stand_ins.chimerax.launches()  # the held starts have not ended
+            held.release()
+            page.join(60)
+
+        status, reply = first["reply"]
+        assert {
+            "first": (status, len(reply.get("images", []))),
+            "second": (second[0], "MRC file is truncated" in second[1]["error"]),
+            "its ChimeraX starts": len(drawn),
+            "failed": len([c for c in drawn if c["errors"]]),
+        } == {
+            "first": (200, busy),
+            "second": (500, True),
+            "its ChimeraX starts": 2,
+            "failed": 1,
+        }
+
+    def test_two_pages_drawing_on_other_numbers_of_cpus_at_once_are_both_answered(
+        self, stand_ins, run_folder, catalog
+    ):
+        """The first draws the run's 25 catalog volumes on three CPUs, its first three
+        ChimeraX starts held; meanwhile the second draws four on two.
+        """
+        ids = list(catalog)
+        env = {k: v for k, v in code_under_test().items() if k not in THREAD_VARIABLES}
+        with stand_ins.chimerax.holding(starts=3) as held:
+            dashboard = subprocess.Popen(
+                [sys.executable, "-c", TWO_PAGES, run_folder],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            replies = lines_of(dashboard)
+            try:
+                first = {"ids": ids, "chimerax_cpus": 3}
+                dashboard.stdin.write(json.dumps(["first", first]) + "\n")
+                dashboard.stdin.flush()
+                deadline = time.monotonic() + 120
+                while len(held.held()) < 3:
+                    assert time.monotonic() < deadline, "the first page did not draw"
+                    try:
+                        dashboard.wait(timeout=0.05)
+                    except subprocess.TimeoutExpired:
+                        continue
+
+                    pytest.fail("the dashboard ended before it drew")
+
+                second = {"ids": ids[:4], "chimerax_cpus": 2}
+                dashboard.stdin.write(json.dumps(["second", second]) + "\n")
+                dashboard.stdin.flush()
+                answered = [next_line(replies, 60, REPLY)]
+                held.release()
+                answered.append(next_line(replies, 60, REPLY))
+            finally:
+                dashboard.stdin.close()
+                try:
+                    dashboard.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(dashboard.pid, signal.SIGKILL)
+                    dashboard.wait()
+
+        assert [a and json.loads(a) for a in answered] == [
+            ["second", 200, 4],
+            ["first", 200, 25],
+        ]
+
+    def test_a_dashboard_stopped_while_it_draws_ends_at_once_and_so_do_its_renders(
+        self, stand_ins, run_folder, tmp_path
+    ):
+        """It is stopped (SIGTERM) while it draws two catalog volumes on two CPUs,
+        their ChimeraX starts held (a minute at most): it ends within 10 s, and so do
+        they and the processes that started them. None of them leaves a temporary
+        folder.
+        """
+        body = json.dumps({"ids": ["kmeans:0", "kmeans:1"], "chimerax_cpus": 2})
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        sent: dict = {}
+        with stand_ins.chimerax.holding(starts=2) as held:
+            dashboard = subprocess.Popen(
+                [sys.executable, "-c", SERVER, run_folder, "a-token"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=dict(code_under_test(), TMPDIR=str(tmp)),
+                start_new_session=True,
+            )
+            said = lines_of(dashboard)
+            try:
+                running_on = next_line(said, 120, r"Running on http://127\.0\.0\.1:\d+")
+                assert running_on, "the dashboard did not start"
+                port = re.search(r"127\.0\.0\.1:(\d+)", running_on).group(1)
+                url = f"http://127.0.0.1:{port}{CATALOG}"
+                headers = {"Content-Type": "application/json"}
+                headers["X-Cryodrgn-Token"] = "a-token"
+                asked = urllib.request.Request(url, body.encode(), headers=headers)
+
+                def draw() -> None:
+                    try:
+                        urllib.request.urlopen(asked, timeout=120).read()
+                    except OSError as err:  # the dashboard ended under it
+                        sent["error"] = err
+
+                request = threading.Thread(target=draw, daemon=True)
+                request.start()
+                read_until(held.held, lambda h: len(h) == 2, request, 60)
+                drawing = {pid for h in held.held() for pid in (h["pid"], h["ppid"])}
+                dashboard.send_signal(signal.SIGTERM)
+                try:
+                    status = dashboard.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    status = None
+
+                left = running(drawing)
+                folders = os.listdir(tmp)
+            finally:
+                held.release()
+
+                if dashboard.poll() is None:
+                    os.killpg(dashboard.pid, signal.SIGKILL)
+                    dashboard.wait()
+
+        assert {
+            "status": status,
+            "left running": left,
+            "its temporary folders": folders,
+        } == {
+            "status": 128 + signal.SIGTERM,
+            "left running": [],
+            "its temporary folders": [],
+        }
 
 
 def white(images) -> list:
@@ -2243,3 +3217,103 @@ class TestVolumesThatShowNothing:
     @pytest.mark.parametrize("place", ALL_SHOWN)
     def test_a_reply_whose_volumes_all_show_has_no_warning(self, client, place):
         assert "warning" not in ALL_SHOWN[place](client)
+
+
+@contextmanager
+def drawn_at(path: str, apix: float):
+    """The map at ``path`` at a pixel size of ``apix`` for a while: the same values."""
+    data, _ = parse_mrc(path)
+    kept = path + ".kept"
+    os.replace(path, kept)
+    try:
+        write_mrc(path, np.asarray(data), Apix=apix)
+        yield
+    finally:
+        os.replace(kept, path)
+
+
+def explorer_gif(flask_client) -> list:
+    """The frames of a rotating GIF of the explorer's grid."""
+    grid = ask(flask_client, EXPLORER, rows=[3], mode="static")
+    cell = dict(rows=[3], mode="animate", volume_cache_id=grid["volume_cache_id"])
+    gif = ask(flask_client, EXPLORER, cell_index=0, gif_frames=4, **cell)["image"]
+
+    return read_render_frames(gif)
+
+
+def landscape(mode: str):
+    """The frames of the volume landscape's sketch volumes, drawn in ``mode``."""
+
+    def request(flask_client) -> list:
+        body = dict(vol_indices=SKETCH_VOLUMES, mode=mode, gif_frames=4)
+        items = ask(flask_client, ANIMATIONS, **body)["items"]
+
+        return [frame for item in items for frame in frames_of(item)]
+
+    return request
+
+
+# Each kind of drawing (stills, the GIF of one volume, a session of several volumes),
+# where a page asks for it: the frames of its images.
+DRAWINGS = {
+    "explorer grid": lambda c: images_of(ask(c, EXPLORER, rows=[3, 7], mode="static")),
+    "explorer GIF": explorer_gif,
+    "catalog": lambda c: images_of(ask(c, CATALOG, ids=["kmeans:0", "pc1:1"])),
+    "decoded path": lambda c: images_of(asked("path")(c)),
+    "landscape cycle": landscape("cycle"),
+    "rotating grid": landscape("rotate_each"),
+}
+
+
+class TestSpecksHidden:
+    """ChimeraX hides the specks of each volume it draws (``surface dust``): the pieces
+    of its surface no longer than a tenth of the map's longest side, and 10 A at the
+    most. The run's maps are 30 A across (64 voxels of 0.47 A): at 2 SDs their main
+    piece is 9 to 10 A long, which a fixed 10 A hides.
+    """
+
+    @pytest.mark.parametrize("place", DRAWINGS)
+    def test_each_drawing_hides_the_specks_of_a_tenth_of_its_map(self, client, place):
+        assert {frame["dust"] for frame in DRAWINGS[place](client)} == {3.0}
+
+    def test_maps_100_A_across_or_more_hide_the_specks_of_10_A(
+        self, client, stand_ins, run_folder
+    ):
+        """PC1·2 at 3 A a voxel (192 A across) in a catalog drawing beside PC1·1, and
+        the second sketch volume so in a rotating grid, whose volumes are drawn in one
+        ChimeraX session.
+        """
+        with drawn_at(os.path.join(run_folder, ANALYZE, "pc1", "vol_002.mrc"), 3.0):
+            stills = images_of(ask(client, CATALOG, ids=["pc1:0", "pc1:1"]))
+
+        stand_ins.chimerax.forget()
+        with drawn_at(sketch_volume(run_folder, 2), 3.0):
+            body = dict(vol_indices=SKETCH_VOLUMES, mode="rotate_each", gif_frames=4)
+            items = ask(client, ANIMATIONS, **body)["items"]
+
+        assert {
+            "stills": [image["dust"] for image in stills],
+            "rotating grid": [{frame["dust"] for frame in frames_of(i)} for i in items],
+            "its sessions": len(stand_ins.chimerax.launches()),
+        } == {
+            "stills": [3.0, 10.0],
+            "rotating grid": [{3.0}, {10.0}, {3.0}],
+            "its sessions": 1,
+        }
+
+    def test_a_map_whose_header_cannot_be_read_is_left_to_chimerax_with_10_A(
+        self, client, stand_ins, run_folder
+    ):
+        with unreadable(os.path.join(run_folder, ANALYZE, "pc1", "vol_002.mrc")):
+            status, reply = post(client, CATALOG, ids=["pc1:1"])
+
+        (start,) = stand_ins.chimerax.launches()
+        assert {
+            "status": status,
+            "specks hidden": commands_of(start, "surface dust"),
+            "ChimeraX's words": "MRC file is truncated" in reply["error"],
+        } == {
+            "status": 500,
+            "specks hidden": ["surface dust all size 10"],
+            "ChimeraX's words": True,
+        }

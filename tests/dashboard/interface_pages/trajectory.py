@@ -141,6 +141,7 @@ _STATE_JS = r"""() => {
 
     decode: text(decode),
     save_volumes: text(save),
+    save_volumes_hint: save ? save.title : '',
     enabled: {
       decode: usable(decode),
       save_volumes: usable(save),
@@ -224,6 +225,69 @@ _DOUBLE_CLICK_JS = """() => {
     gd.emit('plotly_click', { points: [point] });
     gd.emit('plotly_click', { points: [point] });
     return row;
+  }
+  return null;
+}"""
+
+# The ranges of the plot's axes: what part of the plot is in view.
+_PLOT_VIEW_JS = """() => {
+  var layout = document.getElementById('scatter')._fullLayout;
+  return [layout.xaxis.range.slice(), layout.yaxis.range.slice()];
+}"""
+
+# Both axes narrowed to the middle half of their ranges, as a box drawn with the pointer
+# ends: Plotly sets the ranges of the axes.
+_ZOOM_IN_JS = """() => {
+  var gd = document.getElementById('scatter');
+  var xr = gd._fullLayout.xaxis.range, yr = gd._fullLayout.yaxis.range;
+  var wx = xr[1] - xr[0], wy = yr[1] - yr[0];
+  return Plotly.relayout(gd, {
+    'xaxis.range': [xr[0] + wx / 4, xr[1] - wx / 4],
+    'yaxis.range': [yr[0] + wy / 4, yr[1] - wy / 4]
+  }).then(function () { return true; });
+}"""
+
+# A particle off the path that lies in view, and where on the screen a pointer reaches
+# it alone: the plot is uncovered there, and no other point is drawn within 10 pixels.
+# Without WebGL Plotly lays a "WebGL is not supported" box over the plot, which opens a
+# web page when clicked: it is taken away first, as a browser with WebGL never shows it.
+_POINTER_TARGET_JS = """() => {
+  var gd = document.getElementById('scatter');
+  gd.querySelectorAll('.no-webgl').forEach(function (box) { box.remove(); });
+  var gl = gd.querySelector('.gl-container');
+  if (gl) gl.onclick = null;
+  var P = window.CryoPlotlyArrays;
+  var xr = gd._fullLayout.xaxis.range, yr = gd._fullLayout.yaxis.range;
+  var plot = gd.querySelector('.nsewdrag').getBoundingClientRect();
+  var onScreen = function (x, y) {
+    return [plot.left + plot.width * (x - xr[0]) / (xr[1] - xr[0]),
+            plot.top + plot.height * (yr[1] - y) / (yr[1] - yr[0])];
+  };
+  var drawn = [];
+  gd.data.forEach(function (trace) {
+    for (var i = 0; trace && i < P.length(trace.x); i++) {
+      var x = P.valueAt(trace.x, i), y = P.valueAt(trace.y, i);
+      if (x != null && y != null) drawn.push(onScreen(Number(x), Number(y)));
+    }
+  });
+  var taken = {};
+  document.querySelectorAll('[data-plot-row]').forEach(function (el) {
+    taken[el.getAttribute('data-plot-row')] = true;
+  });
+  var particles = gd.data[0];
+  for (var i = 0; i < P.length(particles.x); i++) {
+    var row = Number(Array.prototype.slice.call(P.rowAt(particles.customdata, i))[1]);
+    if (!isFinite(row) || taken[String(row)]) continue;
+    var at = onScreen(Number(P.valueAt(particles.x, i)),
+                      Number(P.valueAt(particles.y, i)));
+    if (at[0] < plot.left + 10 || at[0] > plot.right - 10
+        || at[1] < plot.top + 10 || at[1] > plot.bottom - 10) continue;
+    var under = document.elementFromPoint(at[0], at[1]);
+    if (!under || !under.classList.contains('nsewdrag')) continue;
+    var near = drawn.filter(function (p) {
+      return Math.hypot(p[0] - at[0], p[1] - at[1]) < 10;
+    });
+    if (near.length === 1) return { row: row, x: at[0], y: at[1] };
   }
   return null;
 }"""
@@ -460,6 +524,10 @@ class TrajectoryPage(DashboardPage):
         x, y = self.page.evaluate(_PATH_JS)
         return np.column_stack([x, y]).astype(np.float64).reshape(-1, 2)
 
+    def plot_view(self) -> list:
+        """The part of the plot in view: ``[[x from, x to], [y from, y to]]``."""
+        return self.page.evaluate(_PLOT_VIEW_JS)
+
     def shown_volumes(self, read=None) -> list:
         """Step through the slider with the arrow keys and read the image at each
         position: ``{"row", "z"}`` or ``{"catalog"}`` (see ``read_identity``), or
@@ -693,6 +761,28 @@ class TrajectoryPage(DashboardPage):
         the two clicks are handed to the plot as the events Plotly makes of them.
         """
         return self.page.evaluate(_DOUBLE_CLICK_JS)
+
+    def zoom_in(self) -> None:
+        """Zoom the plot in on the middle half of its view, as a box drawn with the
+        pointer does.
+        """
+        self.page.evaluate(_ZOOM_IN_JS)
+        self._rest()
+
+    def double_click_with_the_pointer(self) -> int:
+        """Double-click with the pointer on a particle of the plot that is in view and
+        not on the path; returns its row. Plotly finds the particle under the pointer,
+        as it does for a user (see ``_POINTER_TARGET_JS``).
+        """
+        target = self.page.evaluate(_POINTER_TARGET_JS)
+
+        if target is None:
+            raise PageStuck("no particle off the path lies in view, alone, to click")
+
+        self.page.mouse.dblclick(target["x"], target["y"])
+        self._rest()
+
+        return target["row"]
 
     def show_individual_volumes(self) -> None:
         """Unfold the "Particle sets" row into one button per volume."""

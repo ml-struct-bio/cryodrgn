@@ -2,13 +2,16 @@
 the views and cameras ChimeraX was asked for.
 
 For ``test_dashboard_volumes.py`` and ``test_dashboard_volume_requests.py``, and
-``drgnai_run`` for ``gpu_suite.py`` too.
+``drgnai_run`` for ``gpu_suite.py`` too, ``JobClock`` for the trajectory files too,
+``until_workers_ready`` for the tests of the decode workers and ``gpu_suite.py`` too.
 """
 
 import os
 import re
+import select
 import shutil
 import threading
+import time
 from contextlib import contextmanager
 
 import numpy as np
@@ -118,7 +121,8 @@ def drgnai_run(
             run, ANALYZE, kmeans
         )
         made = [n for n in os.listdir(there) if re.fullmatch(r"vol_\d+\.mrc", n)]
-        linked_run(there, here, without=made)
+        # The generator writes its points as well: through a link, into src's run.
+        linked_run(there, here, without=[*made, "z_values.txt"])
 
         if apix is None:
             apix = parse_mrc(os.path.join(there, sorted(made)[0]))[1].apix
@@ -244,20 +248,95 @@ def nothing_to_show(path: str):
 
 
 class Brake:
-    """Holds the stand-in decode until the test lets volumes through (never for ever)."""
+    """Holds the stand-in decode until the test lets volumes through (never for ever).
+
+    Set as a stand-in GPU's ``hold``, it is two named pipes in the stand-in GPU's
+    folder, which the test keeps open. Before each volume the stand-in decoder, in the
+    decode worker it runs in, writes a byte to one (``arrived`` waits for them) and
+    reads a byte of the other (``let_through`` writes them). Taken away (``hold =
+    None``), it lets every decode go on.
+    """
 
     def __init__(self) -> None:
-        self._free = threading.Semaphore(0)
+        self.path = None
+        self._go = self._came = None
 
-    def __call__(self, _position: int) -> None:
-        if not self._free.acquire(timeout=30):
-            raise RuntimeError("the test did not let the decode go on")
+    def attach(self, path: str) -> None:
+        for end in (path, path + ".came"):
+            os.mkfifo(end)
+        # Each pipe is open both ways here: no write waits for the other side.
+        self._go = os.open(path, os.O_RDWR)
+        self._came = os.open(path + ".came", os.O_RDWR)
+        self.path = path
+
+    def detach(self) -> None:
+        if self._go is None:
+            return
+
+        for end in (self.path, self.path + ".came"):
+            os.remove(end)
+        os.close(self._go)  # a decode held reads the end of the pipe, and goes on
+        os.close(self._came)
+        self._go = self._came = None
 
     def let_through(self, count: int) -> None:
-        for _ in range(count):
-            self._free.release()
+        os.write(self._go, b"." * count)
+
+    def arrived(self, count: int = 1, timeout_s: float = 60.0) -> None:
+        """Wait until ``count`` more volumes have come to the brake."""
+        ends = time.monotonic() + timeout_s
+        while count > 0:
+            left = ends - time.monotonic()
+
+            if left <= 0 or not select.select([self._came], [], [], left)[0]:
+                raise RuntimeError(f"{count} more volumes never came to the brake")
+
+            count -= len(os.read(self._came, count))
+
+    def wake(self) -> None:
+        """Wake ``arrived`` as a volume that came would: for a request that ended before
+        its decode came to the brake.
+        """
+        os.write(self._came, b".")
+
+
+def starting_workers() -> list:
+    """The threads that start decode workers ahead of their first calls and get them
+    ready (``decode_workers.start``: a page that decodes starts them as it opens), as
+    long as they run.
+    """
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith("start-the-decode-worker-of-gpu-")
+    ]
+
+
+def until_workers_ready(timeout_s: float = 60.0) -> None:
+    """Wait until the decode workers started ahead of their first calls are ready
+    (``timeout_s`` at most for each).
+    """
+    for thread in starting_workers():
+        thread.join(timeout_s)
 
 
 def rgb_hex(css: str) -> str:
     """``rgb(0, 37, 255)`` or ``rgba(...)`` as ``#0025ff``."""
     return "#%02x%02x%02x" % tuple(int(v) for v in re.findall(r"\d+", css)[:3])
+
+
+class JobClock:
+    """The clock by which the server keeps its decode and render jobs, which a test sets
+    ``ahead`` (in seconds) instead of waiting.
+    """
+
+    def __init__(self, monkeypatch) -> None:
+        from cryodrgn.dashboard import volume_caches
+
+        self.ahead = 0.0
+        self._real = volume_caches.time.monotonic
+        # In place of the module ``time`` there, of which only ``monotonic`` is used.
+        monkeypatch.setattr(volume_caches, "time", self)
+
+    def monotonic(self) -> float:
+        return self._real() + self.ahead

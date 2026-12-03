@@ -80,7 +80,7 @@ def as_shown(dashboard_experiment):
     paths = {entry["id"]: entry["path"] for entry in catalog}
     centres = {
         int(marker["plot_row"]): catalog_identity(paths[marker["vol_id"]])
-        for marker in discover_analyze_volume_markers(dashboard_experiment, catalog)
+        for marker in discover_analyze_volume_markers(dashboard_experiment)
         if marker["kind"] == "kmeans"
     }
     return lambda rows: [centres.get(row, row) for row in rows]
@@ -155,6 +155,35 @@ class TestARunWithoutItsPc1Volumes:
         decoded = [volume["z"] for volume in traj.shown_volumes()]
         apart = np.abs(np.asarray(decoded) - np.asarray(listed)).max(axis=1)
         assert np.allclose(decoded, listed, atol=2e-3), apart.round(3).tolist()
+
+    def test_the_traversal_the_page_decoded_can_be_saved(
+        self, traj, server_without_pc1_volumes, pc1_vectors
+    ):
+        """The page decoded every volume of the traversal: Save is offered, and file i
+        holds the volume of line i of the traversal's ``z_values.txt``. (Save stayed
+        off, as for the volume files of ``cryodrgn analyze``.)
+        """
+        from cryodrgn.mrcfile import parse_mrc
+
+        traj.decode()
+        offered = traj.state("save_volumes", "enabled")
+        assert (offered["save_volumes"], offered["enabled"]["save_volumes"]) == (
+            "Save 10 volumes",
+            True,
+        )
+
+        folder = Path(server_without_pc1_volumes["workdir"], "traversal_volumes")
+        traj.save_volumes(str(folder))
+        files = sorted(folder.iterdir())
+        # The stand-in writes the latent vector after the particle row.
+        saved = [
+            np.asarray(parse_mrc(str(f))[0]).reshape(-1)[2 : 2 + traj.zdim]
+            for f in files
+        ]
+        assert [f.name for f in files] == [
+            f"trajectory_volume_{i:03d}.mrc" for i in range(1, 11)
+        ]
+        assert np.allclose(saved, pc1_vectors, atol=1e-5)
 
     @pytest.mark.parametrize(
         "before", ["nothing", "typed", "reversed", "typed_and_reordered"]

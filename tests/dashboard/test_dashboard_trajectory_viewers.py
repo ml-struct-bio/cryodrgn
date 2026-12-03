@@ -28,7 +28,11 @@ from cryodrgn.dashboard import particle_explorer
 from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
 from tests.dashboard.browser_support import HeldReplies
 from tests.dashboard.interface_pages.trajectory import TrajectoryPage
-from tests.dashboard.stand_ins import catalog_identity, stand_in_dashboard
+from tests.dashboard.stand_ins import (
+    _fake_decoder,
+    catalog_identity,
+    stand_in_dashboard,
+)
 from tests.dashboard.trajectory_page_support import (
     AT_REST,
     FIVE,
@@ -333,6 +337,23 @@ class TestRenderedVolumes:
 
         assert held and held == {name: int(name[-7:-4]) for name in held}
 
+    def test_waypoints_of_analyzes_volumes_and_decoded_points_are_not_saved(self, traj):
+        """Waypoint tab, a point added between each two PC1 volumes and decoded: Save
+        would write the decoded points only, and number them as if they were the whole
+        path. It stays off and says why. (It said that the volumes all came from
+        ``cryodrgn analyze``.)
+        """
+        traj.add_points("line", 1)
+        traj.decode_all()
+        offered = traj.state("save_volumes", "save_volumes_hint", "enabled")
+        assert {**offered, "enabled": offered["enabled"]["save_volumes"]} == {
+            "save_volumes": "Save volumes",
+            "save_volumes_hint": "Only a path whose volumes all come from one decode "
+            "can be saved; this one also has volumes of cryodrgn analyze or of an "
+            "earlier decode.",
+            "enabled": False,
+        }
+
     def test_a_decode_the_server_has_not_begun_is_not_said_to_be_complete(self, traj):
         """The server knows a decode only from when it begins it, after computing the path
         (a graph traversal through a million particles takes about 0.2 s per waypoint),
@@ -464,6 +485,33 @@ class TestTheInteractiveViewers:
         assert changed(start) == []
         traj.move_slider("#vslice-iso-level", +20)  # a floor under the densities shown
         assert changed(start) == list(range(10))
+
+    def test_a_decode_of_large_volumes_comes_in_several_replies_and_is_shown_whole(
+        self, traj, monkeypatch
+    ):
+        """Six volumes of 128 px, the largest box a page is sent, two to a reply here (a
+        page reads a reply into one string, and V8 makes none longer than 47 volumes of
+        128 px): the page asks for the rest from where each reply ends, and the slice
+        viewer shows all six. (One reply held every volume of a decode.)
+        """
+        from cryodrgn.dashboard import volume_slice_viewer
+
+        two = 2 * 4 * ((4 * 128**3 + 2) // 3)  # base64 characters of two volumes
+        monkeypatch.setattr(
+            particle_explorer, "_decode_z_values_to_vol_paths", _fake_decoder(128)
+        )
+        monkeypatch.setattr(volume_slice_viewer, "VOLUME_REPLY_CHARS", two)
+        traj.choose_viewer("slice")
+        traj.choose_tab("direct")
+        traj.type_anchors(SIX)
+        asked = requests_to(traj, "/api/trajectory_volumes")
+        traj.decode()
+        loads = [body for body in asked if body.get("volumes_from_cache")]
+        assert {
+            "ready": traj.state("ready")["ready"],
+            "drawn": [card is not None for card in traj.slice_cards()[:6]],
+            "asked from": [body.get("first", 0) for body in loads],
+        } == {"ready": [True] * 6, "drawn": [True] * 6, "asked from": [0, 2, 4]}
 
     def in_3d(self, traj) -> None:
         """Choose the 3-D viewer; skip where the browser's WebGL does not draw."""

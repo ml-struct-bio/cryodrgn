@@ -1,23 +1,28 @@
-"""The GPU suite's tier of the real ChimeraX: what the fake ChimeraX of the other tests
-stands in for. ``gpu_suite.py`` adds it where ChimeraX and Xvfb run (``--no-chimerax``
-leaves it out, ``--chimerax`` makes a machine without them an error); CI never collects
-it (it collects ``test_*.py`` files only).
+"""The GPU suite's tests of the real ChimeraX: what the fake ChimeraX of the other tests
+stands in for. ``gpu_suite.py`` adds them where ChimeraX and Xvfb run
+(``--no-chimerax`` leaves them out, ``--chimerax`` makes a machine without them an
+error); CI never collects them (it collects ``test_*.py`` files only).
 
 ChimeraX is started through a wrapper that records each start (its arguments, whether
-with ``--offscreen``, its display and session, how long it ran and how it ended, its
-output and the log it saved) and then runs the real program. joblib's workers are let
-go at the end, not killed: each ends the virtual display it started, which a killed one
-leaves locked for every user of the machine (``/tmp/.X<n>-lock``).
+with ``--offscreen``, its display, session and parent, how long it ran and how it
+ended, its output and the log it saved) and then runs the real program. The render
+processes are let go at the end, not killed (``stop_render_workers``): each ends the
+virtual display it started, which removes its socket.
 
 - The explorer's grid of four, decoded on the GPUs and drawn on four CPUs with a display
   set: ``--offscreen`` is tried once, and where it cannot draw every later start, in the
-  server and in joblib's workers, goes to the virtual display; four different pictures,
-  and nothing of ChimeraX's left running.
+  server and in the render processes, goes to the virtual display; four different
+  pictures, and nothing of ChimeraX's left running.
 - Each kind of command list the dashboard builds (stills at 2 SDs and at a level,
   turned, from a camera, with the view matrix asked for; a rotating GIF's session; a
-  session of several volumes), run on analyze's volumes: the images drawn, ChimeraX's
-  log without an error, a view matrix of twelve numbers. The fake ChimeraX takes the
-  same lists, and refuses what ChimeraX refuses.
+  session of several volumes), run on analyze's volumes, 30 A across (64 voxels of
+  0.47 A), and in the session one at 3 A a voxel: the images drawn, the specks of each
+  hidden by its own map (3 A and 10 A), ChimeraX's log without an error, a view matrix
+  of twelve numbers. The fake ChimeraX takes the same lists, and refuses what ChimeraX
+  refuses.
+- The k-means volumes drawn on four CPUs on the virtual display: each render process
+  draws on a display of its own, which its own Xvfb serves; let go, they leave no lock
+  file and no socket of a server that ended.
 - A volume that shows nothing at the level asked: a white image comes back, with the
   page's warning.
 - A time limit: a start that outlives it is stopped, and nothing of it is left running.
@@ -28,6 +33,8 @@ import io
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -35,17 +42,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
-from joblib.externals.loky import get_reusable_executor
 
 from cryodrgn.dashboard import app as dash_app
 from cryodrgn.dashboard import chimerax_animation as cx
 from cryodrgn.mrcfile import parse_mrc, write_mrc
 from tests.dashboard.gpu_suite import GPUS, decoding_on
-from tests.dashboard.stand_ins import (
-    _stop_joblib_workers,
-    nothing_shown_map,
-    write_fake_chimerax,
-)
+from tests.dashboard.stand_ins import nothing_shown_map, write_fake_chimerax
 from tests.dashboard.trajectory_support import ask
 from tests.dashboard.volumes_support import ANALYZE, CATALOG
 from tests.dashboard.volumes_support import linked_run as folder_of_links
@@ -63,6 +65,7 @@ folder, real = {folder!r}, {real!r}
 argv = sys.argv[1:]
 start = {{
     "pid": os.getpid(),
+    "ppid": os.getppid(),
     "session": os.getsid(0),
     "argv": argv,
     "offscreen": "--offscreen" in argv,
@@ -145,8 +148,9 @@ class Starts:
 @pytest.fixture(scope="module")
 def starts(tmp_path_factory):
     """``CHIMERAX_PATH`` names a wrapper of the real ChimeraX that records each start;
-    yields its ``Starts``. Nothing is known of ``--offscreen`` yet, and joblib's
-    workers start again on the way in and out, so that each has this ChimeraX.
+    yields its ``Starts``. Nothing is known of ``--offscreen`` yet, and the render
+    processes start again on the way in and out, so that each has this ChimeraX; on the
+    way out they are let go, and so is the virtual display of this process.
     """
     real = cx.chimerax_path()
     folder = tmp_path_factory.mktemp("real_chimerax")
@@ -155,7 +159,7 @@ def starts(tmp_path_factory):
         _WRAPPER.format(python=sys.executable, folder=str(folder), real=real)
     )
     wrapper.chmod(0o755)
-    _stop_joblib_workers()  # those of other modules: they started no virtual display
+    cx.stop_render_workers()  # those of other modules: they started no virtual display
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("CHIMERAX_PATH", str(wrapper))
         mp.delenv(
@@ -167,19 +171,14 @@ def starts(tmp_path_factory):
         try:
             yield Starts(str(folder))
         finally:
-            get_reusable_executor().shutdown(wait=True, kill_workers=False)
-
-
-# A pixel size as of real data. The fixture run's (analyze's 0.469 A) makes its maps
-# 30 A across: ChimeraX hides every piece of them as dust (``surface dust all size 10``,
-# in A).
-APIX = 3.0
+            cx.stop_render_workers()
+            cx._shutdown_shared_xvfb()
 
 
 @pytest.fixture(scope="module")
 def run(dashboard_workdir, tmp_path_factory) -> str:
-    """The fixture run as links, but for the k-means volumes of its analyze folder: the
-    same maps at ``APIX``, from which the dashboard's decodes take their pixel size.
+    """The fixture run as links, but for the k-means volumes of its analyze folder,
+    copies of its own, which a test may change for a while.
     """
     folder = folder_of_links(
         dashboard_workdir,
@@ -196,8 +195,9 @@ def run(dashboard_workdir, tmp_path_factory) -> str:
         os.path.join(there, kmeans), os.path.join(here, kmeans), without=made
     )
     for name in made:
-        data = np.asarray(parse_mrc(os.path.join(there, kmeans, name))[0])
-        write_mrc(os.path.join(here, kmeans, name), data, Apix=APIX)
+        shutil.copyfile(
+            os.path.join(there, kmeans, name), os.path.join(here, kmeans, name)
+        )
 
     return folder
 
@@ -230,13 +230,84 @@ def drawn(image) -> bool:
     return grey.std() > 1.0 and not cx.shows_nothing(image)
 
 
+def started_by(parent: int) -> list:
+    """The processes that ``parent`` started and that run: their pid and name."""
+    found = []
+    for name in os.listdir("/proc"):
+        try:
+            with open(f"/proc/{name}/stat") as fh:
+                parent_of_it = int(fh.read().rsplit(")", 1)[1].split()[1])
+            with open(f"/proc/{name}/comm") as fh:
+                command = fh.read().strip()
+        except (OSError, ValueError):
+            continue
+
+        if parent_of_it == parent:
+            found.append((int(name), command))
+
+    return found
+
+
+def display_served_by(pid: int) -> str | None:
+    """The display (``:N``) of the X socket the process ``pid`` listens on."""
+    sockets = set()
+    for fd in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            sockets.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
+        except OSError:
+            continue
+
+    with open("/proc/net/unix") as fh:
+        for line in fh.readlines()[1:]:
+            fields = line.split()
+
+            if len(fields) >= 8 and f"socket:[{fields[6]}]" in sockets:
+                found = re.search(r"/tmp/\.X11-unix/X(\d+)$", fields[7])
+
+                if found:
+                    return f":{found.group(1)}"
+
+    return None
+
+
+def left_of_a_server_that_ended(display: str) -> list:
+    """What a server of ``display`` left that no live server holds: its socket file
+    (nobody listens on it) and its lock file (it names a process that ended).
+    """
+    number = display.lstrip(":")
+    left = []
+    with socket.socket(socket.AF_UNIX) as probe:
+        try:
+            probe.connect(f"/tmp/.X11-unix/X{number}")
+        except ConnectionRefusedError:
+            left.append(f"/tmp/.X11-unix/X{number}")
+        except OSError:
+            pass  # none
+
+    try:
+        with open(f"/tmp/.X{number}-lock") as fh:
+            holder = int(fh.read().strip())
+    except (OSError, ValueError):
+        holder = None
+
+    if holder is not None and not os.path.exists(f"/proc/{holder}"):
+        left.append(f"/tmp/.X{number}-lock")
+
+    return left
+
+
 class TestTheRealChimerax:
+    """The dashboard draws its volumes with the real ChimeraX, on della-rse's kind of
+    machine: ``--offscreen`` cannot draw there, Xvfb can.
+    """
+
+    @pytest.mark.gpu_tier("normal")
     def test_the_grid_is_drawn_on_the_virtual_display_once_offscreen_fails(
         self, starts, run, monkeypatch: pytest.MonkeyPatch, record_property
     ):
         """With a display set the dashboard tries ``--offscreen`` first, once: where it
-        cannot draw (della-rse's ChimeraX ends with 70), the server and joblib's
-        workers go to the virtual display from then on.
+        cannot draw (della-rse's ChimeraX ends with 70), the server and the render
+        processes go to the virtual display from then on.
         """
         monkeypatch.setenv("DISPLAY", ":7777")  # set, and not there
         starts.forget()
@@ -274,16 +345,21 @@ class TestTheRealChimerax:
 
         assert starts.left_running() == []
 
+    @pytest.mark.gpu_tier("normal")
     def test_each_kind_of_command_list_runs_in_chimerax_and_in_the_fake(
         self, starts, kmeans_files, tmp_path, record_property
     ):
         """The stills of the explorer's grid (2 SDs), of the trajectory creator (a
         level, a camera from the page) and of a landscape's cycle (turned, its view
-        matrix asked for), a rotating GIF and a session of several volumes.
+        matrix asked for), a rotating GIF and a session of several volumes. The first
+        k-means volume, whose main piece is 9 A long at 2 SDs, is in each. The session
+        has the second at 3 A a voxel (192 A across) too.
         """
         first, second = kmeans_files[:2]
         level = cx.mrc_iso_metadata(first)["level"]
         out = str(tmp_path)
+        wide = f"{out}/wide.mrc"
+        write_mrc(wide, np.asarray(parse_mrc(second)[0]), Apix=3.0)
 
         def grid():
             tasks = [(0, first, f"{out}/grid_0.png", 100)]
@@ -323,7 +399,7 @@ class TestTheRealChimerax:
         def gifs():
             specs = [
                 {"vol_key": k, "mrc_path": p, "out_gif": f"{out}/rotate_{k}.gif"}
-                for k, p in enumerate((first, second))
+                for k, p in enumerate((first, wide))
             ]
 
             return cx.render_landscape_rotate_gifs(specs, gif_frames=4, chimerax_cpus=1)
@@ -345,10 +421,21 @@ class TestTheRealChimerax:
         assert len(numbers) == 12, matrix
         assert starts.errors() == []
         assert starts.left_running() == []
+        # The specks hidden of each map (its tenth, 10 A at the most).
+        taken = [s["argv"][s["argv"].index("--cmd") + 1] for s in starts.all()]
+        (session,) = [cmds for cmds in taken if "wide.mrc" in cmds]
+        others = " ; ".join(cmds for cmds in taken if cmds != session)
+        hidden = {
+            "the session's": re.findall(r"surface dust all size \S+", session),
+            "the others'": set(re.findall(r"surface dust all size \S+", others)),
+        }
+        assert hidden == {
+            "the session's": ["surface dust all size 3", "surface dust all size 10"],
+            "the others'": {"surface dust all size 3"},
+        }
 
         # The fake takes each list ChimeraX took (its files saved elsewhere: the
         # dashboard's folders are gone), and refuses what ChimeraX refuses.
-        taken = [s["argv"][s["argv"].index("--cmd") + 1] for s in starts.all()]
         bad = [
             f"open {first} ; frobnicate #1 ; save {out}/bad_0.png width 10",
             f"open {out}/missing.mrc ; save {out}/bad_1.png width 10",
@@ -404,6 +491,54 @@ class TestTheRealChimerax:
 
         return out
 
+    @pytest.mark.gpu_tier("normal")
+    def test_render_processes_each_draw_on_a_display_of_their_own_and_leave_none(
+        self, starts, run, record_property
+    ):
+        """The five k-means volumes drawn on four CPUs on the virtual display: each
+        render process draws on the display that its own Xvfb serves, which chose it,
+        and no two on the same. Let go, the processes end their Xvfb, which leaves no
+        socket and no lock of a server that ended.
+        """
+        cx.stop_render_workers()
+        starts.forget()
+        ids = [f"kmeans:{k}" for k in range(5)]
+        with dash_app.create_app(workdir=run).test_client() as client:
+            reply = ask(client, CATALOG_ROUTE, ids=ids, chimerax_cpus=4)
+
+        displays: dict = {}
+        for start in starts.all():
+            displays.setdefault(start["ppid"], set()).add(start["display"])
+
+        servers = {
+            parent: [
+                (pid, display_served_by(pid))
+                for pid, name in started_by(parent)
+                if name == "Xvfb"
+            ]
+            for parent in displays
+        }
+        record_property("the real ChimeraX: each render process's Xvfb", servers)
+        cx.stop_render_workers()
+        ours = [(pid, display) for found in servers.values() for pid, display in found]
+        assert {
+            "drawn": [drawn(image) for image in reply["images"]],
+            "on its own server's display": {
+                parent: sorted(displays[parent]) == [d for _, d in found]
+                for parent, found in servers.items()
+            },
+            "displays": len({display for _, display in ours}),
+        } == {
+            "drawn": [True] * 5,
+            "on its own server's display": {parent: True for parent in displays},
+            "displays": len(displays),
+        }
+        assert {
+            "running": [pid for pid, _ in ours if os.path.exists(f"/proc/{pid}")],
+            "left": [left_of_a_server_that_ended(display) for _, display in ours],
+        } == {"running": [], "left": [[]] * len(ours)}
+
+    @pytest.mark.gpu_tier("fast")
     def test_a_volume_that_shows_nothing_comes_back_white_with_the_warning(
         self, starts, run, kmeans_files, tmp_path
     ):
@@ -425,6 +560,7 @@ class TestTheRealChimerax:
         assert "shows nothing at this contour level" in reply["warning"]
         assert starts.left_running() == []
 
+    @pytest.mark.gpu_tier("fast")
     def test_a_start_past_its_time_limit_is_stopped_with_nothing_left(
         self, starts, kmeans_files, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):

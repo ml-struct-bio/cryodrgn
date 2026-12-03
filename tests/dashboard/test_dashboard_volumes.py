@@ -42,6 +42,7 @@ from tests.dashboard.volumes_support import (
     ANIMATIONS,
     Brake,
     CATALOG,
+    JobClock,
     SKETCH_STATES,
     SKETCH_VOLUMES,
     TRAJECTORY,
@@ -1037,6 +1038,53 @@ class TestTrajectoryDecodedPath:
                 os.path.join(out_dir, f"trajectory_volume_{n:03d}.mrc"), "rb"
             ) as b:
                 assert a.read() == b.read()
+
+    @pytest.mark.parametrize(
+        "later", ["eleven minutes", "a day, as another job begins"]
+    )
+    def test_a_decode_that_takes_long_is_not_said_to_be_complete(
+        self, trajectory_page, dashboard, monkeypatch, later
+    ):
+        """None of four volumes is decoded yet: the stand-in GPU holds them. Eleven
+        minutes in, the server forgot the job, and the page said "100% complete —
+        assembling response…". A day in, the server lets the job go when another job
+        begins (in case it was never ended): the page keeps its line until the reply.
+        """
+        from cryodrgn.dashboard import volume_caches
+
+        page, gpu = trajectory_page, dashboard["gpu"]
+        traj = TrajectoryPage(page, dashboard["url"], zdim=dashboard["zdim"])
+        clock = JobClock(monkeypatch)
+        rows = [52, 14, 0, 89]
+        typed_path(page, rows)
+        brake = gpu.hold = Brake()
+        try:
+            page.click("#btn-generate-volumes")
+            traj.wait_state("/ 0% complete$/.test(s.viewer_message)")
+
+            if later == "eleven minutes":
+                clock.ahead = 11 * 60.0
+            else:
+                clock.ahead = volume_caches.STALE_JOB_S + 60.0
+                particle_explorer.volume_job_progress_register(
+                    "another", 1, 1, "decode"
+                )
+                particle_explorer.volume_job_progress_unregister("another")
+
+            for _ in range(2):  # two answers, so the page has read the first
+                with page.expect_response(
+                    lambda r: "/api/trajectory_volumes_decode_progress" in r.url
+                ):
+                    pass
+            held = traj.state("viewer_message")["viewer_message"]
+        finally:
+            brake.let_through(100)
+            gpu.hold = None
+        at_rest(page)
+        assert {"held": held, "shown": shown(slot_images(page))} == {
+            "held": "Decoding 4 volumes with 1 GPU, 0% complete",
+            "shown": rows,
+        }
 
     def test_a_decoded_volume_that_shows_nothing_is_named_where_it_is_shown(
         self, trajectory_page, dashboard

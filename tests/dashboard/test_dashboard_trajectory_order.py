@@ -109,7 +109,7 @@ def as_shown(dashboard_experiment):
     paths = {entry["id"]: entry["path"] for entry in catalog}
     centres = {
         int(marker["plot_row"]): catalog_identity(paths[marker["vol_id"]])
-        for marker in discover_analyze_volume_markers(dashboard_experiment, catalog)
+        for marker in discover_analyze_volume_markers(dashboard_experiment)
         if marker["kind"] == "kmeans"
     }
     return lambda rows: [centres.get(row, row) for row in rows]

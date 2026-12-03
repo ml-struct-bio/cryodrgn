@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
 
+from cryodrgn.dashboard.volume_slice_viewer import analyze_volume_markers_payload
 from tests.dashboard.browser_support import HeldReplies
 from tests.dashboard.interface_pages.trajectory import TrajectoryPage
 from tests.dashboard.stand_ins import stand_in_dashboard
 from tests.dashboard.trajectory_page_support import (
+    PC1,
     SIX,
     _CATALOG_RENDER,
     _CATALOG_VOLUME,
@@ -30,10 +33,17 @@ from tests.dashboard.trajectory_page_support import (
     _VOLUMES,
     _asks_for,
     _body,
+    _first,
     requests_to,
 )
 
 pytestmark = pytest.mark.dashboard
+
+# The page's requests for the markers of the analyze volumes on the plot's axes.
+_MARKERS = "**/api/volume_viewer/analyze_markers?**"
+
+# The page's requests for the points of the plot, on the axes and colour chosen.
+_PLOT = "**/api/scatter?**"
 
 
 @pytest.fixture(scope="module")
@@ -71,6 +81,49 @@ def _decodes_of(traj: TrajectoryPage) -> list:
 
     traj.page.on("request", note)
     return decodes
+
+
+def _markers_asked(traj: TrajectoryPage) -> list:
+    """The axes the page asks for the markers of the analyze volumes for from now on,
+    as the queries of its requests (``"x=PC1&y=PC2"``): a list that fills up.
+    """
+    asked = []
+
+    def note(request) -> None:
+        if "/api/volume_viewer/analyze_markers?" in request.url:
+            asked.append(request.url.split("?", 1)[1])
+
+    traj.page.on("request", note)
+
+    return asked
+
+
+def pc1_places(experiment, x: str, y: str) -> np.ndarray:
+    """Where the server puts the PC1 volumes on the axes ``x``, ``y``, in PC1 order."""
+    markers = analyze_volume_markers_payload(experiment, xcol=x, ycol=y)["markers"]
+    place = {marker["label"]: marker["xy"] for marker in markers}
+
+    return np.array([place[name] for name in PC1])
+
+
+def pc1_particles(experiment, x: str, y: str) -> np.ndarray:
+    """Where the particles nearest the PC1 volumes are on the axes ``x``, ``y``, in PC1
+    order: where the page draws those volumes when it cannot have their places.
+    """
+    markers = analyze_volume_markers_payload(experiment, xcol=x, ycol=y)["markers"]
+    row = {marker["label"]: int(marker["plot_row"]) for marker in markers}
+
+    return experiment.plot_df[[x, y]].values[[row[name] for name in PC1]]
+
+
+def drawn_at(traj: TrajectoryPage, **points) -> str:
+    """Which of the named ``points`` the path drawn goes through, to three decimals."""
+    path = traj.path_xy()
+    for name, xy in points.items():
+        if path.shape == xy.shape and np.abs(path - xy).max() < 1e-3:
+            return name
+
+    return "elsewhere"
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +296,399 @@ class TestTrajectoryPageKeepsTheLastChoice:
         assert after["enabled"]["random"] and after["enabled"]["neighbours"]
         assert (after["locked_sets"], after["plot_note"]) == ([], "")
         assert row in [button["row"] for button in after["picker"]]
+
+    @pytest.mark.parametrize("late", ["answered", "failed"])
+    def test_a_late_reply_for_earlier_axes_leaves_the_volumes_at_their_places(
+        self, traj, dashboard_experiment, browser_problems, late
+    ):
+        """Another x axis, then another y axis before the markers of the analyze
+        volumes for the first pair of axes have come; those come last. The PC1 volumes
+        stay at their places on the axes chosen last, also through Reset, and no failure
+        is named. (The late reply was taken: its places replaced those of the axes on
+        the plot, or, when it failed, it took them away and named its failure.)
+        """
+        browser_problems.allow(r"HTTP 500 GET /api/volume_viewer/analyze_markers")
+        places = pc1_places(dashboard_experiment, "z0", "z1")
+        with HeldReplies(traj.page, _MARKERS, _first(lambda request: True)) as held:
+            traj.choose("sx", "z0")
+            held.wait_for(1)
+            traj.choose("sy", "z1")
+            traj.wait_for_path(places)
+
+            if late == "answered":
+                held.release(0)
+            else:
+                held.fail(0)
+
+        traj.settle()
+        assert traj.state("axes", "list_ids", "error_line") == {
+            "axes": ["z0", "z1"],
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+        traj.reset()
+        assert traj.state("list_ids", "error_line") == {
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+    def test_a_failure_for_axes_the_plot_has_left_is_not_named(
+        self, traj, dashboard_experiment, browser_problems
+    ):
+        """Another x axis, then another y axis while the markers of the analyze volumes
+        for the first pair of axes are on their way; they fail while the plot is drawn
+        for the new pair, before that pair's own markers are asked for. The failure is
+        not named (it is of the last refresh asked for, but for axes the plot no longer
+        has), nor logged, and the PC1 volumes are then drawn at their places on the new
+        axes.
+        """
+        browser_problems.allow(r"HTTP 500 GET /api/volume_viewer/analyze_markers")
+        places = pc1_places(dashboard_experiment, "z0", "z1")
+        with HeldReplies(traj.page, _MARKERS, _first(lambda request: True)) as held:
+            traj.choose("sx", "z0")
+            held.wait_for(1)
+            with HeldReplies(traj.page, _PLOT, lambda r: "y=z1" in r.url) as plot:
+                traj.choose("sy", "z1")
+                plot.wait_for(1)
+                held.fail(0)
+                held.requests[0].response()
+                traj.wait_drawn()  # and the steps the page takes on the reply
+                meanwhile = traj.state("error_line")
+
+        traj.wait_for_path(places)
+        traj.settle()
+        assert meanwhile == {"error_line": ""}
+        assert traj.state("axes", "list_ids", "error_line") == {
+            "axes": ["z0", "z1"],
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+    def test_markers_coming_after_a_failed_refresh_for_their_axes_are_taken(
+        self, traj, dashboard_experiment, browser_problems
+    ):
+        """Another x axis, whose markers of the analyze volumes are slow to come; the
+        direct tab and back meanwhile, whose refresh of the markers, for the same axes,
+        fails first. When the slow markers come, the PC1 volumes are drawn at their
+        places on these axes and the failure is gone, also through Reset. (Only the
+        last refresh's reply was taken: the volumes stayed at their particles, and the
+        failure stayed named.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_markers",
+            r"analyze volume markers request failed",
+        )
+        places = pc1_places(dashboard_experiment, "z0", "PC2")
+        asked = _markers_asked(traj)
+        with HeldReplies(traj.page, _MARKERS) as held:
+            with traj.overlapping():
+                traj.choose("sx", "z0")
+                held.wait_for(1)
+                traj.wait_drawn()  # and the steps the page takes once it is drawn
+                traj.choose_tab("direct")
+                traj.wait_state("s.tab === 'direct'")
+                traj.wait_drawn()
+                traj.choose_tab("waypoint")
+                held.wait_for(2)
+
+            held.fail(1)
+            traj.wait_state("s.error_line !== ''")
+            held.release(0)
+
+        traj.settle()
+        assert traj.comes_to("s.error_line === ''"), traj.state("error_line")
+        assert asked == ["x=z0&y=PC2", "x=z0&y=PC2"]
+        assert traj.state("axes", "list_ids", "error_line") == {
+            "axes": ["z0", "PC2"],
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+        traj.reset()
+        assert traj.state("list_ids", "error_line") == {
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+    @pytest.mark.parametrize("failing", ["the later, first", "the earlier, last"])
+    def test_two_returns_to_the_waypoint_tab_end_at_the_places_if_a_refresh_fails(
+        self, traj, dashboard_experiment, browser_problems, failing
+    ):
+        """The direct tab, then the waypoint tab twice in a row: each return asks for
+        the markers of the analyze volumes again, for the axes on the plot. One of the
+        two refreshes fails, and the other one's reply comes after it, or before it.
+        The PC1 volumes end at their places with no failure named, also through Reset:
+        markers for these axes are taken whenever they come, and a failure is neither
+        named nor logged once a later refresh has been asked for. (When the later
+        refresh failed first, the earlier one's markers were left alone, and the
+        failure stayed named.)
+        """
+        browser_problems.allow(r"HTTP 500 GET /api/volume_viewer/analyze_markers")
+
+        if failing == "the later, first":
+            browser_problems.allow(r"analyze volume markers request failed")
+
+        places = pc1_places(dashboard_experiment, "PC1", "PC2")
+        traj.choose_tab("direct")
+        asked = _markers_asked(traj)
+        with HeldReplies(traj.page, _MARKERS) as held:
+            with traj.overlapping():
+                traj.choose_tab("waypoint")
+                held.wait_for(1)
+                traj.choose_tab("direct")
+                traj.wait_state("s.tab === 'direct'")
+                traj.choose_tab("waypoint")
+                held.wait_for(2)
+
+            if failing == "the later, first":
+                held.fail(1)
+                traj.wait_state("s.error_line !== ''")
+                held.release(0)
+            else:
+                held.release(1)
+                traj.wait_for_path(places)  # the later refresh's markers are taken
+                held.fail(0)
+
+        traj.settle()
+        assert traj.comes_to("s.error_line === ''"), traj.state("error_line")
+        assert asked == ["x=PC1&y=PC2", "x=PC1&y=PC2"]
+        assert traj.state("list_ids", "error_line") == {
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+        traj.reset()
+        assert traj.state("list_ids", "error_line") == {
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+    def test_an_earlier_refresh_answered_last_leaves_the_places_of_the_later_one(
+        self, traj, dashboard_experiment
+    ):
+        """The direct tab, then the waypoint tab twice in a row: each return asks for
+        the markers of the analyze volumes again. The later refresh is answered first;
+        the earlier one comes last, with other places (as if analyze had written its
+        files again in between). The PC1 volumes stay at the later refresh's places:
+        an earlier reply never replaces the markers of a later one.
+        """
+        places = pc1_places(dashboard_experiment, "PC1", "PC2")
+
+        def moved(body) -> None:
+            for marker in body["markers"]:
+                if marker.get("xy") is not None:
+                    marker["xy"] = [marker["xy"][0] + 0.5, marker["xy"][1] + 0.5]
+
+        traj.choose_tab("direct")
+        with HeldReplies(traj.page, _MARKERS) as held:
+            with traj.overlapping():
+                traj.choose_tab("waypoint")
+                held.wait_for(1)
+                traj.choose_tab("direct")
+                traj.wait_state("s.tab === 'direct'")
+                traj.choose_tab("waypoint")
+                held.wait_for(2)
+
+            held.release(1)
+            traj.wait_for_path(places)
+            held.release_changed(0, moved)
+            held.requests[0].response()
+
+        traj.settle()
+        assert {
+            **traj.state("list_ids", "error_line"),
+            "drawn at": drawn_at(traj, places=places, moved=places + 0.5),
+        } == {"list_ids": PC1, "error_line": "", "drawn at": "places"}
+
+    @pytest.mark.parametrize("late", ["answered", "failed", "after a failed refresh"])
+    def test_markers_coming_after_a_colour_change_put_the_path_where_they_say(
+        self, traj, dashboard_experiment, browser_problems, late
+    ):
+        """Another x axis, whose markers of the analyze volumes are slow to come, then
+        the plot coloured by k-means labels, which asks for none. When the markers
+        come, the PC1 volumes are drawn at their places on the new axes; when they
+        fail, at their particles there, and the failure is named. Also so when the
+        direct tab and back asked for the markers again meanwhile and that refresh
+        failed first: the slow markers then take its failure away. (The path stayed
+        where the plot's drawing for the colour had put it: at the places of the axes
+        before, or at the particles of the failed refresh, whose failure the markers
+        took away.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_markers",
+            r"analyze volume markers request failed",
+        )
+        told = "Could not load analyze volume positions for these axes"
+        with HeldReplies(traj.page, _MARKERS) as held:
+            with traj.overlapping():
+                traj.choose("sx", "z0")
+                held.wait_for(1)
+                traj.wait_drawn()  # and the steps the page takes once it is drawn
+
+                if late == "after a failed refresh":
+                    traj.choose_tab("direct")
+                    traj.wait_state("s.tab === 'direct'")
+                    traj.wait_drawn()
+                    traj.choose_tab("waypoint")
+                    held.wait_for(2)
+                    held.fail(1)
+                    traj.wait_state("s.error_line !== ''")
+
+                with traj.page.expect_response(
+                    lambda r: "/api/scatter?" in r.url and "color=labels" in r.url
+                ):
+                    traj.choose("sc", "labels")
+                traj.wait_state(
+                    "s.plot_colour === 'k-means labels' && s.busy.indexOf('plot') < 0"
+                )
+                traj.wait_drawn()  # and the steps the page takes once it is drawn
+
+            if late == "failed":
+                held.fail(0)
+            else:
+                held.release(0)
+
+        traj.settle()
+        failed = late == "failed"
+        error_line = f"{told}: simulated failure" if failed else ""
+        assert traj.comes_to(f"s.error_line === {json.dumps(error_line)}"), traj.state(
+            "error_line"
+        )
+        assert {
+            **traj.state("axes", "list_ids", "error_line"),
+            "drawn at": drawn_at(
+                traj,
+                places=pc1_places(dashboard_experiment, "z0", "PC2"),
+                particles=pc1_particles(dashboard_experiment, "z0", "PC2"),
+                places_before=pc1_places(dashboard_experiment, "PC1", "PC2"),
+            ),
+        } == {
+            "axes": ["z0", "PC2"],
+            "list_ids": PC1,
+            "error_line": error_line,
+            "drawn at": "particles" if failed else "places",
+        }
+
+    @pytest.mark.parametrize("earlier", ["answered", "failed"])
+    def test_an_earlier_reply_for_axes_chosen_again_draws_no_path_at_other_places(
+        self, traj, dashboard_experiment, browser_problems, earlier
+    ):
+        """Another x axis, whose markers of the analyze volumes are slow to come, then
+        the x axis the page opened on, whose markers come, then the other x axis again.
+        The markers asked for first come, or fail, while those asked for last are on
+        their way: the PC1 volumes are not drawn until those come, and then at their
+        places on the axes chosen. (The reply asked for first, not taken, laid the path
+        from the markers taken meanwhile: the PC1 volumes were drawn at their places on
+        the axes the page opened on.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_markers",
+            r"analyze volume markers request failed",
+        )
+        places = pc1_places(dashboard_experiment, "z0", "PC2")
+        with HeldReplies(traj.page, _MARKERS, lambda r: "x=z0" in r.url) as held:
+            with traj.overlapping():
+                traj.choose("sx", "z0")
+                held.wait_for(1)
+                traj.wait_state(
+                    "s.axes.join() === 'z0,PC2' && s.busy.indexOf('plot') < 0"
+                )
+                with traj.page.expect_response(
+                    lambda r: "/analyze_markers?" in r.url and "x=PC1" in r.url
+                ):
+                    traj.choose("sx", "PC1")
+                traj.wait_for_path(pc1_places(dashboard_experiment, "PC1", "PC2"))
+                traj.choose("sx", "z0")
+                held.wait_for(2)
+                traj.wait_state(
+                    "s.axes.join() === 'z0,PC2' && s.busy.indexOf('plot') < 0"
+                    " && s.path_points === 0"
+                )  # the path waits for the markers of these axes
+
+                if earlier == "answered":
+                    held.release(0)
+                else:
+                    held.fail(0)
+
+                held.requests[0].response()
+                drawn_early = traj.comes_to("s.path_points > 0")
+
+            held.release(1)
+
+        traj.settle()
+        assert {
+            "drawn before the last markers": drawn_early,
+            **traj.state("axes", "list_ids", "error_line"),
+            "drawn at": drawn_at(traj, places=places),
+        } == {
+            "drawn before the last markers": False,
+            "axes": ["z0", "PC2"],
+            "list_ids": PC1,
+            "error_line": "",
+            "drawn at": "places",
+        }
+
+    @pytest.mark.parametrize("markers", ["answered", "failed"])
+    def test_axes_chosen_while_the_catalog_loads_show_its_volumes_at_their_places(
+        self,
+        browser_page,
+        stand_in_server,
+        dashboard_experiment,
+        browser_problems,
+        markers,
+    ):
+        """Other axes chosen as the page opens, while the markers of the analyze
+        volumes, asked for the axes it opened with, are on their way; the plot is drawn
+        on the new axes before they come, or fail. The markers are asked for again, for
+        the new axes, and the PC1 traversal is drawn at its places there, with no
+        failure named, also through Reset. (The markers for the first axes were taken,
+        and the axes chosen ask for none of their own while the catalog loads: the
+        traversal stayed at the places of the first axes; when they failed, the catalog
+        was refused and the failure named.)
+        """
+        browser_problems.allow(r"HTTP 500 GET /api/volume_viewer/analyze_markers")
+        traj = TrajectoryPage(
+            browser_page, stand_in_server["url"], zdim=stand_in_server["zdim"]
+        )
+        places = pc1_places(dashboard_experiment, "z0", "z1")
+        asked = _markers_asked(traj)
+        with HeldReplies(browser_page, _MARKERS, _first(lambda request: True)) as held:
+            with traj.overlapping():
+                traj.open_until("s.axes.join() === 'PC1,PC2'")
+                held.wait_for(1)
+                traj.choose_axes("z0", "z1")
+            traj.wait_state("s.axes.join() === 'z0,z1' && s.busy.indexOf('plot') < 0")
+            traj.wait_drawn()  # and the steps the page takes once it is drawn
+
+            if markers == "answered":
+                held.release(0)
+            else:
+                held.fail(0)
+
+        traj.wait_state("s.viewer_message === ''")  # the catalog is in, or refused
+        traj.settle()
+        assert asked == ["x=PC1&y=PC2", "x=z0&y=z1"]
+        assert traj.state("axes", "list_ids", "error_line") == {
+            "axes": ["z0", "z1"],
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+        traj.reset()
+        assert traj.state("list_ids", "error_line") == {
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
 
 
 class TestTrajectoryPageWithDecodedVolumes:

@@ -878,16 +878,24 @@ class TestARunWithoutItsPc1Volumes:
         assert turns and all(t == [{"axis": "x", "degrees": 180}] for t in turns), turns
         assert traj.comes_to(AT_REST), traj.state("viewer", "panel", "viewer_message")
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="the PC1 traversal decoded and reversed, then Rotate X, or a visit to the "
-        "direct tab and back: the list and the slider stay reversed, all ready with "
-        "nothing owed, but the images come back in the order of the decode, so the "
-        "position listed as PC1·10 shows the volume decoded for PC1·1, and so on (a "
-        "Reverse back shows each its own again).",
+    @pytest.mark.parametrize(
+        "then",
+        [
+            pytest.param(
+                "Rotate X",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    raises=AssertionError,
+                    reason="the PC1 traversal decoded and reversed, then Rotate X: the "
+                    "list and the slider stay reversed, all ready with nothing owed, "
+                    "but the images come back in the order of the decode, so the "
+                    "position listed as PC1·10 shows the volume decoded for PC1·1, and "
+                    "so on (a Reverse back shows each its own again).",
+                ),
+            ),
+            "a visit to the direct tab",
+        ],
     )
-    @pytest.mark.parametrize("then", ["Rotate X", "a visit to the direct tab"])
     def test_the_traversal_decoded_and_reversed_shows_each_points_volume(
         self, traj, then
     ):

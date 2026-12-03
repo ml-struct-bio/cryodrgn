@@ -191,6 +191,20 @@ _PATH_JS = """() => {
   return path ? [Array.from(path.x), Array.from(path.y)] : [[], []];
 }"""
 
+# Whether the path drawn goes through ``points`` ([x, y] each), in order, each to
+# ``within``.
+_PATH_THROUGH_JS = """([points, within]) => {
+  var gd = document.getElementById('scatter');
+  var path = ((gd && gd.data) || []).slice(1).find(function (t) {
+    return t && t.mode && t.mode.indexOf('lines') >= 0 && t.x;
+  });
+  var x = path ? Array.from(path.x) : [], y = path ? Array.from(path.y) : [];
+  return x.length === points.length && points.every(function (p, i) {
+    return Math.abs(x[i] - p[0]) <= within && Math.abs(y[i] - p[1]) <= within;
+  });
+}
+"""
+
 # The image at the slider's position ``j``, read once the page has painted it: the same
 # source in two successive animation frames.
 _SHOWN_IMAGE_JS = """(j) => new Promise(function (resolve) {
@@ -411,7 +425,10 @@ class TrajectoryPage(DashboardPage):
 
     def open_until(self, condition: str):
         """Go to the page and wait for ``condition`` (as in ``wait_state``) instead of for
-        a page that can be used: for journeys in which it does not get that far."""
+        a page that can be used: for journeys in which it does not get that far. Inside
+        ``overlapping()`` it does not wait for the requests to rest either: for journeys
+        that hold one the page makes as it opens.
+        """
         self.page.goto(
             self.base_url + self.path,
             wait_until="domcontentloaded",
@@ -419,7 +436,7 @@ class TrajectoryPage(DashboardPage):
         )
         self.wait_for_plot()
         self.wait_state(condition)
-        self.settle()
+        self._rest()
         return self
 
     def wait_ready(self) -> None:
@@ -523,6 +540,22 @@ class TrajectoryPage(DashboardPage):
         """The points of the path drawn on the plot, in order."""
         x, y = self.page.evaluate(_PATH_JS)
         return np.column_stack([x, y]).astype(np.float64).reshape(-1, 2)
+
+    def wait_for_path(self, points, *, within: float = 1e-3) -> None:
+        """Wait until the path drawn on the plot goes through ``points``, in order: for
+        a path the page draws once a reply it waits for has come.
+        """
+        points = np.asarray(points, dtype=np.float64).tolist()
+        try:
+            self.wait_until(_PATH_THROUGH_JS, [points, within])
+        except Exception as err:
+            if type(err).__name__ != "TimeoutError":
+                raise
+
+            raise PageStuck(
+                f"after {self.timeout_ms / 1000:.0f} s the path drawn went through "
+                f"{self.path_xy().tolist()}, not through {points}"
+            ) from None
 
     def plot_view(self) -> list:
         """The part of the plot in view: ``[[x from, x to], [y from, y to]]``."""

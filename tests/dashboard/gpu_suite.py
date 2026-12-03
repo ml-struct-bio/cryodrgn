@@ -281,10 +281,18 @@ OTHER_FILES = {
                 f"_them[{how}]"
                 for how in ("graph-succeeds", "line-fails")
             ),
+            # Particle sets taken off on the run trained here, where the particles
+            # nearest PC1 samples are often k-means centres too.
             *(
                 "test_a_particle_set_taken_off_while_points_are_added_stays_off"
-                f"[Other, it succeeds-{how}]"
+                f"[{case}-{how}-the fixture run]"
+                for case in ("Other, it succeeds", "PC1, it succeeds", "PC1, it fails")
                 for how in ("graph", "line")
+            ),
+            *(
+                "test_pc1_taken_off_with_nothing_else_chosen_leaves_no_volume"
+                f"[{when}-the fixture run]"
+                for when in ("owed", "rendered")
             ),
             # One drawing again of each kind, each with another viewer.
             *(

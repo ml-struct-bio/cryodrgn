@@ -299,12 +299,13 @@
     opts = opts || {};
     var includeCustom = opts.includeCustom !== false;
     var rowXY = this.hooks.rowXYForPlotRow;
+    var slotIdsAtShared = this.hooks.slotIdsAtSharedParticles;
     var markersByVolId = this.store.manualMarkersByVolId || {};
     var selected = this.store.manualSelectedVolIds || [];
     var activeCustom = this.store.manualActiveCustomPlotRows || [];
     var rows = [];
     var xy = [];
-    var volumeRows = [];
+    var particleRows = [];
     var i;
 
     function markerXY(marker, plotRow) {
@@ -332,13 +333,19 @@
         if (!volsByRow[pr]) volsByRow[pr] = [];
         volsByRow[pr].push(mk);
       }
+      // Where waypoints share a particle, the page says which position is which:
+      // after a Reverse they are not in the order of the selection there.
+      var told = typeof slotIdsAtShared === "function" ? slotIdsAtShared(rowList) : null;
       var out = [];
       for (var ri = 0; ri < rowList.length; ri++) {
         var want = Number(rowList[ri]);
         if (!Number.isFinite(want)) return null;
         var list = volsByRow[want];
         var found = null;
-        if (list && list.length) {
+        var id = told && told.length === rowList.length ? told[ri] : null;
+        if (id != null && selected.indexOf(id) >= 0) {
+          found = markerXY(markersByVolId[id], want);
+        } else if (id == null && list && list.length) {
           found = markerXY(list.shift(), want);
         } else if (typeof rowXY === "function") {
           found = rowXY(want);
@@ -360,18 +367,22 @@
       // Keep one path slot per selected volume, even when two volumes share a
       // nearest-particle plot_row (common for dense PC samples).
       rows.push(pr);
-      volumeRows.push(pr);
+      // A k-means volume is its particle: an Other particle there is the same
+      // waypoint. A PC sample's plot_row is only the particle nearest it.
+      if (marker.kind !== "pc") particleRows.push(pr);
       var pt = markerXY(marker, pr);
       if (pt) xy.push(pt);
     }
     if (includeCustom) {
+      var customRows = [];
       for (i = 0; i < activeCustom.length; i++) {
         var crow = Number(activeCustom[i]);
         if (!Number.isFinite(crow)
-            || volumeRows.indexOf(crow) >= 0
-            || rows.indexOf(crow) >= 0) {
+            || particleRows.indexOf(crow) >= 0
+            || customRows.indexOf(crow) >= 0) {
           continue;
         }
+        customRows.push(crow);
         rows.push(crow);
         if (typeof rowXY === "function") {
           var cpt = rowXY(crow);

@@ -326,6 +326,14 @@
   var directModeSetupPending = false;
   var pendingDirectEndpointSnapshot = null;
   var pendingDirectModeHandoff = null;
+  // The options of a hand-over to the direct tab whose catalog came, or failed, after
+  // other axes were chosen and before their plot laid the path on them: it finishes
+  // once the path is laid there (finishPreservedPath), or on the plot still shown once
+  // their plot fails (loadPlot).
+  var directModeSetupAfterPlot = null;
+  // True from an axis change until the plot of the axes chosen lays the path on them,
+  // or fails.
+  var pathAwaitsAxesChosen = false;
   var directTraceUi = new CryoDirectTraceUiState();
   // Alias of the DirectTraceUiState stale map (rebound after replace/clear).
   var trajVolumeStaleAt = {};
@@ -628,6 +636,9 @@
       },
       pathXYForOrderedRows: function(rows) {
         return manualPathXYForOrderedAnchorRows(rows);
+      },
+      slotIdsAtSharedParticles: function(rows) {
+        return manualSlotIdsAtSharedParticles(rows);
       },
       registerCustomPlotRows: function(rows, activate) {
         return registerManualCustomPlotRows(rows, activate);
@@ -1294,12 +1305,15 @@
       && pathIds.every(function(id) { return id != null && String(id) !== ""; }));
     // Undensified path with Other / random waypoints (or any path longer than
     // the catalog selection): one volume slot per waypoint id.
-    // Never take this when Trajectory-controls supplied an explicit pathN
-    // (4→12 densify must keep pathN=12). Never take leftover PC1×10 selection
-    // ids as the direct-trace path (that yields Decode 6 then Decode 2 and
-    // labels an interior tick "PC1 vol10").
+    // Never take this when Trajectory-controls supplied an explicit pathN other
+    // than the path's own slot count (4→12 densify must keep pathN=12). A pathN
+    // equal to that count takes it: below, a path with as many points as catalog
+    // volumes chosen looks to alignToPath like one slot per catalog volume, and
+    // gets their ids in every slot. Never take leftover PC1×10 selection ids as
+    // the direct-trace path (that yields Decode 6 then Decode 2 and labels an
+    // interior tick "PC1 vol10").
     if (!explicitDensifyArmed && !directTraceDensify
-        && explicitPathN < 2
+        && (explicitPathN < 2 || explicitPathN === pathIds.length)
         && pathIdsFullyPopulated
         && !manualCompactCatalogVolumePathActive()) {
       return {
@@ -3418,23 +3432,6 @@
     return false;
   }
 
-  function removeCustomVolIdsForPlotRows(plotRows) {
-    var removed = false;
-    (plotRows || []).forEach(function(row) {
-      row = Number(row);
-      if (!isFinite(row)) return;
-      var marker = manualMarkersByPlotRow[row];
-      if (!marker || marker.vol_id == null) return;
-      var volId = String(marker.vol_id);
-      var idx = manualSelectedVolIds.indexOf(volId);
-      if (idx >= 0) {
-        manualSelectedVolIds.splice(idx, 1);
-        removed = true;
-      }
-    });
-    return removed;
-  }
-
 
   function manualCatalogAnchorVolIdCount() {
     // Compact catalog mode: keep slider / Generate counts tied to selected
@@ -4692,17 +4689,102 @@
       if (!volsByRow[pr]) volsByRow[pr] = [];
       volsByRow[pr].push(String(id));
     });
+    var told = manualSlotIdsAtSharedParticles(rows);
     var ids = [];
     for (var i = 0; i < rows.length; i++) {
       var row = Number(rows[i]);
       var list = volsByRow[row];
-      if (list && list.length) {
+      if (told[i]) {
+        ids.push(told[i]);
+      } else if (list && list.length) {
         ids.push(list.shift());
       } else {
         ids.push(manualVolumeSlotIdForPlotRow(rows[i]));
       }
     }
     return ids;
+  }
+
+  // Whether the volume slot ``id`` holds a waypoint at particle ``plotRow``.
+  function slotIdIsAtPlotRow(id, plotRow) {
+    if (id == null) return false;
+    id = String(id);
+    plotRow = Number(plotRow);
+    if (id.indexOf("custom:") === 0) return Number(id.slice(7)) === plotRow;
+    var marker = manualMarkersByVolId[id];
+
+    return !!(marker && marker.plot_row != null && Number(marker.plot_row) === plotRow);
+  }
+
+  /**
+   * Which waypoint each position of the path is at a particle that two or more
+   * waypoints share: one slot id per row of ``rows``, null at particles not shared.
+   * They are the selected catalog volumes at the particle (PC samples it is the nearest
+   * particle of, a k-means volume made from it) and an Other particle there, unless a
+   * selected k-means volume is that particle (the two are then one waypoint). A
+   * selection and the visit orders put them in an order of their own there, but
+   * Reverse turns them, so path order cannot tell them apart. The volume slots can:
+   * Reverse turns them with the path, and the Original order puts its own identities
+   * into them before they are read (reorderManualPathToOriginalCatalogIndexOrder);
+   * Inexact and Exact leave them as they were. They are read while each holds a
+   * waypoint at the particle of its position, and a particle they do not tell is left
+   * to path order.
+   */
+  function manualSlotIdsAtSharedParticles(rows) {
+    var out = rows.map(function() { return null; });
+    var active = {};
+    (manualActiveCustomPlotRows || []).forEach(function(row) {
+      row = Number(row);
+      if (isFinite(row)) active[row] = true;
+    });
+    var volumesAt = {};
+    var volumeIsParticle = {};
+    manualSelectedVolIds.forEach(function(id) {
+      var marker = manualMarkersByVolId[id];
+      if (!marker || marker.plot_row == null) return;
+      var row = Number(marker.plot_row);
+      if (!isFinite(row)) return;
+      if (!volumesAt[row]) volumesAt[row] = [];
+      volumesAt[row].push(String(id));
+      if (marker.kind !== "pc") volumeIsParticle[row] = true;
+    });
+    var shared = {};
+    Object.keys(volumesAt).forEach(function(key) {
+      var row = Number(key);
+      var ids = volumesAt[row].slice();
+      if (active[row] && !volumeIsParticle[row]) {
+        ids.push(manualVolumeSlotIdForPlotRow(row));
+      }
+      if (ids.length >= 2) shared[row] = ids;
+    });
+    var sharedRows = Object.keys(shared);
+    var slots = sharedRows.length && trajSession ? trajSession.volumes() : null;
+    var held = slots ? slots.ids() : [];
+    if (held.length !== rows.length) return out;
+    for (var i = 0; i < rows.length; i++) {
+      if (!slotIdIsAtPlotRow(held[i], rows[i])) return out;
+    }
+
+    sharedRows.forEach(function(key) {
+      var row = Number(key);
+      var left = shared[row].slice();
+      var at = [];
+      rows.forEach(function(r, k) {
+        if (Number(r) === row) at.push(k);
+      });
+      if (at.length !== left.length) return;
+      var picked = [];
+      for (var k = 0; k < at.length; k++) {
+        var j = left.indexOf(String(held[at[k]]));
+        if (j < 0) return;
+        picked.push(left.splice(j, 1)[0]);
+      }
+      at.forEach(function(pos, k) {
+        out[pos] = picked[k];
+      });
+    });
+
+    return out;
   }
 
   /**
@@ -11210,16 +11292,39 @@
     return resetDirectTraversalFromCurrentEndpoints();
   }
 
-  function finishDirectModeSetupAfterCatalog() {
+  /**
+   * The direct tab, chosen while the catalog loaded, takes over the waypoint path
+   * handed to it (without one, the PC1 traversal's ends) once the catalog has come or
+   * failed, and once the path is laid on axes chosen since it was handed over (or
+   * their plot has failed). ``opts.afterLatentPoints`` runs once the latent points of
+   * its line have come.
+   */
+  function finishDirectModeSetupAfterCatalog(opts) {
+    opts = opts || {};
     if (!directModeSetupPending || isManualTraversalMode()) return;
+    // Other axes chosen since the path was handed over, their plot not drawn yet: the
+    // path is not laid on them, and the ends taken now would be those of the axes
+    // before. The plot's finishPreservedPath, or its failure, finishes the hand-over.
+    if (pendingDirectModeHandoff && pendingDirectModeHandoff.endpoints
+        && pendingDirectModeHandoff.axes !== analyzeMarkersQuery()
+        && pathAwaitsAxesChosen) {
+      directModeSetupAfterPlot = opts;
+      return;
+    }
+    directModeSetupAfterPlot = null;
     directModeSetupPending = false;
     var handoff = pendingDirectModeHandoff;
     pendingDirectModeHandoff = null;
     var snapshot = pendingDirectEndpointSnapshot;
     pendingDirectEndpointSnapshot = null;
     if (handoff && handoff.endpoints) {
+      // Other axes chosen while the catalog loaded: the ends of the path as it is laid
+      // on them.
+      var ends = handoff.axes === analyzeMarkersQuery()
+        ? handoff.endpoints
+        : (endpointsFromCurrentPath() || handoff.endpoints);
       applyPreservedScatterDirectPath(
-        handoff.endpoints,
+        ends,
         handoff.pathPointCount,
         handoff.endpointVolumeIds
       );
@@ -11251,7 +11356,8 @@
     fetchTrajectoryCoords({
       preserveGeneratedVolumes: deferredHandoffRestored,
       // Nearest (incl. forced for non-PC*/z* axes) must apply snapped traj_xy.
-      preserveDirectTracePathXY: keepDirectPath
+      preserveDirectTracePathXY: keepDirectPath,
+      afterReply: opts.afterLatentPoints
     });
   }
 
@@ -13426,9 +13532,21 @@
       return path.anchorRowsFromSelection({ includeCustom: true }).rows.slice();
     }
     var rows = manualCatalogSelectedPlotRows().slice();
+    // An Other particle is the same waypoint as a selected volume only when that
+    // volume is the particle (a k-means centre), not a PC sample nearest to it.
+    var taken = {};
+    manualSelectedVolIds.forEach(function(volId) {
+      var marker = manualMarkersByVolId[volId];
+      if (marker && marker.kind !== "pc" && marker.plot_row != null) {
+        taken[Number(marker.plot_row)] = true;
+      }
+    });
     for (var ci = 0; ci < manualActiveCustomPlotRows.length; ci++) {
       var crow = Number(manualActiveCustomPlotRows[ci]);
-      if (isFinite(crow) && rows.indexOf(crow) < 0) rows.push(crow);
+      if (isFinite(crow) && !taken[crow]) {
+        rows.push(crow);
+        taken[crow] = true;
+      }
     }
     return rows;
   }
@@ -13746,13 +13864,31 @@
     return bestIdx;
   }
 
+  // How many waypoints still chosen are at a particle. It can hold two: a PC
+  // sample's position (at the particle nearest the sample) and the particle itself,
+  // chosen as an Other particle.
+  function chosenWaypointsAtPlotRow(plotRow) {
+    plotRow = Number(plotRow);
+    return manualAnchorPlotRowsFromSelection().filter(function(row) {
+      return Number(row) === plotRow;
+    }).length;
+  }
+
   function insertPlotRowIntoManualTrajectory(plotRow) {
     plotRow = Number(plotRow);
-    if (!isFinite(plotRow) || trajIndicesForPlotRow(plotRow).length) return false;
+    if (!isFinite(plotRow)) return false;
+    var there = trajIndicesForPlotRow(plotRow);
+    if (there.length >= Math.max(1, chosenWaypointsAtPlotRow(plotRow))) return false;
     if (!ensureTrajPlotRowsAligned()) return false;
     var pt = scatterXYForPlotRow(plotRow);
     if (!pt) return false;
-    var idx = insertionIndexForPlotRowOnPath(plotRow);
+    // Beside a position already at the particle (after it, as a selection puts
+    // catalog volumes before Other particles); else where the path passes nearest.
+    // The Original order that the callers apply next gives an Other particle its
+    // typed place, which need not be beside the other position at its particle.
+    var idx = there.length
+      ? there[there.length - 1] + 1
+      : insertionIndexForPlotRowOnPath(plotRow);
     if (idx < 0) return false;
     idx = Math.max(0, Math.min(trajPlotRows.length, idx));
     var arrays = manualTrajectoryVolumeArrays();
@@ -13770,7 +13906,9 @@
     trajPlotRows = newRows;
     anchorTrajXY = newXY;
     if (anchorIndicesActive && anchorIndicesActive.length >= 2
-        && anchorIndicesActive.indexOf(plotRow) < 0) {
+        && anchorIndicesActive.filter(function(row) {
+          return Number(row) === plotRow;
+        }).length <= there.length) {
       if (!manualTrajectoryHasInteriorSamples()
           && anchorIndicesActive.length === trajPlotRows.length - 1) {
         var insertAt = Math.max(0, Math.min(anchorIndicesActive.length, idx));
@@ -13796,7 +13934,8 @@
 
   function addPlotRowsToManualTrajectory(plotRows) {
     var pending = (plotRows || []).map(function(row) { return Number(row); }).filter(function(row) {
-      return isFinite(row) && trajIndicesForPlotRow(row).length === 0;
+      return isFinite(row)
+        && trajIndicesForPlotRow(row).length < Math.max(1, chosenWaypointsAtPlotRow(row));
     });
     if (!pending.length || !ensureTrajPlotRowsAligned()) return false;
     pending.sort(function(a, b) {
@@ -13906,10 +14045,19 @@
   }
 
   function removePlotRowsFromManualTrajectory(rowsToRemove) {
+    // A particle stays on the path while a catalog volume still selected is there
+    // (two PC samples can share a nearest particle). A k-means centre is no such
+    // volume unless it is selected: the particle nearest a PC sample taken off can be
+    // a centre. An Other particle there loses its position too, its own or the one it
+    // shared with a k-means volume; the path rebuilt from the selection gives it one.
+    var selected = {};
+    manualCatalogSelectedPlotRows().forEach(function(row) {
+      selected[Number(row)] = true;
+    });
     var removeSet = {};
     (rowsToRemove || []).forEach(function(row) {
       row = Number(row);
-      if (isFinite(row) && !isCatalogAnchorPlotRow(row)) removeSet[row] = true;
+      if (isFinite(row) && !selected[row]) removeSet[row] = true;
     });
     if (!Object.keys(removeSet).length) return false;
     // Preserve the direct-line point → nearest-particle mapping that was
@@ -14182,10 +14330,9 @@
     }
   }
 
+  // An Other particle or a catalog volume taken off. A catalog volume at the same
+  // particle stays chosen: only a choice of that volume or of its set takes it off.
   function finishManualIndividualDeselection(plotRow) {
-    if (plotRow != null) {
-      removeCustomVolIdsForPlotRows([plotRow]);
-    }
     finishManualVolumeDeselection(plotRow != null ? [plotRow] : []);
   }
 
@@ -14251,7 +14398,6 @@
       manualActiveCustomPlotRows = manualActiveCustomPlotRows.filter(function(row) {
         return manualCustomPlotRows.indexOf(row) < 0;
       });
-      removeCustomVolIdsForPlotRows(manualCustomPlotRows);
       persistManualVolumeSelection();
       buildManualPickerRows();
       syncAnchorPathOrderUI();
@@ -14931,6 +15077,7 @@
     manualCoordsFlightGen++;
     manualBootstrapPending = false;
     directModeSetupPending = false;
+    directModeSetupAfterPlot = null;
     resetTrajectoryVolumeStaleState();
     mode = mode === "nearest" ? "nearest" : "direct";
     // Non-PC*/z* axes cannot use direct interpolation — enter snap-to-nearest.
@@ -15001,6 +15148,7 @@
             start: endpoints.start.slice(),
             end: endpoints.end.slice()
           },
+          axes: analyzeMarkersQuery(),  // the axes the ends are on
           pathPointCount: pathPointCount,
           endpointVolumeIds: preservedVolIds.slice()
         };
@@ -15054,6 +15202,7 @@
   function enterManualMode(prevMode) {
     directEndpointVolumeIds = [];
     directModeSetupPending = false;
+    directModeSetupAfterPlot = null;
     pendingDirectEndpointSnapshot = null;
     pendingDirectModeHandoff = null;
     resetTrajectoryVolumeStaleState();
@@ -15236,37 +15385,38 @@
    * PC / kmeans latent coordinates); Other / random indices use scatter
    * particle positions. Required after Original-order rewrites so PC1 points
    * are not snapped onto nearest-particle plot rows.
+   *
+   * Each position is decided as for the path's own points (anchorRowsFromSelection):
+   * where waypoints share a particle, the volume slots say which position is which
+   * (manualSlotIdsAtSharedParticles); elsewhere path order takes a selected volume at
+   * the particle first, and the particle itself once no volume is left there. A PC
+   * sample is drawn at its marker also where an Other particle is at its particle.
    */
   function manualPathXYForOrderedAnchorRows(orderedRows) {
     orderedRows = (orderedRows || []).map(Number).filter(function(row) {
       return isFinite(row);
     });
     if (orderedRows.length < 2) return null;
+    var selected = {};
     var volsByRow = {};
     (manualSelectedVolIds || []).forEach(function(id) {
+      selected[String(id)] = true;
       var row = plotRowForManualVolId(id);
       if (row == null || !isFinite(row)) return;
       row = Number(row);
       if (!volsByRow[row]) volsByRow[row] = [];
       volsByRow[row].push(String(id));
     });
+    var told = manualSlotIdsAtSharedParticles(orderedRows);
     var out = [];
-    var customSet = {};
-    (manualActiveCustomPlotRows || []).forEach(function(row) {
-      row = Number(row);
-      if (isFinite(row)) customSet[row] = true;
-    });
     for (var i = 0; i < orderedRows.length; i++) {
-      var want = Number(orderedRows[i]);
-      if (!isFinite(want)) return null;
+      var want = orderedRows[i];
       var list = volsByRow[want];
       var pt = null;
-      if (customSet[want]) {
-        pt = scatterXYForPlotRow(want);
-      }
-      if (!pt && list && list.length) {
-        var volId = list.shift();
-        pt = scatterXYForVolumeId(volId);
+      if (told[i] != null) {
+        if (selected[told[i]]) pt = scatterXYForVolumeId(told[i]);
+      } else if (list && list.length) {
+        pt = scatterXYForVolumeId(list.shift());
       }
       if (!pt) {
         pt = scatterXYForPlotRow(want);
@@ -16188,13 +16338,23 @@
     var slots = [];
     var seenVol = {};
     var seenCustom = {};
-    rows.forEach(function(row) {
+    // Where waypoints share a particle, the volume slots say which of its positions
+    // holds which (Reverse turns them): an Other particle keeps the place of its slot.
+    var told = manualSlotIdsAtSharedParticles(rows);
+    rows.forEach(function(row, i) {
       row = Number(row);
       if (!isFinite(row)) return;
       var list = volsByRow[row];
-      if (list && list.length) {
-        var volId = list.shift();
-        if (volId && selectedSet[volId] && !seenVol[volId]) {
+      var volId = null;
+      if (told[i]) {
+        if (list && list.indexOf(told[i]) >= 0) {
+          volId = list.splice(list.indexOf(told[i]), 1)[0];
+        }
+      } else if (list && list.length) {
+        volId = list.shift();
+      }
+      if (volId) {
+        if (selectedSet[volId] && !seenVol[volId]) {
           slots.push({ kind: "catalog", volId: volId, row: row });
           seenVol[volId] = true;
         }
@@ -16217,10 +16377,24 @@
       });
       seenVol[id] = true;
     });
+    // An Other particle at a selected k-means volume's particle is that volume's
+    // waypoint: it stays chosen, without a place of its own on the path.
+    var particleOfVolume = {};
+    manualSelectedVolIds.forEach(function(id) {
+      var marker = manualMarkersByVolId[id];
+      if (marker && marker.kind !== "pc" && marker.plot_row != null) {
+        particleOfVolume[Number(marker.plot_row)] = true;
+      }
+    });
+    var customAtVolumes = [];
     (manualActiveCustomPlotRows || []).forEach(function(row) {
       row = Number(row);
       if (!isFinite(row) || seenCustom[row] || !activeCustomSet[row]
           || manualCustomPlotRows.indexOf(row) < 0) {
+        return;
+      }
+      if (particleOfVolume[row]) {
+        customAtVolumes.push(row);
         return;
       }
       slots.push({ kind: "custom", row: row });
@@ -16268,19 +16442,33 @@
 
     var rewritten = PathApi.reorderSlotsByOriginalCatalogIndex(slots, manualCatalogById);
     var orderedRows = [];
+    var orderedIds = [];  // the volume slot of the waypoint at each of orderedRows
     rewritten.slots.forEach(function(slot) {
       if (!slot) return;
       if (slot.kind === "custom") {
         orderedRows.push(Number(slot.row));
+        orderedIds.push(manualVolumeSlotIdForPlotRow(slot.row));
         return;
       }
       var nextRow = plotRowForManualVolId(slot.volId);
       if (nextRow != null && isFinite(nextRow)) orderedRows.push(Number(nextRow));
       else if (slot.row != null && isFinite(slot.row)) orderedRows.push(Number(slot.row));
+      else return;
+      orderedIds.push(String(slot.volId));
     });
 
     manualSelectedVolIds = rewritten.volIds.slice();
-    manualActiveCustomPlotRows = rewritten.customRows.slice();
+    manualActiveCustomPlotRows = rewritten.customRows.concat(customAtVolumes);
+    // The volume slots take this order's identities before anything reads them: at a
+    // particle that waypoints share they say which position holds which
+    // (manualSlotIdsAtSharedParticles), and they still hold the order this one
+    // replaces. Only when they are the waypoints' own: a path with points added
+    // between its waypoints has more.
+    var volumes = trajSession ? trajSession.volumes() : null;
+    if (volumes && volumes.slotCount() === rows.length
+        && orderedIds.length === rows.length) {
+      volumes.alignToIds(orderedIds);
+    }
     if (manualSelectedVolIds.length >= 2) persistManualVolumeSelection();
     buildManualPickerRows();
     return orderedRows.length >= 2 ? orderedRows : null;
@@ -16385,7 +16573,9 @@
           seenVol[volId] = true;
         }
       }
-      if (manualCustomPlotRows.indexOf(row) >= 0 && !seenCustom[row]) {
+      // An order changes no choice: a particle taken off the Other set stays off,
+      // also where a PC sample's position is at it.
+      if (manualActiveCustomPlotRows.indexOf(row) >= 0 && !seenCustom[row]) {
         newActiveCustom.push(row);
         seenCustom[row] = true;
       }
@@ -16957,20 +17147,99 @@
     return q.length ? ("?" + q.join("&")) : "";
   }
 
-  function applyAnalyzeMarkersPayload(markers) {
+  /**
+   * The JSON of a reply that succeeded. A reply that failed (its HTTP status says so, or
+   * its ``ok`` is false) rejects, with the server's ``error`` as ``serverError``.
+   */
+  function succeededJson(r) {
+    return jsonReply(r).then(function(res) {
+      if (res.ok && res.j && res.j.ok !== false) return res.j;
+      var why = (res.j && res.j.error) || "";
+      var failure = new Error(why || ("HTTP " + r.status));
+      failure.serverError = why;
+      throw failure;
+    });
+  }
+
+  // The axes the markers' places (their xy) are on, as the query that asked for them
+  // (analyzeMarkersQuery); null when the markers have no places, and each is drawn at
+  // its particle on whatever axes the plot has.
+  var manualMarkersAxesQuery = null;
+
+  function applyAnalyzeMarkersPayload(markers, axesQuery) {
     manualMarkersByVolId = {};
     (markers || []).forEach(function(m) { manualMarkersByVolId[m.vol_id] = m; });
+    manualMarkersAxesQuery = axesQuery || null;
     buildManualMarkersByPlotRow();
   }
 
+  // The failure a load of the markers for the plot's axes left on the error line, as the
+  // text node the line shows: the next load that succeeds takes it away, unless a later
+  // message (each writes a node of its own) is there by then.
+  var markersFailureText = null;
+
+  function forgetMarkersFailure() {
+    var el = document.getElementById("traj-error-status");
+    if (markersFailureText && el && el.firstChild === markersFailureText) {
+      el.textContent = "";
+      el.hidden = true;
+    }
+    markersFailureText = null;
+  }
+
+  // The refreshes of the markers asked for so far, and the last of them whose markers
+  // were taken (0 before any): see refreshAnalyzeMarkersForCurrentAxes.
+  var analyzeMarkersRefreshCount = 0;
+  var analyzeMarkersRefreshTaken = 0;
+
+  /**
+   * The markers of the analyze volumes asked for again, for the plot's axes (other axes,
+   * or a waypoint session given back). When the request fails, the markers stay, and so
+   * do their places if they are on these axes (a session given back on the axes it was
+   * left on). Places on other axes go: each marker is then drawn at its particle on the
+   * new ones (scatterXYForVolumeId). The error line names the failure either way.
+   * A reply that comes once the plot has other axes is left alone, whether it succeeded
+   * or failed: it is not for these axes. Markers for the plot's axes are taken whenever
+   * they come, also after a later refresh for these axes failed (they hold the places,
+   * and take that failure off the error line), unless those of a later refresh were
+   * taken already. A failure is taken only while its refresh is the last one asked for:
+   * once the markers have been asked for again, the later reply says what holds.
+   */
   function refreshAnalyzeMarkersForCurrentAxes() {
-    return fetch(pageCfg.urls.apiVolumeViewerAnalyzeMarkers + analyzeMarkersQuery())
-      .then(function(r) { return r.json(); })
+    var axesQuery = analyzeMarkersQuery();
+    var refresh = ++analyzeMarkersRefreshCount;
+
+    return fetch(pageCfg.urls.apiVolumeViewerAnalyzeMarkers + axesQuery)
+      .then(succeededJson)
       .then(function(j) {
-        applyAnalyzeMarkersPayload((j && j.markers) ? j.markers : []);
+        if (axesQuery !== analyzeMarkersQuery()) return false;
+        if (refresh < analyzeMarkersRefreshTaken) return false;
+        analyzeMarkersRefreshTaken = refresh;
+        applyAnalyzeMarkersPayload(
+          Array.isArray(j.markers) ? j.markers : [], axesQuery
+        );
+        forgetMarkersFailure();
         return true;
       })
-      .catch(function(err) { console.error("[cryodrgn] analyze volume markers request failed", err); return false; });
+      .catch(function(err) {
+        if (refresh !== analyzeMarkersRefreshCount) return false;
+        if (axesQuery !== analyzeMarkersQuery()) return false;
+        console.error("[cryodrgn] analyze volume markers request failed", err);
+        if (axesQuery !== manualMarkersAxesQuery) {
+          var placeless = Object.keys(manualMarkersByVolId).map(function(volId) {
+            var marker = Object.assign({}, manualMarkersByVolId[volId]);
+            delete marker.xy;
+            return marker;
+          });
+          applyAnalyzeMarkersPayload(placeless, null);
+        }
+        var why = err && err.serverError;
+        setTrajFailure("Could not load analyze volume positions for these axes"
+          + (why ? ": " + why : "."));
+        var errorLine = document.getElementById("traj-error-status");
+        markersFailureText = errorLine && !errorLine.hidden ? errorLine.firstChild : null;
+        return false;
+      });
   }
 
   /* What the catalog says about ``analyze.N/pc1``: see ``analyze_pc1_volume_status``. */
@@ -17012,26 +17281,77 @@
     note.hidden = false;
   }
 
+  // The failure a load of the catalog left on the error line, as the text node the line
+  // shows: the next load that succeeds takes it away, unless a later message (each
+  // writes a node of its own) is there by then.
+  var catalogFailureText = null;
+
+  function forgetCatalogFailure() {
+    var el = document.getElementById("traj-error-status");
+    if (catalogFailureText && el && el.firstChild === catalogFailureText) {
+      el.textContent = "";
+      el.hidden = true;
+    }
+    catalogFailureText = null;
+  }
+
+  function nameCatalogFailure(failure) {
+    setTrajFailure(failure);
+    var el = document.getElementById("traj-error-status");
+    catalogFailureText = el && !el.hidden ? el.firstChild : null;
+  }
+
+  /**
+   * The catalog of analyze volumes and their markers for the plot's axes. Either reply
+   * failing leaves the page without the catalog (nothing of it is taken before both are
+   * in) and names the failure; Reset and the waypoint tab ask again. A waypoint path
+   * handed to the direct tab meanwhile is drawn there either way
+   * (finishDirectModeSetupAfterCatalog). Axes chosen while the markers are on their way
+   * ask for none of their own (the catalog is not loaded yet): the reply for the earlier
+   * axes, whether it succeeded or failed, is then left alone and the markers are asked
+   * for again, for the axes the plot has.
+   */
   function loadManualVolumeCatalog() {
     if (manualCatalogLoaded || manualCatalogLoading) return;
     manualCatalogLoading = true;
     setAnalyzeVolumeLoadStatus(true);
+    var catalogReply = null;
+    var markersAxesQuery = null;
+
+    function askForMarkers() {
+      var axesQuery = analyzeMarkersQuery();
+      return fetch(pageCfg.urls.apiVolumeViewerAnalyzeMarkers + axesQuery)
+        .then(succeededJson)
+        .then(function(j) {
+          if (axesQuery !== analyzeMarkersQuery()) return askForMarkers();
+          markersAxesQuery = axesQuery;
+          return j;
+        }, function(err) {
+          if (axesQuery !== analyzeMarkersQuery()) return askForMarkers();
+          throw err;
+        });
+    }
+
     fetch(pageCfg.urls.apiVolumeViewerAnalyzeVolumes + "?include_markers=0")
-      .then(function(r) { return r.json(); })
+      .then(succeededJson)
       .then(function(j) {
-        manualCatalog = (j && j.catalog) ? j.catalog.slice() : [];
-        manualCatalogPc1Status = (j && j.pc1_volumes) || null;
+        catalogReply = j;
+        return askForMarkers();
+      })
+      .then(function(j) {
+        var catalog = catalogReply.catalog;
+        manualCatalog = Array.isArray(catalog) ? catalog.slice() : [];
+        manualCatalogPc1Status = catalogReply.pc1_volumes || null;
         manualCatalogById = {};
         manualCatalog.forEach(function(e) { manualCatalogById[e.id] = e; });
         buildManualPickerRows();
         applyDefaultManualPc1Selection(false);
-        return fetch(pageCfg.urls.apiVolumeViewerAnalyzeMarkers + analyzeMarkersQuery());
-      })
-      .then(function(r) { return r.json(); })
-      .then(function(j) {
-        applyAnalyzeMarkersPayload((j && j.markers) ? j.markers : []);
+        applyAnalyzeMarkersPayload(
+          Array.isArray(j.markers) ? j.markers : [], markersAxesQuery
+        );
         manualCatalogLoaded = true;
         manualCatalogLoading = false;
+        forgetCatalogFailure();
         setAnalyzeVolumeLoadStatus(false);
         maybeMarkTrajDecodeRenderChromeReady();
         if (directModeSetupPending) {
@@ -17049,7 +17369,24 @@
         manualCatalogLoaded = false;
         manualCatalogLoading = false;
         setAnalyzeVolumeLoadStatus(false);
-        setTrajStatus("Could not load analyze volumes for manual selection.", false);
+        var why = err && err.serverError;
+        var failure = "Could not load analyze volumes for manual selection"
+          + (why ? ": " + why : ".");
+        nameCatalogFailure(failure);
+        // The direct tab, chosen while the catalog loaded, takes the waypoint path over
+        // now: its line between the path's ends needs no catalog volume. The status its
+        // latent points bring takes the failure off the error line: it is named again
+        // then, unless the catalog is asked for again or another message is there.
+        if (directModeSetupPending) {
+          finishDirectModeSetupAfterCatalog({
+            afterLatentPoints: function() {
+              var errorLine = document.getElementById("traj-error-status");
+              if (manualCatalogLoaded || manualCatalogLoading) return;
+              if (errorLine && !errorLine.hidden) return;
+              nameCatalogFailure(failure);
+            }
+          });
+        }
       });
   }
 
@@ -23730,6 +24067,8 @@
     }, 300);
   }
 
+  // ``opts.afterReply`` runs once the reply has been taken and shown (not after a
+  // failure, nor for a reply a later request has replaced).
   function fetchTrajectoryCoords(opts) {
     opts = opts || {};
     var colorsOnly = !!opts.colorsOnly;
@@ -23799,6 +24138,7 @@
             redrawTrajectoryOverlay();
             onTrajectoryPathCoordsReady();
           }
+          if (opts.afterReply) opts.afterReply();
         })
         .catch(function(err) {
           if (myIdA !== coordsRequestId) return;
@@ -23858,6 +24198,7 @@
           replacePathXY: !!opts.replacePathXY
         });
         if (!colorsOnly) onTrajectoryPathCoordsReady();
+        if (opts.afterReply) opts.afterReply();
       })
       .catch(function(err) {
         if (myId !== coordsRequestId) return;
@@ -24639,8 +24980,9 @@
                 // Never fall through to fetchTrajectoryCoords() / initDefault here —
                 // those densify or rebuild the path.
                 if (preserveTrajectoryState || reprojectPath) {
-                  function finishPreservedPath() {
-                    if (gen !== scatterLoadGeneration) return;
+                  // ``late``: the plot has been drawn again since, on the same axes.
+                  function finishPreservedPath(late) {
+                    if (gen !== scatterLoadGeneration && !late) return;
                     var preserved = false;
                     if (reprojectPath && reprojectTrajectoryPathToCurrentAxes()) {
                       preserved = true;
@@ -24666,6 +25008,12 @@
                         fetchTrajectoryCoords({ preserveGeneratedVolumes: true });
                       }
                     }
+                    // The path is laid on the axes chosen: a hand-over to the direct
+                    // tab that waited for it takes its ends there.
+                    pathAwaitsAxesChosen = false;
+                    if (directModeSetupAfterPlot) {
+                      finishDirectModeSetupAfterCatalog(directModeSetupAfterPlot);
+                    }
                     requestAnimationFrame(function() {
                       try { Plotly.Plots.resize(gd); } catch (e) { /* ignore */ }
                       scheduleTrajGlyphOverlaySync();
@@ -24675,7 +25023,18 @@
                   // rebuilding catalog trajectory geometry.
                   if (reprojectPath
                       && manualCatalogLoaded) {
-                    refreshAnalyzeMarkersForCurrentAxes().then(finishPreservedPath);
+                    // The plot drawn again meanwhile on these axes (another colour)
+                    // asks for no markers: the path is laid where this reply leaves
+                    // them all the same (at their places, or, failed, their particles),
+                    // unless the markers held have places on other axes: this reply
+                    // was not taken, those of a later refresh for other axes were.
+                    var markersAxesQuery = analyzeMarkersQuery();
+                    refreshAnalyzeMarkersForCurrentAxes().then(function() {
+                      var axes = analyzeMarkersQuery();
+                      finishPreservedPath(markersAxesQuery === axes
+                        && (manualMarkersAxesQuery === null
+                          || manualMarkersAxesQuery === axes));
+                    });
                   } else {
                     finishPreservedPath();
                   }
@@ -24749,7 +25108,15 @@
             console.error(e);
             cancelPendingTrajScatterAfterPlot();
             clearTrajScatterPlotWatchdog();
-            if (gen === scatterLoadGeneration) setRendering(false);
+            if (gen === scatterLoadGeneration) {
+              setRendering(false);
+              // The plot of the axes chosen is not drawn: a hand-over to the direct tab
+              // that waited for it takes its ends on the plot still shown.
+              pathAwaitsAxesChosen = false;
+              if (directModeSetupAfterPlot) {
+                finishDirectModeSetupAfterCatalog(directModeSetupAfterPlot);
+              }
+            }
             if (plotStatus) showTrajError(e.message || "Could not load scatter.", true);
           });
       });
@@ -24889,6 +25256,7 @@
       resetAnchorPathOrderToDefault();
     }
     syncTraversalModeButtonStates();
+    pathAwaitsAxesChosen = true;
     loadPlot({ preserveTrajectoryState: true, reprojectPath: true });
   }
   [sx, sy].forEach(function(s) {

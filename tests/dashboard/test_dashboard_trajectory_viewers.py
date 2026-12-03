@@ -18,6 +18,7 @@ driven in ``test_dashboard_trajectory_page.py``, the visit order in
 from __future__ import annotations
 
 import io
+import json
 import os
 from pathlib import Path
 
@@ -25,7 +26,10 @@ import numpy as np
 import pytest
 
 from cryodrgn.dashboard import particle_explorer
-from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
+from cryodrgn.dashboard.volume_slice_viewer import (
+    discover_analyze_volume_catalog,
+    discover_analyze_volume_markers,
+)
 from tests.dashboard.browser_support import HeldReplies
 from tests.dashboard.interface_pages.trajectory import TrajectoryPage
 from tests.dashboard.stand_ins import (
@@ -1250,11 +1254,18 @@ class TestFailuresAreShown:
     KEYWORD = "Decoding failed: the GPU is out of memory"
     PLAIN = "CUDA out of memory. Tried to allocate 2.00 GiB"
 
-    def fail(self, monkeypatch, what: str, message: str) -> None:
-        from cryodrgn.dashboard import particle_explorer, volume_slice_viewer
+    def fail(self, monkeypatch, what: str, message: str, error=RuntimeError) -> None:
+        """``what`` raises ``error(message)`` on the server. The routes of the analyze
+        catalog and of its markers answer a ``ValueError`` with 400, any other with 500.
+        """
+        from cryodrgn.dashboard import (
+            particle_explorer,
+            routes_explorer,
+            volume_slice_viewer,
+        )
 
         def failing(*args, **kwargs):
-            raise RuntimeError(message)
+            raise error(message)
 
         module, name = {
             "decode": (particle_explorer, "_decode_z_values_to_vol_paths"),
@@ -1263,15 +1274,73 @@ class TestFailuresAreShown:
                 volume_slice_viewer,
                 "render_landscape_cycle_static_views",
             ),
+            "catalog": (routes_explorer, "analyze_volumes_catalog_payload"),
+            "markers": (routes_explorer, "analyze_volume_markers_payload"),
         }[what]
         monkeypatch.setattr(module, name, failing)
 
-    def test_a_catalog_that_cannot_be_read_is_named(
-        self, browser_page, stand_in_server, browser_problems
+    @pytest.mark.parametrize(
+        "what, error",
+        [("catalog", RuntimeError), ("catalog", ValueError), ("markers", RuntimeError)],
+        ids=["catalog, 500", "catalog, 400", "markers, 500"],
+    )
+    def test_a_catalog_the_server_cannot_make_is_named_and_asked_for_again(
+        self, browser_page, stand_in_server, monkeypatch, browser_problems, what, error
+    ):
+        """The server cannot make the catalog of analyze volumes, or their markers on
+        the plot (here, a folder of analyze's it may not read), and says why in its
+        reply. The page names that failure, stays on the waypoint tab without a word
+        about a missing PC1 traversal and offers nothing to decode; Reset asks again,
+        and once the server can answer, the page shows the traversal and the failure is
+        gone. (The reply was read as an empty catalog: the page said that the run had no
+        PC1 traversal and moved to the direct tab, or, for the markers, offered ten
+        volumes with no path on the plot, and nothing asked again.)
+        """
+        reason = "[Errno 13] Permission denied: 'analyze.2/pc1'"
+        told = f"Could not load analyze volumes for manual selection: {reason}"
+        browser_problems.allow(
+            r"HTTP (400|500) GET /api/volume_viewer/analyze_",
+            r"analyze volume catalog request failed",
+        )
+        self.fail(monkeypatch, what, reason, error)
+        traj = TrajectoryPage(
+            browser_page, stand_in_server["url"], zdim=stand_in_server["zdim"]
+        )
+        traj.open_until("s.ticks >= 2 || s.error_line !== '' || s.note !== ''")
+        failed = traj.state(
+            "tab", "note", "error_line", "path_points", "ticks", "enabled"
+        )
+        failed["enabled"] = controls(failed, ("decode", "slider"))
+        assert failed == {
+            "tab": "waypoint",
+            "note": "",
+            "error_line": told,
+            "path_points": 0,
+            "ticks": 0,
+            "enabled": {"decode": False, "slider": False},
+        }
+
+        monkeypatch.undo()
+        traj.reset()
+        assert traj.state("tab", "list_ids", "path_points", "error_line", "note") == {
+            "tab": "waypoint",
+            "list_ids": PC1,
+            "path_points": 10,
+            "error_line": "",
+            "note": "",
+        }
+
+    @pytest.mark.parametrize("reply", ["not json", "ok false"])
+    def test_a_catalog_reply_that_is_not_json_or_says_it_failed_is_named(
+        self, browser_page, stand_in_server, browser_problems, reply
     ):
         """The reply to the request for the catalog of analyze volumes is not JSON (a
-        server that fell over). The page used to swallow it; now it says so where a user
-        reads it, and logs the cause."""
+        server that fell over), or JSON whose ``ok`` is false. The page used to swallow
+        the first and read the second as an empty catalog; now it says so where a user
+        reads it, with the server's reason when it gives one, and logs the cause. Reset
+        asks again, and once the catalog has come the failure is no longer named (it
+        stayed on the error line).
+        """
         browser_problems.allow(
             r"HTTP 500 GET /api/volume_viewer/analyze_volumes",
             r"analyze volume catalog request failed",
@@ -1283,18 +1352,482 @@ class TestFailuresAreShown:
             if message.type == "error"
             else None,
         )
+
+        if reply == "not json":
+            status, body, told = 500, "not json", "."
+        else:
+            reason = "[Errno 13] Permission denied: 'analyze.2/pc1'"
+            status, body = 200, json.dumps({"ok": False, "error": reason})
+            told = f": {reason}"
+
+        catalog = "**/api/volume_viewer/analyze_volumes?**"
         browser_page.route(
-            "**/api/volume_viewer/analyze_volumes?**",
-            lambda route: route.fulfill(status=500, body="not json"),
+            catalog, lambda route: route.fulfill(status=status, body=body)
         )
         traj = TrajectoryPage(browser_page, stand_in_server["url"])
-        traj.open_until("s.error_line !== ''")
-        assert traj.state("error_line", "path_points", "busy") == {
-            "error_line": "Could not load analyze volumes for manual selection.",
+        traj.open_until("s.error_line !== '' || s.note !== ''")
+        assert traj.state("tab", "note", "error_line", "path_points", "busy") == {
+            "tab": "waypoint",
+            "note": "",
+            "error_line": f"Could not load analyze volumes for manual selection{told}",
             "path_points": 0,
             "busy": [],
         }
         assert any("analyze volume catalog request failed" in line for line in logged)
+
+        browser_page.unroute(catalog)
+        traj.reset()
+        assert traj.state("list_ids", "error_line") == {
+            "list_ids": PC1,
+            "error_line": "",
+        }
+
+    @pytest.mark.parametrize("reply", ["an error", "none"])
+    def test_other_axes_chosen_while_the_markers_fail_draw_the_path_on_them(
+        self, traj, dashboard_experiment, monkeypatch, browser_problems, reply
+    ):
+        """Other axes chosen, and the markers of the analyze volumes for them cannot be
+        had: the PC1 traversal is drawn on the new axes, each volume at its particle,
+        the failure is named, and Reset keeps the traversal there. The next axes, once
+        the markers come again, put each volume back at its place and take the failure
+        away. (An error reply was read as no markers: nothing was named, and Reset left
+        no path; with no reply the path stayed where the old axes had it.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_markers",
+            r"request failed: .* GET /api/volume_viewer/analyze_markers",
+            r"analyze volume markers request failed",
+        )
+        particle_of = {
+            m["label"]: m["plot_row"]
+            for m in discover_analyze_volume_markers(dashboard_experiment)
+        }
+        umap = dashboard_experiment.plot_df[["UMAP1", "UMAP2"]].values
+        particles = umap[[particle_of[name] for name in PC1]]
+        places = traj.path_xy()
+
+        def drawn_at(points) -> bool:
+            """Whether the path drawn goes through ``points`` (to three decimals)."""
+            path = traj.path_xy()
+            close = path.shape == points.shape and np.abs(path - points).max() < 1e-3
+
+            return bool(close)
+
+        markers = "**/api/volume_viewer/analyze_markers?**"
+
+        if reply == "an error":
+            reason = "[Errno 13] Permission denied: 'analyze.2/pc1'"
+            self.fail(monkeypatch, "markers", reason)
+            told = f"Could not load analyze volume positions for these axes: {reason}"
+        else:
+            traj.page.route(markers, lambda route: route.abort())
+            told = "Could not load analyze volume positions for these axes."
+
+        traj.choose_axes("UMAP1", "UMAP2")
+        failed = traj.state("axes", "list_ids", "error_line")
+        assert {**failed, "drawn at the particles": drawn_at(particles)} == {
+            "axes": ["UMAP1", "UMAP2"],
+            "list_ids": PC1,
+            "error_line": told,
+            "drawn at the particles": True,
+        }, traj.path_xy()
+
+        traj.reset()
+        kept = traj.state("list_ids", "error_line")
+        assert {**kept, "drawn at the particles": drawn_at(particles)} == {
+            "list_ids": PC1,
+            "error_line": told,
+            "drawn at the particles": True,
+        }, traj.path_xy()
+
+        if reply == "an error":
+            monkeypatch.undo()
+        else:
+            traj.page.unroute(markers)
+
+        traj.choose_axes("PC1", "PC2")
+        back = traj.state("list_ids", "error_line")
+        assert {**back, "drawn at their places": drawn_at(places)} == {
+            "list_ids": PC1,
+            "error_line": "",
+            "drawn at their places": True,
+        }, traj.path_xy()
+
+    @pytest.mark.parametrize("reply", ["an error", "none"])
+    def test_a_session_given_back_while_the_markers_fail_keeps_the_volumes_in_place(
+        self, traj, monkeypatch, browser_problems, reply
+    ):
+        """The waypoint tab gives back its path on the axes it was left on, and the
+        markers of the analyze volumes, asked for again, cannot be had. Their places
+        are still those of these axes: the PC1 volumes stay there, also through Reset,
+        and the failure is named. Once the markers come again the failure is gone. (A
+        failure took every place away, and the volumes moved to their particles.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_markers",
+            r"request failed: .* GET /api/volume_viewer/analyze_markers",
+            r"analyze volume markers request failed",
+        )
+        places = traj.path_xy()
+        markers = "**/api/volume_viewer/analyze_markers?**"
+        traj.choose_tab("direct")
+
+        if reply == "an error":
+            reason = "[Errno 13] Permission denied: 'analyze.2/pc1'"
+            self.fail(monkeypatch, "markers", reason)
+            told = f"Could not load analyze volume positions for these axes: {reason}"
+        else:
+            traj.page.route(markers, lambda route: route.abort())
+            told = "Could not load analyze volume positions for these axes."
+
+        traj.choose_tab("waypoint")
+        assert traj.state("tab", "axes", "list_ids", "error_line") == {
+            "tab": "waypoint",
+            "axes": ["PC1", "PC2"],
+            "list_ids": PC1,
+            "error_line": told,
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+        traj.reset()
+        assert traj.state("list_ids", "error_line") == {
+            "list_ids": PC1,
+            "error_line": told,
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+        if reply == "an error":
+            monkeypatch.undo()
+        else:
+            traj.page.unroute(markers)
+
+        traj.choose_tab("direct")
+        traj.choose_tab("waypoint")
+        assert traj.state("list_ids", "error_line") == {
+            "list_ids": PC1,
+            "error_line": "",
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+    def test_a_failure_named_after_a_markers_failure_stays_when_the_markers_come(
+        self, traj, monkeypatch, browser_problems
+    ):
+        """The PC1 volumes rendered; other axes, for which the markers of the analyze
+        volumes cannot be had; then a rotation of the images, which fails too: its
+        failure takes the place of theirs on the error line. The markers that come for
+        the next axes take away only a failure of their own: the rotation's is still
+        named.
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_markers",
+            r"HTTP 500 POST /api/",
+            r"console error: ",
+        )
+        places = traj.path_xy()
+        traj.decode()
+        reason = "[Errno 13] Permission denied: 'analyze.2/pc1'"
+        told = f"Could not load analyze volume positions for these axes: {reason}"
+        self.fail(monkeypatch, "markers", reason)
+        traj.choose_axes("UMAP1", "UMAP2")
+        assert traj.state("error_line") == {"error_line": told}
+
+        monkeypatch.undo()
+        self.fail(monkeypatch, "catalog render", self.KEYWORD)
+        traj.rotate_view()
+        assert traj.state("error_line") == {"error_line": self.KEYWORD}
+
+        traj.choose_axes("PC1", "PC2")
+        traj.wait_for_path(places)
+        assert traj.state("list_ids", "error_line") == {
+            "list_ids": PC1,
+            "error_line": self.KEYWORD,
+        }
+        np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+    @pytest.mark.parametrize("reply", ["an error", "not json"])
+    def test_a_path_handed_to_the_direct_tab_while_the_catalog_fails_is_drawn_there(
+        self, browser_page, stand_in_server, monkeypatch, browser_problems, reply
+    ):
+        """The catalog of analyze volumes cannot be had; particles typed in the waypoint
+        tab, then the direct tab. The direct tab draws its line between the typed
+        path's ends, with as many points, the catalog's failure still named, and Decode
+        decodes that line. (The direct tab waited for the catalog to take the path
+        over: it kept the typed particles as its path, with the points menu at its
+        default, and Decode decoded those particles. Then the line's latent points,
+        once come, took the failure off the error line.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_volumes",
+            r"analyze volume catalog request failed",
+        )
+        told = "Could not load analyze volumes for manual selection"
+
+        if reply == "an error":
+            self.fail(monkeypatch, "catalog", "[Errno 13] Permission denied: 'pc1'")
+            told += ": [Errno 13] Permission denied: 'pc1'"
+        else:
+            browser_page.route(
+                "**/api/volume_viewer/analyze_volumes?**",
+                lambda route: route.fulfill(status=500, body="not json"),
+            )
+            told += "."
+
+        traj = TrajectoryPage(
+            browser_page, stand_in_server["url"], zdim=stand_in_server["zdim"]
+        )
+        decodes = requests_to(traj, "/api/trajectory_volumes")
+        traj.open_until("s.error_line !== ''")
+        traj.type_anchors(SIX)
+        typed = traj.path_xy()
+        assert len(typed) == len(SIX)
+
+        traj.choose_tab("direct")
+        traj.wait_state("s.viewer_message === ''")  # the catalog's failure has come
+        traj.settle()
+        assert traj.state("tab", "path_points", "points_menu", "error_line") == {
+            "tab": "direct",
+            "path_points": len(SIX),
+            "points_menu": str(len(SIX)),
+            "error_line": told,
+        }
+        line = np.linspace(typed[0], typed[-1], len(SIX))
+        np.testing.assert_allclose(traj.path_xy(), line, atol=1e-3)
+
+        traj.decode()
+        asked = [
+            {key: body.get(key) for key in ("anchor_indices", "n_points")}
+            for body in decodes
+            if body.get("decode_job_id")
+        ]
+        assert asked[:1] == [{"anchor_indices": None, "n_points": len(SIX)}]
+
+    @pytest.mark.parametrize("catalog", ["fails", "comes"])
+    def test_a_path_handed_to_the_direct_tab_on_axes_chosen_meanwhile_is_drawn_on_them(
+        self,
+        browser_page,
+        stand_in_server,
+        dashboard_experiment,
+        browser_problems,
+        catalog,
+    ):
+        """The catalog of analyze volumes fails as the page opens; particles typed in
+        the waypoint tab, then the direct tab, which asks for the catalog again, and
+        another x axis while it waits for it. The catalog fails again, or comes: the
+        direct tab draws its line between the typed path's ends on the axes chosen,
+        with as many points, and names the catalog's failure if it failed. (The line
+        went between the places the ends had on the axes the path was handed over on.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_volumes",
+            r"analyze volume catalog request failed",
+        )
+        told = "Could not load analyze volumes for manual selection: simulated failure"
+        typed = dashboard_experiment.plot_df[["z0", "PC2"]].values[SIX]
+        traj = TrajectoryPage(
+            browser_page, stand_in_server["url"], zdim=stand_in_server["zdim"]
+        )
+        with HeldReplies(
+            browser_page,
+            "**/api/volume_viewer/**",
+            lambda request: "/api/volume_viewer/analyze_volumes?" in request.url,
+        ) as held:
+            with traj.overlapping():
+                traj.open_until("s.axes.join() === 'PC1,PC2'")
+                held.wait_for(1)
+
+            held.fail(0)
+            traj.wait_state(f"s.error_line === {json.dumps(told)}")
+            traj.settle()
+            traj.type_anchors(SIX)
+            with traj.overlapping():
+                traj.choose_tab("direct")
+                held.wait_for(2)
+                traj.choose("sx", "z0")
+                traj.wait_for_path(typed)  # the typed path on the new axes
+
+            if catalog == "fails":
+                held.fail(1)
+            else:
+                held.release(1)
+
+        traj.wait_state("s.viewer_message === ''")  # the catalog, or its failure
+        traj.settle()
+        assert traj.state(
+            "tab", "axes", "path_points", "points_menu", "error_line"
+        ) == {
+            "tab": "direct",
+            "axes": ["z0", "PC2"],
+            "path_points": len(SIX),
+            "points_menu": str(len(SIX)),
+            "error_line": told if catalog == "fails" else "",
+        }
+        line = np.linspace(typed[0], typed[-1], len(SIX))
+        np.testing.assert_allclose(traj.path_xy(), line, atol=1e-3)
+
+    @pytest.mark.parametrize("catalog", ["fails", "comes"])
+    def test_a_path_handed_over_before_the_axes_chosen_are_drawn_is_drawn_on_them(
+        self,
+        browser_page,
+        stand_in_server,
+        dashboard_experiment,
+        browser_problems,
+        catalog,
+    ):
+        """The catalog of analyze volumes fails as the page opens; particles typed in
+        the waypoint tab, then the direct tab, which asks for the catalog again, and
+        another x axis while it waits for it. The catalog fails again, or comes, before
+        the plot of the axes chosen is drawn: once it is, the direct tab draws its line
+        between the typed path's ends on those axes, with as many points, and names the
+        catalog's failure if it failed. (The line went between the places the ends had
+        on the axes the path was handed over on, and stayed there once the plot was
+        drawn.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_volumes",
+            r"analyze volume catalog request failed",
+        )
+        told = "Could not load analyze volumes for manual selection: simulated failure"
+        typed = dashboard_experiment.plot_df[["z0", "PC2"]].values[SIX]
+        traj = TrajectoryPage(
+            browser_page, stand_in_server["url"], zdim=stand_in_server["zdim"]
+        )
+        with HeldReplies(
+            browser_page,
+            "**/api/volume_viewer/**",
+            lambda request: "/api/volume_viewer/analyze_volumes?" in request.url,
+        ) as held:
+            with traj.overlapping():
+                traj.open_until("s.axes.join() === 'PC1,PC2'")
+                held.wait_for(1)
+
+            held.fail(0)
+            traj.wait_state(f"s.error_line === {json.dumps(told)}")
+            traj.settle()
+            traj.type_anchors(SIX)
+            with HeldReplies(
+                browser_page, "**/api/scatter?**", lambda r: "x=z0" in r.url
+            ) as plot:
+                with traj.overlapping():
+                    traj.choose_tab("direct")
+                    held.wait_for(2)
+                    traj.choose("sx", "z0")
+                    plot.wait_for(1)
+
+                    if catalog == "fails":
+                        held.fail(1)
+                    else:
+                        held.release(1)
+
+                    held.requests[1].response()
+                    traj.wait_state("s.viewer_message === ''")  # the catalog's reply
+
+        traj.wait_state("s.axes.join() === 'z0,PC2' && s.busy.indexOf('plot') < 0")
+        traj.settle()
+        assert traj.state(
+            "tab", "axes", "path_points", "points_menu", "error_line"
+        ) == {
+            "tab": "direct",
+            "axes": ["z0", "PC2"],
+            "path_points": len(SIX),
+            "points_menu": str(len(SIX)),
+            "error_line": told if catalog == "fails" else "",
+        }
+        line = np.linspace(typed[0], typed[-1], len(SIX))
+        np.testing.assert_allclose(traj.path_xy(), line, atol=1e-3)
+
+    @pytest.mark.parametrize("catalog", ["fails", "comes"])
+    def test_a_path_handed_over_while_the_plot_of_the_axes_chosen_fails_is_drawn(
+        self,
+        browser_page,
+        stand_in_server,
+        dashboard_experiment,
+        browser_problems,
+        catalog,
+    ):
+        """The catalog of analyze volumes fails as the page opens; particles typed in
+        the waypoint tab, then the direct tab, which asks for the catalog again, and
+        another x axis while it waits for it. The catalog fails again, or comes, and
+        then the plot of the axes chosen fails: the direct tab draws its line on the
+        plot still shown, with as many points as the typed path. 8 points chosen then
+        give a line of 8 points, and choosing the x axis of that plot again keeps
+        them, the line's ends at the typed path's ends. (The direct tab went on waiting
+        for the plot that failed: it kept the typed particles as its path, with the
+        points menu at its default; 8 points chosen then drew those particles at their
+        places on the axes chosen, and choosing the x axis again drew the line with 6
+        points.)
+        """
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_volumes",
+            r"analyze volume catalog request failed",
+            r"HTTP 500 GET /api/scatter",
+            r"simulated failure",
+        )
+        told = "Could not load analyze volumes for manual selection: simulated failure"
+        typed = np.asarray(
+            dashboard_experiment.plot_df[["PC1", "PC2"]].values[SIX], dtype=np.float64
+        )
+        traj = TrajectoryPage(
+            browser_page, stand_in_server["url"], zdim=stand_in_server["zdim"]
+        )
+        with HeldReplies(
+            browser_page,
+            "**/api/volume_viewer/**",
+            lambda request: "/api/volume_viewer/analyze_volumes?" in request.url,
+        ) as held:
+            with traj.overlapping():
+                traj.open_until("s.axes.join() === 'PC1,PC2'")
+                held.wait_for(1)
+
+            held.fail(0)
+            traj.wait_state(f"s.error_line === {json.dumps(told)}")
+            traj.settle()
+            traj.type_anchors(SIX)
+            with HeldReplies(
+                browser_page, "**/api/scatter?**", lambda r: "x=z0" in r.url
+            ) as plot:
+                with traj.overlapping():
+                    traj.choose_tab("direct")
+                    held.wait_for(2)
+                    traj.choose("sx", "z0")
+                    plot.wait_for(1)
+
+                    if catalog == "fails":
+                        held.fail(1)
+                    else:
+                        held.release(1)
+
+                    held.requests[1].response()
+                    traj.wait_state("s.viewer_message === ''")  # the catalog's reply
+                    plot.fail(0)
+                    plot.requests[0].response()
+
+        traj.settle()
+        once_failed = traj.state("tab", "path_points", "points_menu")
+        with traj.overlapping():
+            traj.choose_points(8)
+
+        traj.settle()
+        traj.choose("sx", "PC1")
+        traj.wait_state("s.axes.join() === 'PC1,PC2' && s.busy.indexOf('plot') < 0")
+        traj.settle()
+        # Only the ends: the axis change binds the line's inner points to particles.
+        path = traj.path_xy()
+        ends = np.asarray([path[0], path[-1]], dtype=np.float64)
+        assert {
+            "once the plot failed": once_failed,
+            **traj.state("tab", "path_points", "points_menu"),
+            "ends": np.round(ends, 3).tolist(),
+        } == {
+            "once the plot failed": {
+                "tab": "direct",
+                "path_points": len(SIX),
+                "points_menu": str(len(SIX)),
+            },
+            "tab": "direct",
+            "path_points": 8,
+            "points_menu": "8",
+            "ends": np.round([typed[0], typed[-1]], 3).tolist(),
+        }
 
     @pytest.mark.parametrize("what", ["decode", "render", "catalog render"])
     def test_a_failure_is_named_and_the_press_can_be_repeated(

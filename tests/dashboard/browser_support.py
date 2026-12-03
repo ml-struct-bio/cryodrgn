@@ -11,6 +11,7 @@ itself is loaded twice: by pytest as ``conftest`` and by the test files as
 ``tests.dashboard.conftest``.
 """
 
+import json
 import re
 import time
 
@@ -366,6 +367,17 @@ class HeldReplies:
             )
         except Exception:
             pass
+
+    def release_changed(self, index: int, change) -> None:
+        """Let a held request through and answer it with the server's reply, its JSON
+        changed by ``change`` (a function that changes it in place): a reply that says
+        something else than the server's would have said by then.
+        """
+        route, self.routes[index] = self.routes[index], None
+        response = route.fetch()
+        body = response.json()
+        change(body)
+        route.fulfill(response=response, body=json.dumps(body))
 
     def stop(self) -> None:
         """Stop holding: release what is held and let later requests pass."""

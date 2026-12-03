@@ -13,6 +13,9 @@ import os
 
 import numpy as np
 
+from cryodrgn.dashboard.data import load_experiment
+from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_markers
+
 from tests.dashboard.conftest import dashboard_linked_run
 from tests.dashboard.browser_support import HeldReplies
 from tests.dashboard.interface_pages.trajectory import TrajectoryPage
@@ -60,6 +63,34 @@ def linked_run(src: str, dst, epoch: int, *, pc1_volumes: bool = True) -> str:
         dashboard_linked_run(
             os.path.join(there, "pc1"), os.path.join(here, "pc1"), without=volumes
         )
+    return run
+
+
+def run_with_pc1_particles_as_kmeans_centres(src: str, dst) -> str:
+    """The run ``src`` as links at ``dst`` (see ``linked_run``) in which the particles
+    nearest PC1·2 and PC1·5 are k-means centres, as a run trained on a GPU can have
+    them: two particles are then both PC1 markers and k-means centres. Each that is
+    not a centre yet becomes that of the last cluster whose centre is neither, in a
+    ``centers_ind.txt`` of the run's own.
+    """
+    exp = load_experiment(src)
+    markers = discover_analyze_volume_markers(exp)
+    pc1 = [int(m["plot_row"]) for m in markers if m["vol_id"].startswith("pc1:")]
+    shared = [pc1[1], pc1[4]]
+    run = linked_run(src, dst, exp.epoch)
+    kmeans = os.path.join(f"analyze.{exp.epoch}", f"kmeans{exp.kmeans_folder_id}")
+    there, here = os.path.join(src, kmeans), os.path.join(run, kmeans)
+    os.unlink(here)
+    dashboard_linked_run(there, here, own=("centers_ind.txt",))
+    centres_file = os.path.join(here, "centers_ind.txt")
+    centres = [int(row) for row in np.atleast_1d(np.loadtxt(centres_file))]
+    free = [i for i, row in enumerate(centres) if row not in shared]
+    for row in shared:
+        if row not in centres:
+            centres[free.pop()] = row
+
+    np.savetxt(centres_file, centres, fmt="%d")
+
     return run
 
 

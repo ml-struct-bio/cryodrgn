@@ -16,7 +16,7 @@ from flask import (
     request,
 )
 
-from cryodrgn.dashboard.context import _request_json_dict
+from cryodrgn.dashboard.context import _request_json_dict, requested_path
 from cryodrgn.dashboard.data import DashboardExperiment
 from cryodrgn.dashboard.landscape_volpca import (
     LANDSCAPE_SKETCH_GIF_FRAMES_DEFAULT,
@@ -354,15 +354,15 @@ def api_trajectory_save_volumes():
         return jsonify(error="Choose an output folder."), 400
 
     try:
+        out_dir = requested_path(out_dir)
         saved = save_cached_volumes_to_dir(
             token,
             out_dir,
             filename_prefix="trajectory_volume",
             cache_order=data.get("cache_order"),
         )
-        return jsonify(
-            ok=True, out_dir=os.path.abspath(out_dir), files=saved, n_saved=len(saved)
-        )
+
+        return jsonify(ok=True, out_dir=out_dir, files=saved, n_saved=len(saved))
     except ValueError as err:
         return jsonify(error=str(err)), 400
     except OSError as err:
@@ -468,7 +468,12 @@ def api_trajectory_import_anchors():
         return jsonify(error="no file path provided"), 400
     if not server_path.lower().endswith(".txt"):
         return jsonify(error="select a .txt file"), 400
-    abs_path = os.path.abspath(server_path)
+
+    try:
+        abs_path = requested_path(server_path)
+    except ValueError as err:
+        return jsonify(error=str(err)), 400
+
     if not os.path.isfile(abs_path):
         return jsonify(error="file not found on server"), 400
 
@@ -502,7 +507,10 @@ def api_list_server_files():
         allowed_exts = {".txt"}
     root = os.path.abspath(e.workdir)
     if req_dir:
-        browse = os.path.abspath(req_dir)
+        try:
+            browse = requested_path(req_dir)
+        except ValueError as err:
+            return jsonify(error=str(err)), 400
     else:
         analyze_dir = os.path.join(root, f"analyze.{e.epoch}")
         browse = analyze_dir if os.path.isdir(analyze_dir) else root
@@ -1273,10 +1281,11 @@ def api_landscape_volpca_save_animations():
     if out_dir is not None and not isinstance(out_dir, str):
         return jsonify(error="out_dir must be a string or omitted."), 400
 
+    out_dir = (out_dir or "").strip()
     try:
         paths = save_landscape_animations(
             token,
-            out_dir if isinstance(out_dir, str) else None,
+            requested_path(out_dir) if out_dir else None,
             exp=e,
             landscape_epoch=le,
         )

@@ -13,9 +13,12 @@ import logging
 import operator
 import os
 import pickle
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from functools import partial
@@ -24,7 +27,13 @@ import pytest
 import torch
 
 import cryodrgn
-from cryodrgn.dashboard import decode_workers, particle_explorer
+from cryodrgn.dashboard import app as dash_app
+from cryodrgn.dashboard import (
+    chimerax_animation,
+    decode_workers,
+    particle_explorer,
+    tempdirs,
+)
 from cryodrgn.dashboard.app import create_app
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.decode_workers import DecodeWorkerError, DecodeWorkers
@@ -43,6 +52,7 @@ from tests.dashboard.stand_ins import (
 )
 from tests.dashboard.volumes_support import (
     ANALYZE,
+    CATALOG,
     EXPLORER,
     TRAJECTORY,
     Brake,
@@ -85,6 +95,30 @@ REQUESTS = {
     ),
 }
 
+# What a dashboard is asked once the folder it was started in is gone: decodes, a
+# drawing of several volumes at once (in its render processes), and what reads
+# analyze's text files.
+GONE = {
+    "the slice viewer": (SLICES, {"row": 3}),
+    "the explorer's grid": (EXPLORER, {"rows": [3, 7, 11], "mode": "static"}),
+    "analyze's volumes, drawn": (
+        CATALOG,
+        {"ids": ["kmeans:0", "kmeans:1"], "chimerax_cpus": 2},
+    ),
+    "analyze's volumes": ("/api/volume_viewer/analyze_volumes", None),
+    "the k-means centres as a path": (
+        "/api/trajectory_kmeans_centers",
+        {"x": "z0", "y": "z1", "mode": "direct"},
+    ),
+    "the volume landscape": ("/api/landscape_volpca/scatter", None),
+}
+
+# The entry that an editable install of setuptools (``pip install -e``) of a project
+# with a namespace package puts on ``sys.path``: a name of no folder, which the
+# install's path hook answers.
+EDITABLE_ENTRY = "__editable__.a_project_of_the_users-1.0.finder.__path_hook__"
+NAMESPACE = "a_namespace_of_the_users"
+
 
 @pytest.fixture(scope="module")
 def run_folder(dashboard_workdir, tmp_path_factory) -> str:
@@ -122,6 +156,32 @@ def workers():
     decode_workers.stop()
     yield decode_workers
     decode_workers.stop()
+
+
+@pytest.fixture
+def opened_again_after():
+    """The decode workers and the render processes of this process, opened again after
+    the test, for the tests that follow: a dashboard that the test serves to its end
+    closes them, as ``run_server`` does as it returns.
+    """
+    yield
+    decode_workers.reopen()
+    chimerax_animation.reopen_render_workers()
+
+
+@pytest.fixture
+def temporary_folder_of_its_own(tmp_path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """The dashboard's temporary folder (``session_root``), made for the test in a
+    temporary directory of its own, where the test may remove it: the folder this
+    process had is only forgotten for the length of the test.
+    """
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp))
+    monkeypatch.setattr(tempdirs, "_root", None)
+    monkeypatch.setattr(tempdirs, "_root_pid", None)
+
+    return tempdirs.session_root()
 
 
 @pytest.fixture
@@ -595,41 +655,171 @@ class TestWhatAWorkerIs:
         assert (facts["main script"], facts["own session"]) == (None, True)
         assert workers.pids() == {1: facts["pid"]} and facts["pid"] != os.getpid()
 
-    def test_a_worker_runs_no_file_of_the_folder_the_dashboard_runs_in(
+    def test_a_worker_runs_no_file_of_the_folder_it_starts_in(
         self, workers, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):
-        """The dashboard runs in a folder that holds a select.py (a usual name for a
-        script that selects particles): its worker uses the standard library's select,
-        and never runs that file.
+        """``python -c`` puts the folder it starts in first on its ``sys.path``, where a
+        select.py (a usual name for a script that selects particles) would be imported
+        in place of the standard library's before the worker takes the server's
+        ``sys.path``. Here workers start in a folder of the test's that holds one
+        (``decode_workers.FOLDER``; the dashboard's is the root of the file system,
+        where no user writes): the worker uses the standard library's select, and never
+        runs that file.
         """
         ran = tmp_path / "select.py ran"
         (tmp_path / "select.py").write_text(
             f"open({str(ran)!r}, 'w').close()\n"
-            "raise ImportError('the select.py of the folder the dashboard runs in')\n"
+            "raise ImportError('the select.py of the folder the worker starts in')\n"
         )
-        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(decode_workers, "FOLDER", str(tmp_path))
         facts = workers.call(0, worker_calls.facts)
 
         assert (facts["gpu"], ran.exists()) == (0, False)
 
-    def test_a_worker_starts_when_the_folder_the_dashboard_runs_in_is_gone(
-        self, workers
+    @pytest.mark.parametrize(
+        "started_before", [False, True], ids=["started after", "started before"]
+    )
+    def test_a_worker_decodes_once_the_folder_the_dashboard_runs_in_is_gone(
+        self, workers, tmp_path, monkeypatch: pytest.MonkeyPatch, started_before
     ):
-        """The dashboard runs from a notebook (``''`` on its ``sys.path``) and cannot
-        read the folder it runs in (``os.getcwd`` fails): a new worker still starts, and
-        takes the call. (A folder removed for real is another matter: a torch built
-        with Intel's MKL cannot be imported in it.)
+        """The dashboard runs from a notebook (``''`` on its ``sys.path``) in a folder
+        that is then removed. Its worker started before (a page that decodes starts it
+        as it opens), or starts after (a torch built with Intel's MKL cannot be imported
+        in a folder that is gone): either way it writes and reads the z file of a decode
+        (numpy's text files look up the folder they are read in).
         """
+        folder = tmp_path / "started here"
+        folder.mkdir()
+        monkeypatch.chdir(folder)
+        monkeypatch.setattr(sys, "path", ["", *sys.path])
 
-        def gone() -> str:
-            raise FileNotFoundError(2, "No such file or directory")
+        if started_before:
+            workers.call(0, worker_calls.facts)
 
-        with pytest.MonkeyPatch.context() as folder:
-            folder.setattr(sys, "path", ["", *sys.path])
-            folder.setattr(os, "getcwd", gone)
-            facts = workers.call(0, worker_calls.facts)
+        folder.rmdir()
+        written = workers.call(0, worker_calls.writes_z_values, str(tmp_path / "z.txt"))
 
-        assert (facts["gpu"], facts["pid"] != os.getpid()) == (0, True)
+        assert written == {"gpu": 0, "read back": [[1.0, 2.0]]}
+
+    def test_a_worker_alive_when_the_temporary_folder_is_removed_still_decodes(
+        self, workers, temporary_folder_of_its_own, tmp_path
+    ):
+        """A cleaner of /tmp removes the dashboard's temporary folder while a worker
+        lives (it removes folders left unused for days, and a worker that is called
+        lives on): the worker still writes and reads the z file of a decode.
+        """
+        workers.call(0, worker_calls.facts)
+        shutil.rmtree(temporary_folder_of_its_own)
+        written = workers.call(0, worker_calls.writes_z_values, str(tmp_path / "z.txt"))
+
+        assert written == {"gpu": 0, "read back": [[1.0, 2.0]]}
+
+    def test_a_worker_imports_code_from_a_folder_on_sys_path_by_a_relative_name(
+        self, workers, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A notebook puts the folder of its code on ``sys.path`` by a name relative to
+        the folder it runs in (``src``), and makes the dashboard there (``create_app``,
+        which does not move): its worker, which starts in another folder, imports that
+        code from that folder.
+        """
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "code_of_the_notebook.py").write_text("")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "path", ["src", *sys.path])
+        imported = workers.call(0, worker_calls.module_file, "code_of_the_notebook")
+
+        assert imported == os.path.join(os.getcwd(), "src", "code_of_the_notebook.py")
+
+    def test_a_worker_runs_the_code_of_a_checkout_the_server_found_by_its_folder(
+        self, workers, monkeypatch: pytest.MonkeyPatch
+    ):
+        """``python -c`` started in a checkout of cryodrgn finds it by the folder it
+        runs in (``''`` first on its ``sys.path``), and runs the dashboard, which moves
+        out of that folder as ``cryodrgn dashboard`` does: its worker still runs the
+        checkout's cryodrgn, not one installed in the environment.
+        """
+        monkeypatch.chdir(REPOSITORY)
+        checkout = os.path.realpath(REPOSITORY)
+        others = [
+            path for path in sys.path if path and os.path.realpath(path) != checkout
+        ]
+        monkeypatch.setattr(sys, "path", ["", *others])
+        monkeypatch.setenv("PATH", os.environ["PATH"])
+        monkeypatch.delenv("CHIMERAX_PATH", raising=False)
+        dash_app._work_in_a_folder_that_stays(os.getcwd())
+        imported = workers.call(0, worker_calls.module_file, "cryodrgn")
+
+        assert os.path.realpath(imported) == os.path.realpath(cryodrgn.__file__)
+
+    def test_a_namespace_package_of_an_editable_install_is_imported_after_the_move(
+        self, workers, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An editable install of a project of the user's puts on ``sys.path`` a name of
+        no folder (``EDITABLE_ENTRY``), which the install's path hook answers as it is,
+        for a namespace package of the project. The dashboard moves out of the folder
+        it was started in, as ``cryodrgn dashboard`` does: it still imports that
+        package, and so does its worker, in which the install's hook runs too.
+        """
+        project, folder = tmp_path / "project", tmp_path / "started here"
+        (project / NAMESPACE).mkdir(parents=True)
+        (project / NAMESPACE / "code_of_the_project.py").write_text("")
+        folder.mkdir()
+        monkeypatch.chdir(folder)
+        monkeypatch.setattr(sys, "path", [*sys.path, EDITABLE_ENTRY])
+        monkeypatch.setattr(sys, "path_hooks", list(sys.path_hooks))
+        monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+        monkeypatch.setenv("PATH", os.environ["PATH"])
+        monkeypatch.delenv("CHIMERAX_PATH", raising=False)
+        dash_app._work_in_a_folder_that_stays(os.getcwd())
+        asked = (EDITABLE_ENTRY, str(project), f"{NAMESPACE}.code_of_the_project")
+        try:
+            imported = {
+                "the dashboard": worker_calls.imported_through_a_path_hook(*asked),
+                "its worker": workers.call(
+                    0, worker_calls.imported_through_a_path_hook, *asked
+                ),
+            }
+        finally:
+            for name in [m for m in sys.modules if m.split(".")[0] == NAMESPACE]:
+                del sys.modules[name]
+        module = str(project / NAMESPACE / "code_of_the_project.py")
+
+        assert imported == {"the dashboard": module, "its worker": module}
+
+    def test_an_entry_of_a_folder_not_made_yet_names_none_of_the_roots_after_the_move(
+        self, workers, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A program put on ``sys.path`` a folder of its own that it has not made yet
+        (``tmp``). Once the dashboard moved to the root of the file system (here a
+        stand-in), that entry still names the program's folder, not the root's
+        ``tmp``, where any user of the machine may write: a module there is imported
+        neither by the dashboard nor by its worker.
+        """
+        root, folder = tmp_path / "root", tmp_path / "started here"
+        (root / "tmp").mkdir(parents=True)
+        (root / "tmp" / "planted_in_the_roots_tmp.py").write_text("")
+        folder.mkdir()
+        monkeypatch.setattr(decode_workers, "FOLDER", str(root))
+        monkeypatch.chdir(folder)
+        monkeypatch.setattr(sys, "path", [*sys.path, "tmp"])
+        monkeypatch.setattr(sys, "path_importer_cache", dict(sys.path_importer_cache))
+        monkeypatch.setenv("PATH", os.environ["PATH"])
+        monkeypatch.delenv("CHIMERAX_PATH", raising=False)
+        dash_app._work_in_a_folder_that_stays(os.getcwd())
+        imported = {}
+        for name, importing in (
+            ("the dashboard", worker_calls.module_file),
+            ("its worker", partial(workers.call, 0, worker_calls.module_file)),
+        ):
+            try:
+                imported[name] = importing("planted_in_the_roots_tmp")
+            except ModuleNotFoundError as err:
+                imported[name] = str(err)
+            finally:
+                sys.modules.pop("planted_in_the_roots_tmp", None)
+        missing = "No module named 'planted_in_the_roots_tmp'"
+
+        assert imported == {"the dashboard": missing, "its worker": missing}
 
 
 class TestWhatAWorkerAnswers:
@@ -1013,7 +1203,8 @@ def _started(pid: int):
 @pytest.mark.skipif(not os.path.isdir("/proc"), reason="reads /proc")
 class TestTheDashboardProcess:
     """``cryodrgn dashboard`` on stand-in GPUs, as a user starts it in a terminal: what
-    its decodes print there, and how it ends when it is stopped while it decodes.
+    its decodes print there, how it ends when it is stopped while it decodes, and what
+    it needs of the folder it was started in.
     """
 
     @pytest.mark.parametrize(
@@ -1105,3 +1296,251 @@ class TestTheDashboardProcess:
             "eval_vol's configuration": 2 if verbose else 0,
             "eval_vol's warnings": 2,
         }
+
+    @pytest.mark.parametrize(
+        "removed", ["the folder it was started in", "its temporary folder"]
+    )
+    def test_it_still_decodes_and_draws_once_this_folder_is_removed(
+        self, dashboard_workdir, tmp_path, removed
+    ):
+        """The folder it was started in is removed once the dashboard answers: its
+        decode worker and its render processes start after it is gone. Its temporary
+        folder is removed after a decode, as a cleaner of /tmp removes folders left
+        unused for days: its decode worker started before, and goes on. Either way,
+        analyze's text files (the points of its volumes, the k-means centres) are read
+        after the folder is gone, and the decodes follow the options analyze made its
+        volumes with, not analyze's defaults.
+        """
+        run = run_with_landscape(dashboard_workdir, str(tmp_path / "run"))
+        folder = tmp_path / "started here"
+        folder.mkdir()
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        zdim = int(load_experiment(run).z.shape[1])
+        with fake_chimerax(zdim), StandInDashboard(
+            run, gpus=1, tmp_dir=str(tmp), options=["-v"], cwd=str(folder)
+        ) as dashboard:
+            dashboard.answering()
+            replies = {}
+
+            if removed == "the folder it was started in":
+                gone = [folder]
+            else:
+                replies["a decode before"] = dashboard.ask(*REQUESTS["one particle"])[0]
+                gone = list(tmp.glob("cryodrgn_dashboard_*"))
+
+            for path in gone:
+                shutil.rmtree(path)
+            for name, asked in GONE.items():
+                replies[name] = dashboard.ask(*asked)[0]
+            dashboard.process.send_signal(signal.SIGTERM)
+            dashboard.process.wait(timeout=60)
+            said = dashboard.printed()
+
+        assert {
+            "folders removed": len(gone),
+            "replies": replies,
+            "decodes follow analyze's volumes": "follow analyze's" in said,
+            "decodes follow analyze's defaults": "has no volume of analyze's" in said,
+        } == {
+            "folders removed": 1,
+            "replies": dict.fromkeys(replies, 200),
+            "decodes follow analyze's volumes": True,
+            "decodes follow analyze's defaults": False,
+        }
+
+    def test_its_render_processes_run_no_file_of_the_folder_it_was_started_in(
+        self, dashboard_workdir, tmp_path
+    ):
+        """The folder it is started in holds a select.py (a usual name for a script that
+        selects particles). Its render processes start with ``python -m``, which puts
+        the folder they start in first on their ``sys.path``: they use the standard
+        library's select, and never run that file.
+        """
+        run = run_with_landscape(dashboard_workdir, str(tmp_path / "run"))
+        folder = tmp_path / "started here"
+        folder.mkdir()
+        ran = tmp_path / "select.py ran"
+        (folder / "select.py").write_text(
+            f"open({str(ran)!r}, 'w').close()\n"
+            "raise ImportError('the select.py of the folder the dashboard runs in')\n"
+        )
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        zdim = int(load_experiment(run).z.shape[1])
+        with fake_chimerax(zdim), StandInDashboard(
+            run, gpus=1, tmp_dir=str(tmp), cwd=str(folder)
+        ) as dashboard:
+            status, _ = dashboard.answering().ask(*GONE["analyze's volumes, drawn"])
+
+        assert (status, ran.exists()) == (200, False)
+
+    def test_paths_given_relative_to_the_folder_it_was_started_in_are_that_folders(
+        self, dashboard_workdir, tmp_path
+    ):
+        """A user names a folder or a program relative to the folder the dashboard was
+        started in, as in its terminal: the trajectory creator's Save volumes asks for a
+        folder in a prompt, and ``CHIMERAX_PATH`` may be relative. They are that
+        folder's, while its process works in the root of the file system.
+        """
+        run = run_with_landscape(dashboard_workdir, str(tmp_path / "run"))
+        folder = tmp_path / "started here"
+        folder.mkdir()
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        zdim = int(load_experiment(run).z.shape[1])
+        here = os.path.realpath(folder)
+        with fake_chimerax(zdim) as fake, pytest.MonkeyPatch.context() as env:
+            chimerax = os.path.relpath(os.path.realpath(fake.path), here)
+            env.setenv("CHIMERAX_PATH", chimerax)
+            with StandInDashboard(
+                run, gpus=1, tmp_dir=str(tmp), cwd=str(folder)
+            ) as dashboard:
+                _, decoded = dashboard.answering().ask(TRAJECTORY, GENERATE)
+                cache = decoded["volume_cache_id"]
+                body = {"volume_cache_id": cache, "out_dir": "volumes"}
+                saved, said = dashboard.ask("/api/trajectory_save_volumes", body)
+                drawn, _ = dashboard.ask(*GONE["analyze's volumes, drawn"])
+
+        assert {
+            "saved": (saved, said.get("out_dir")),
+            "volumes in that folder": len(list(folder.glob("volumes/*.mrc"))),
+            "drawn": drawn,
+        } == {
+            "saved": (200, os.path.join(here, "volumes")),
+            "volumes in that folder": 7,
+            "drawn": 200,
+        }
+
+    @pytest.mark.parametrize("entry", ["bin", ""], ids=["a folder", "an empty entry"])
+    def test_chimerax_on_a_path_entry_relative_to_the_folder_it_was_started_in_draws(
+        self, dashboard_workdir, tmp_path, entry
+    ):
+        """``CHIMERAX_PATH`` may name ChimeraX alone, to be looked for on ``PATH``, and
+        ``PATH`` may hold a folder relative to the folder the dashboard was started in,
+        or an empty entry, which is that folder: as in its terminal, ChimeraX is found
+        there, by its render processes too, while they work in the root of the file
+        system.
+        """
+        run = run_with_landscape(dashboard_workdir, str(tmp_path / "run"))
+        folder = tmp_path / "started here"
+        (folder / entry).mkdir(parents=True, exist_ok=True)
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        zdim = int(load_experiment(run).z.shape[1])
+        with fake_chimerax(zdim) as fake, pytest.MonkeyPatch.context() as env:
+            program = folder / entry / "chimerax"
+            # Not a link: the fake finds its own files from its path.
+            program.write_text(f'#!/bin/sh\nexec {shlex.quote(fake.path)} "$@"\n')
+            program.chmod(0o755)
+            env.setenv("CHIMERAX_PATH", "chimerax")
+            env.setenv("PATH", os.pathsep.join([entry, os.environ["PATH"]]))
+            with StandInDashboard(
+                run, gpus=1, tmp_dir=str(tmp), cwd=str(folder)
+            ) as dashboard:
+                drawn, _ = dashboard.answering().ask(*GONE["analyze's volumes, drawn"])
+            started = [launch["status"] for launch in fake.launches()]
+
+        assert (drawn, started) == (200, [0, 0])  # the fake, once for each volume
+
+
+# ---------------------------------------------------------------------------
+# The dashboard run by a program, in the program's own process
+# ---------------------------------------------------------------------------
+
+
+class TestTheDashboardRunAgain:
+    """A program runs the dashboard in its own process, as a notebook does
+    (``run_server``, with Werkzeug's server replaced by a client of the app): it
+    returns once it is interrupted, as Werkzeug's server takes Ctrl-C for the end of
+    serving, and ends the decode workers and the render processes as it returns.
+    """
+
+    def test_run_again_it_decodes_and_draws_as_it_did_the_first_time(
+        self,
+        workers,
+        opened_again_after,
+        run_folder,
+        tmp_path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        import werkzeug.serving
+
+        token = "the-token-of-this-test"
+        answered = []
+
+        def instead_of_serving(host, port, app, **options) -> None:
+            client = app.test_client()
+            client.set_cookie(app.config["DASHBOARD_ACCESS_COOKIE"], token)
+            asked = {
+                "a decode": GONE["the slice viewer"],
+                "a drawing": GONE["analyze's volumes, drawn"],
+            }
+            answered.append(
+                {
+                    name: post(client, url, **body)[0]
+                    for name, (url, body) in asked.items()
+                }
+            )
+
+        folder = tmp_path / "started here"
+        folder.mkdir()
+        monkeypatch.chdir(folder)
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        monkeypatch.setenv("PATH", os.environ["PATH"])
+        for name in ("sweep_stale_tempdirs", "_exit_cleanly_on_termination_signals"):
+            monkeypatch.setattr(dash_app, name, lambda: None)  # they outlast the test
+        monkeypatch.setattr(werkzeug.serving, "run_simple", instead_of_serving)
+        with stand_in_gpu(run_folder) as gpu, fake_chimerax(gpu.zdim):
+            for _ in range(2):
+                dash_app.run_server(run_folder, port=0, access_token=token)
+
+        assert answered == [{"a decode": 200, "a drawing": 200}] * 2
+
+    def test_a_dashboard_it_makes_once_it_returned_decodes_and_draws(
+        self,
+        workers,
+        opened_again_after,
+        run_folder,
+        tmp_path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Once the dashboard returned, the program makes one of its own
+        (``create_app``) and serves it itself: it decodes and draws as the first did.
+        """
+        import werkzeug.serving
+
+        token = "the-token-of-this-test"
+        answered = []
+
+        def asked_of(app) -> dict:
+            client = app.test_client()
+            client.set_cookie(app.config["DASHBOARD_ACCESS_COOKIE"], token)
+            asked = {
+                "a decode": GONE["the slice viewer"],
+                "a drawing": GONE["analyze's volumes, drawn"],
+            }
+
+            return {
+                name: post(client, url, **body)[0]
+                for name, (url, body) in asked.items()
+            }
+
+        folder = tmp_path / "started here"
+        folder.mkdir()
+        monkeypatch.chdir(folder)
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        monkeypatch.setenv("PATH", os.environ["PATH"])
+        for name in ("sweep_stale_tempdirs", "_exit_cleanly_on_termination_signals"):
+            monkeypatch.setattr(dash_app, name, lambda: None)  # they outlast the test
+        monkeypatch.setattr(
+            werkzeug.serving,
+            "run_simple",
+            lambda host, port, app, **options: answered.append(asked_of(app)),
+        )
+        with stand_in_gpu(run_folder) as gpu, fake_chimerax(gpu.zdim):
+            dash_app.run_server(run_folder, port=0, access_token=token)
+            its_own = create_app(workdir=run_folder, access_token=token)
+            answered.append(asked_of(its_own))
+
+        assert answered == [{"a decode": 200, "a drawing": 200}] * 2

@@ -893,19 +893,23 @@ def dashboard_arguments(argv: list[str]) -> argparse.Namespace:
 class TestDashboardCLI:
     """What ``cryodrgn dashboard`` starts for the arguments it is given.
 
-    ``RUN`` stands for an analysed output folder, ``RUNS`` for the folder that holds it.
+    ``RUN`` stands for an analysed output folder, ``RUNS`` for the folder that holds it,
+    ``KEPT`` for the file ``kept.pkl`` of the folder the command is typed in.
     """
 
     @pytest.fixture
     def folders(self, tmp_path) -> dict[str, str]:
         run = tmp_path / "runs" / "run1"
-        (run / "analyze.0").mkdir(parents=True)
+        # The k-means that ``--kmeans 5`` asks for, which the command looks for.
+        (run / "analyze.0" / "kmeans5").mkdir(parents=True)
+        (run / "analyze.0" / "kmeans5" / "labels.pkl").write_bytes(b"")
         (run / "z.0.pkl").write_bytes(b"")
         (tmp_path / "FILE").write_text("not a folder")
         return {
             "RUN": str(run),
             "RUNS": str(run.parent),
             "FILE": str(tmp_path / "FILE"),
+            "KEPT": os.path.join(os.getcwd(), "kept.pkl"),
         }
 
     @pytest.fixture(autouse=True)
@@ -947,7 +951,7 @@ class TestDashboardCLI:
                 {"epoch": 3, "kmeans": 5, "port": 8080, "cpus": 2, "host": "127.0.0.1"},
                 "/",
             ),
-            (["RUN", "--plot-inds", "kept.pkl"], {"plot_inds": "kept.pkl"}, "/"),
+            (["RUN", "--plot-inds", "kept.pkl"], {"plot_inds": "KEPT"}, "/"),
             (["RUN", "--particle-selection"], {"workdir": "RUN"}, "/explorer"),
             (["RUN", "--filter"], {}, "/explorer"),
             (["RUN", "--image-viewer"], {}, "/explorer"),

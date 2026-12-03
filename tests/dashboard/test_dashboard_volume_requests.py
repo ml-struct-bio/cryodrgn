@@ -996,7 +996,8 @@ def analyzed(run, analyze_dir: str, *, skip_vol: bool = False, **options):
     """The k-means folder of a run as ``cryodrgn analyze`` makes it, given ``options``
     of its volumes: two points of the latent space and, unless ``skip_vol``, their
     volumes, made with the real ``cryodrgn eval_vol`` on the CPU. ``exp`` stands for
-    the loaded run (``volume_options_of`` reads where analyze's volumes are of it).
+    the loaded run (``volume_options_of`` reads where analyze's volumes are of it,
+    and the folder a dashboard was started in: none here).
     """
     from cryodrgn import analysis
 
@@ -1015,7 +1016,9 @@ def analyzed(run, analyze_dir: str, *, skip_vol: bool = False, **options):
             **options,
         )
 
-    return SimpleNamespace(analyze_dir=analyze_dir, kmeans_dir=folder), points
+    exp = SimpleNamespace(analyze_dir=analyze_dir, kmeans_dir=folder, start_folder=None)
+
+    return exp, points
 
 
 def made_again(run, options, point, folder: str) -> str:
@@ -1159,7 +1162,9 @@ class TestDecodesFollowAnalyze:
             decoder, Lattice(17, extent=0.5), 4, True, 8, data_norm=(0.0, 2.0), apix=1.7
         )
         made.gen_volumes(str(folder), points)
-        exp = SimpleNamespace(analyze_dir=str(folder.parent), kmeans_dir=str(folder))
+        exp = SimpleNamespace(
+            analyze_dir=str(folder.parent), kmeans_dir=str(folder), start_folder=None
+        )
         found = particle_explorer.volume_options_of(exp, run)
 
         assert found == VolumeOptions(apix=1.7, invert=True)
@@ -1255,6 +1260,7 @@ class TestDecodesFollowAnalyze:
             kmeans_dir=made.kmeans_dir,
             z=np.zeros((1, run.zdim)),
             train_configs=run.train_configs,
+            start_folder=None,
         )
 
         if decoded:
@@ -1316,6 +1322,7 @@ class TestDecodesFollowAnalyze:
             kmeans_dir=made.kmeans_dir,
             z=np.zeros((1, run.zdim)),
             train_configs=run.train_configs,
+            start_folder=None,
         )
         read, load_pkl = [], utils.load_pkl
         monkeypatch.setattr(utils, "load_pkl", lambda f: read.append(f) or load_pkl(f))

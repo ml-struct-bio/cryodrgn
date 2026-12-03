@@ -29,6 +29,7 @@ import sys
 import webbrowser
 from threading import Timer
 from cryodrgn.dashboard.access import access_url, new_access_token
+from cryodrgn.dashboard.context import check_k_means_computed
 from cryodrgn.dashboard.data import list_z_epochs
 from cryodrgn.dashboard.app import run_server
 
@@ -178,7 +179,7 @@ def add_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--plot-inds",
-        type=str,
+        type=os.path.abspath,
         default=None,
         help="optional path to indices.pkl to pre-highlight on the particle explorer",
     )
@@ -302,6 +303,11 @@ def main(args: argparse.Namespace) -> None:
             outdir = None
 
     command_builder_only = outdir is None
+
+    # Refused before the link is printed and a browser is asked to open it: the start
+    # of the server (``create_app``) refuses it too, but only after that.
+    if not command_builder_only:
+        check_k_means_computed(outdir, args.kmeans)
 
     view_paths = {
         "particle_selection": "/explorer",

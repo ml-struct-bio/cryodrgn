@@ -24,8 +24,8 @@ from cryodrgn.dashboard.command_builder_data import (
     COMMAND_BUILDER_SCHEMA,
     default_outdir_for_command,
 )
-from cryodrgn.dashboard.data import DashboardExperiment
-from cryodrgn.dashboard.experiment_store import EXPERIMENT_STORE
+from cryodrgn.dashboard.data import DashboardExperiment, list_z_epochs
+from cryodrgn.dashboard.experiment_store import EXPERIMENT_STORE, has_k_means_labels
 
 # ---------------------------------------------------------------------------
 # Template helpers (version / epoch stamp)
@@ -138,20 +138,26 @@ __all__ = [
 
 
 def clear_preload_cache_for_experiment(e: object) -> int:
-    """Drop explorer thumbnail preload entries for this experiment (epoch + kmeans).
+    """Drop the explorer's thumbnails kept for this run folder, epoch and k-means id:
+    of a loaded run, only those of the folder its dashboard was started in
+    (``ExperimentStore.clear_preloads_for_experiment``); of another object that names
+    them, those of every start folder, by the first three parts of :data:`PRELOAD_CACHE`
+    keys: ``(workdir, epoch, kmeans_folder_id, ...)``.
 
-    Keeps preload keys from other epochs or analysis folders untouched. Matches
-    the first two components of :data:`PRELOAD_CACHE` keys:
-    ``(epoch, kmeans_folder_id, ...)``.
+    Keeps those of other runs, epochs and analysis folders.
     """
     if isinstance(e, DashboardExperiment):
         return EXPERIMENT_STORE.clear_preloads_for_experiment(e)
-    epoch = int(getattr(e, "epoch"))
-    km = int(getattr(e, "kmeans_folder_id"))
-    prefix = (epoch, km)
-    to_drop = [k for k in list(PRELOAD_CACHE.keys()) if k[:2] == prefix]
+
+    prefix = (
+        getattr(e, "workdir"),
+        int(getattr(e, "epoch")),
+        int(getattr(e, "kmeans_folder_id")),
+    )
+    to_drop = [k for k in list(PRELOAD_CACHE.keys()) if k[:3] == prefix]
     for k in to_drop:
         del PRELOAD_CACHE[k]
+
     return len(to_drop)
 
 
@@ -300,19 +306,137 @@ def active_workdir(app: Flask) -> str | None:
     return default_wd
 
 
-def epochs_for_workdir(workdir: str) -> list[int]:
-    """Epochs with both ``z.N.pkl`` and ``analyze.N/`` (memoised per workdir)."""
-    return EXPERIMENT_STORE.epochs_for_workdir(workdir)
+def epochs_for_workdir(workdir: str, kmeans: int = -1) -> list[int]:
+    """Epochs whose run can be loaded with the k-means id ``kmeans``, as the menu offers
+    them (``ExperimentStore.epochs_for_workdir``).
+    """
+    return EXPERIMENT_STORE.epochs_for_workdir(workdir, kmeans)
+
+
+def loadable_epochs(workdir: str, kmeans: int) -> list[int]:
+    """The epochs of ``epochs_for_workdir`` whose k-means labels are there now: that
+    list may be kept from before an analysis lost them, which changes no time of the
+    run folder. What opens a run asks this, not the list.
+    """
+    return [
+        ep
+        for ep in epochs_for_workdir(workdir, kmeans)
+        if has_k_means_labels(workdir, ep, kmeans)
+    ]
+
+
+def _k_means_outputs(kmeans: int) -> str:
+    """The k-means outputs that a run is loaded with (``load_experiment``), as a
+    message names them.
+    """
+    return "k-means outputs" if kmeans == -1 else f"k-means outputs for k={kmeans}"
+
+
+def _no_epoch_with_k_means(workdir: str, kmeans: int) -> str:
+    """Why a run whose epochs are analysed cannot be loaded at any of them."""
+    return (
+        f"No epoch of {workdir} has an analysis with {_k_means_outputs(kmeans)} yet "
+        "(is cryodrgn analyze still running?)"
+    )
+
+
+def _no_k_means_for_k(epoch: int, kmeans: int) -> str:
+    """Why the run of ``epoch`` cannot be loaded with ``--kmeans K`` (``kmeans``, not
+    -1) while its analysis lacks the k-means for k=K: ``cryodrgn analyze --ksample K``
+    writes them, and an analysis made with another ``--ksample`` never gets them.
+    """
+    return (
+        f"The analysis of epoch {epoch} has no {_k_means_outputs(kmeans)} "
+        f"(cryodrgn analyze --ksample {kmeans} makes them)"
+    )
+
+
+def check_k_means_computed(workdir: str, kmeans: int) -> None:
+    """A ValueError when k-means are asked for (``cryodrgn dashboard --kmeans K``) and
+    no analysis of the run ``workdir`` has them, rather than every page failing. One
+    that analyze is computing is refused too: analyze writes them after the PC volumes,
+    and nothing on disk tells such an analysis from one that never gets them.
+    """
+    if kmeans != -1 and not loadable_epochs(workdir, kmeans):
+        raise ValueError(
+            f"No k-means results for k={kmeans} under {workdir!r} — no analysis has "
+            f"kmeans{kmeans}/labels.pkl yet (run `cryodrgn analyze` with --ksample "
+            f"{kmeans} first, or leave out --kmeans)."
+        )
+
+
+def start_epoch(workdir: str, analysed: list[int], epoch: int, kmeans: int) -> int:
+    """The epoch that a dashboard started on the run ``workdir`` shows: ``epoch`` (-1
+    for none asked) when its analysis has its k-means labels written, else the latest
+    whose analysis has them (``loadable_epochs``).
+
+    One whose analysis is under way is not taken before its labels are written while
+    another epoch's are; analyze writes its UMAP after them, so the analysis taken may
+    still lack it. When no analysis has them, it is ``epoch`` if it is among the
+    ``analysed`` epochs, else the latest of them, and the pages say what is missing
+    until analyze is done (``resolve_epoch``); k-means asked for that no analysis has
+    are refused (``check_k_means_computed``).
+    """
+    check_k_means_computed(workdir, kmeans)
+    loadable = loadable_epochs(workdir, kmeans)
+    candidates = loadable or analysed
+
+    return epoch if epoch in candidates else max(candidates)
+
+
+def start_epoch_warning(
+    analysed: list[int], epoch: int, start: int, kmeans: int
+) -> str | None:
+    """What a dashboard started with ``epoch`` (``cryodrgn dashboard -e N``, -1 for
+    none) says when it opens on the epoch ``start`` instead (``start_epoch``), or None.
+    """
+    if epoch in (-1, start):
+        return None
+
+    if epoch not in analysed:
+        return f"Epoch {epoch} has no analysis: the dashboard opens on epoch {start}."
+
+    return (
+        f"The analysis of epoch {epoch} has no {_k_means_outputs(kmeans)}: the "
+        f"dashboard opens on epoch {start}, and its menu offers {epoch} once they are "
+        "written."
+    )
 
 
 def resolve_epoch(app: Flask) -> int:
-    """Epoch from session, ``DASHBOARD_START_EPOCH``, or the latest in the workdir."""
+    """The epoch of the browser's session. The first one a browser is shown is kept
+    there: ``DASHBOARD_START_EPOCH`` when it is listed, else the latest listed. Listed
+    are those whose k-means labels are there now (``loadable_epochs``), not those of
+    the run's kept list, which removing labels leaves as it was.
+
+    An epoch whose run is loaded stays in use while its analysis is off the list, as
+    when it is removed to be made again: the pages keep showing that run, not another
+    epoch's or an error, also when another browser switches meanwhile
+    (``ExperimentStore.clear_all`` keeps such a run). One whose run is not held (a
+    switch made while its analysis could be loaded drops it) is not replaced while
+    analyze makes its analysis again: the pages fail with that reason until analyze is
+    done, and their menu still switches away (the switches do not load the run in use).
+    One whose analysis is removed for good is replaced by the latest, once. Only an
+    epoch whose run can be loaded can be chosen (``api_set_epoch``).
+    """
     wd = active_workdir(app)
     if not wd:
         return 0
-    epochs = epochs_for_workdir(wd)
-    if not epochs:
-        raise RuntimeError("No z.N.pkl epochs in workdir.")
+
+    kmeans = int(app.config["DASHBOARD_KMEANS"])
+    epochs = loadable_epochs(wd, kmeans)
+    started_in = app.config.get("DASHBOARD_START_FOLDER")
+    loaded = EXPERIMENT_STORE.loaded_epochs(wd, kmeans, started_in)
+    usable = set(epochs) | loaded
+
+    if not usable and list_z_epochs(wd):
+        raise RuntimeError(_no_epoch_with_k_means(wd, kmeans))
+
+    if not usable:  # its folder, or its z.N.pkl or analyze.N/, removed since
+        raise RuntimeError(
+            f"{wd} has no analysed epoch (z.N.pkl beside analyze.N/) any more."
+        )
+
     # New server process: drop stale session epoch so ``cryodrgn dashboard -e N``
     # applies on the first request.
     boot = app.config.get("DASHBOARD_SESSION_BOOT_ID")
@@ -326,13 +450,39 @@ def resolve_epoch(app: Flask) -> int:
         except (TypeError, ValueError):
             ep = None
         else:
-            if ep in epochs:
+            if ep in usable:
                 return ep
-            return max(epochs)
+
+            # Neither listed nor held. While analyze makes its analysis again, the pages
+            # say so: another epoch's run shown in its place would be left again, with
+            # no switch made, once analyze is done. One whose analysis is removed for
+            # good gives way to the latest, kept from then on.
+            if os.path.isfile(os.path.join(wd, f"z.{ep}.pkl")) and os.path.isdir(
+                os.path.join(wd, f"analyze.{ep}")
+            ):
+                # With --kmeans K, an analysis made again with another --ksample never
+                # gets the k-means for k=K: the pages say what makes them, as the
+                # refusal of a switch to that epoch does (_epoch_refusal).
+                if kmeans != -1:
+                    raise RuntimeError(_no_k_means_for_k(ep, kmeans))
+
+                raise RuntimeError(
+                    f"The analysis of epoch {ep} has no {_k_means_outputs(kmeans)} "
+                    "now (is cryodrgn analyze making it again?)"
+                )
+
+            ep = max(epochs or usable)
+            session["dashboard_epoch"] = ep
+
+            return ep
+
     start = app.config.get("DASHBOARD_START_EPOCH")
-    if isinstance(start, int) and start in epochs:
-        return int(start)
-    return max(epochs)
+    # The first epoch a browser is shown is kept in its session: one listed now, not a
+    # run held for other browsers whose analysis is gone.
+    ep = start if isinstance(start, int) and start in epochs else max(epochs or usable)
+    session["dashboard_epoch"] = ep
+
+    return ep
 
 
 def get_dashboard_exp(app: Flask) -> DashboardExperiment:
@@ -342,18 +492,24 @@ def get_dashboard_exp(app: Flask) -> DashboardExperiment:
         raise RuntimeError("No output directory selected.")
     ep = resolve_epoch(app)
     km = int(app.config["DASHBOARD_KMEANS"])
-    return EXPERIMENT_STORE.get_experiment(wd, ep, km)
+    start = app.config.get("DASHBOARD_START_FOLDER")
+
+    return EXPERIMENT_STORE.get_experiment(wd, ep, km, start_folder=start)
 
 
 # Endpoints that serve files only: they read neither the experiment nor the session.
 STATIC_ASSET_ENDPOINTS = frozenset({"static", "bundled_plotly_js"})
+# Endpoints that switch the run or the epoch: they read neither the experiment in use
+# nor ``flask.g``, and a browser whose run fails to load must be able to switch away.
+SWITCH_ENDPOINTS = frozenset({"api_set_epoch", "api_set_workdir"})
 
 
 def bind_dashboard_exp() -> None:
     """``before_request`` hook: attach the loaded experiment to ``flask.g``.
 
     Static assets are skipped, so stylesheets and scripts neither wait for the
-    experiment to load nor trigger a load themselves.
+    experiment to load nor trigger a load themselves; so are the switches of run and
+    epoch, which work whether or not the run in use loads (``SWITCH_ENDPOINTS``).
     """
     if request.endpoint in STATIC_ASSET_ENDPOINTS:
         return
@@ -364,6 +520,10 @@ def bind_dashboard_exp() -> None:
         if request.endpoint in EXP_REQUIRED_ENDPOINTS:
             return redirect(url_for("index"), code=302)
         return
+
+    if request.endpoint in SWITCH_ENDPOINTS:
+        return
+
     g.dashboard_exp = get_dashboard_exp(current_app)
 
 
@@ -378,12 +538,38 @@ def _request_json_dict() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def requested_path(raw: str) -> str:
+    """The absolute path of a file or folder on the server that a request names.
+
+    A relative one is taken from the folder the dashboard was started in, as in the
+    terminal it was started from, not from the folder its process works in (the root
+    of the file system); a ValueError says so when that folder no longer exists.
+    """
+    if os.path.isabs(raw):
+        return os.path.normpath(raw)
+
+    start = current_app.config.get("DASHBOARD_START_FOLDER")
+
+    if not start or not os.path.isdir(start):
+        where = f" ({start})" if start else ""
+        raise ValueError(
+            f"{raw} is relative to the folder the dashboard was started in{where}, "
+            "which does not exist any more: give a full path."
+        )
+
+    return os.path.normpath(os.path.join(start, raw))
+
+
 _SESSION_CHIMERAX_PATH_KEY = "dashboard_chimerax_path"
 
 
 def _validate_chimerax_executable(raw: str) -> tuple[str | None, str | None]:
     """Return ``(resolved_executable_path, error_message)``."""
-    path = str(Path(str(raw).strip()).expanduser())
+    try:
+        path = requested_path(str(Path(str(raw).strip()).expanduser()))
+    except ValueError as exc:
+        return None, str(exc)
+
     try:
         rp = os.path.realpath(path)
     except OSError as exc:
@@ -451,8 +637,37 @@ def api_set_chimerax_path():
     return jsonify(ok=True, path=ok_path)
 
 
+def _epoch_refusal(workdir: str, epoch: int, kmeans: int) -> str | None:
+    """Why the run of ``epoch`` cannot be loaded now with the k-means id ``kmeans``, or
+    None when it can. Looked at afresh, not in the list that the menu offers, which may
+    be kept from before an analysis lost its k-means.
+    """
+    z = os.path.join(workdir, f"z.{epoch}.pkl")
+    analysis = os.path.join(workdir, f"analyze.{epoch}")
+
+    if not (os.path.isfile(z) and os.path.isdir(analysis)):
+        return "Epoch not available for this output folder."
+
+    # With --kmeans K, one analysed with another --ksample never gets them.
+    if not has_k_means_labels(workdir, epoch, kmeans) and kmeans != -1:
+        return _no_k_means_for_k(epoch, kmeans)
+
+    if not has_k_means_labels(workdir, epoch, kmeans):
+        return (
+            f"The analysis of epoch {epoch} has no {_k_means_outputs(kmeans)} yet "
+            "(is cryodrgn analyze still running?)"
+        )
+
+    return None
+
+
 def api_set_epoch():
-    """API: persist a validated epoch index in the session and clear caches."""
+    """API: persist a validated epoch index in the session and clear caches.
+
+    An epoch whose run cannot be loaded is refused with the reason. The run in use is
+    not loaded first (``SWITCH_ENDPOINTS``), so a browser whose run fails to load can
+    switch to another epoch.
+    """
     wd = active_workdir(current_app)
     if not wd:
         return jsonify(error="Select an output folder first."), 400
@@ -464,9 +679,18 @@ def api_set_epoch():
         ep = int(raw_epoch)
     except (TypeError, ValueError):
         return jsonify(error="Invalid epoch."), 400
-    if ep not in epochs_for_workdir(wd):
-        return jsonify(error="Epoch not available for this output folder."), 400
+    refusal = _epoch_refusal(wd, ep, int(current_app.config["DASHBOARD_KMEANS"]))
+
+    if refusal:
+        return jsonify(error=refusal), 400
+
     session["dashboard_epoch"] = ep
+    # Marked as chosen in this process, as ``resolve_epoch`` would mark it, which this
+    # request does not go through: otherwise the next request takes it for an epoch an
+    # earlier process left in the cookie, and drops it.
+    session["dashboard_session_boot"] = current_app.config.get(
+        "DASHBOARD_SESSION_BOOT_ID"
+    )
     clear_experiment_caches()
     return jsonify(ok=True, epoch=ep)
 
@@ -493,11 +717,24 @@ def api_set_workdir():
     requested = str(raw).strip()
     if requested not in candidates:
         return jsonify(error="Invalid output folder."), 400
-    epochs = epochs_for_workdir(requested)
+
+    kmeans = int(current_app.config["DASHBOARD_KMEANS"])
+    epochs = loadable_epochs(requested, kmeans)
+
+    if not epochs and list_z_epochs(requested):
+        return jsonify(error=_no_epoch_with_k_means(requested, kmeans)), 400
+
     if not epochs:
         return jsonify(error="No analyzed epochs found in selected output folder."), 400
+
     session["dashboard_workdir"] = requested
     session["dashboard_epoch"] = max(epochs)
+    # Marked as chosen in this process: otherwise ``resolve_epoch`` takes it for an
+    # epoch an earlier process left in the cookie and drops it, and each request then
+    # shows the latest epoch, which may be one analysed since.
+    session["dashboard_session_boot"] = current_app.config.get(
+        "DASHBOARD_SESSION_BOOT_ID"
+    )
     boot = current_app.config.get("DASHBOARD_DISCOVERY_BOOT_ID")
     if boot:
         session["dashboard_discovery_boot"] = boot
@@ -744,8 +981,8 @@ def inject_meta() -> dict:
     """Template context with a loaded experiment (default mode)."""
     e: DashboardExperiment = g.dashboard_exp
     discovered_workdirs = current_app.config.get("DASHBOARD_DISCOVERED_WORKDIRS", [])
-    discovery_cwd = current_app.config.get("DASHBOARD_DISCOVERY_CWD", os.getcwd())
-    epochs = epochs_for_workdir(e.workdir)
+    discovery_cwd = current_app.config["DASHBOARD_DISCOVERY_CWD"]
+    epochs = epochs_for_workdir(e.workdir, int(current_app.config["DASHBOARD_KMEANS"]))
     cfg = e.train_configs
     cmd_list = cfg.get("cmd", [])
     zdim = cfg.get("model_args", {}).get("zdim", "?")
@@ -770,7 +1007,8 @@ def inject_meta() -> dict:
         "exp_epoch": e.epoch,
         "exp_kmeans": e.kmeans_folder_id,
         "filter_plot_inds_default": current_app.config["FILTER_PLOT_INDS"] or "",
-        "dashboard_epochs": epochs if epochs else [e.epoch],
+        # The epoch shown too while its analysis is made again (``resolve_epoch``).
+        "dashboard_epochs": sorted({*epochs, e.epoch}),
         "cfg_model_type": model_type,
         "cfg_zdim": zdim,
         "cfg_train_command": cfg_train_command,
@@ -800,7 +1038,7 @@ def inject_meta_command_builder_only() -> dict:
     if active_wd and hasattr(g, "dashboard_exp"):
         return inject_meta()
     discovered_workdirs = current_app.config.get("DASHBOARD_DISCOVERED_WORKDIRS", [])
-    discovery_cwd = current_app.config.get("DASHBOARD_DISCOVERY_CWD", os.getcwd())
+    discovery_cwd = current_app.config["DASHBOARD_DISCOVERY_CWD"]
     epochs = epochs_for_workdir(active_wd) if active_wd else []
     exp_epoch = resolve_epoch(current_app) if active_wd and epochs else 0
     stamp_short, stamp_title = (

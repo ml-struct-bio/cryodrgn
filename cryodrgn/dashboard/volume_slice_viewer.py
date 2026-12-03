@@ -12,8 +12,6 @@ import re
 import shlex
 import shutil
 import tempfile
-import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
@@ -33,6 +31,7 @@ from cryodrgn.dashboard.particle_explorer import (
     DEFAULT_CHIMERAX_PARALLEL,
     _config_yaml_path,
     _decode_z_values_to_vol_paths,
+    _file_stamp,
     eval_vol_options_of,
 )
 from cryodrgn.dashboard.tempdirs import make_tempdir, session_root
@@ -269,25 +268,31 @@ def decode_volume_payload(exp: DashboardExperiment, row: int) -> dict:
     }
 
 
-# The catalog of analyze's volumes, its markers and the catalog's reply are kept with
-# the stamp of analyze's folders (``_analyze_stamp``) read before each is made: a file
-# written meanwhile only makes the next request build it again.
-_ANALYZE_VOL_CACHE: dict[tuple[str, int, int, int], dict] = {}
-_ANALYZE_VOL_ENTRY_CACHE: dict[tuple[str, int, int, str], dict] = {}
-_ANALYZE_MARKER_CACHE: dict[tuple[str, int, int], tuple] = {}
-_ANALYZE_CATALOG_CACHE: dict[tuple[str, int, int], tuple] = {}
-_ANALYZE_VOL_CACHE_LOCK = threading.Lock()
+# The catalog of analyze's volumes, its markers and the catalog's replies are kept on
+# the run they were made from (``DashboardExperiment.kept``, under its ``kept_lock``: a
+# run loaded again starts with none), with the stamp of analyze's files
+# (``_analyze_stamp``) read before each is made: a file written meanwhile only makes the
+# next request build it again. Besides the names of the volumes, the stamp covers what
+# the catalog and its markers read in each folder of analyze's: the rows of the k-means
+# centres, and the points of a traversal.
+_ANALYZE_READ_FILES = ("centers_ind.txt", "z_values.txt")
 
 
 def _analyze_stamp(exp: DashboardExperiment) -> tuple | None:
-    """When analyze's folder and each folder in it last changed: a volume written or
-    removed changes its folder's time, so what is kept of analyze's files follows them.
+    """When analyze's folder and each folder in it last changed, which a volume written
+    or removed changes, and the time and size of each file the catalog and its markers
+    read there: analyze run again writes those files again in place, which changes no
+    folder's time.
     """
     try:
         with os.scandir(exp.analyze_dir) as it:
-            folders = sorted((e.name, e.stat().st_mtime_ns) for e in it if e.is_dir())
+            folders = sorted((e.name, e.path) for e in it if e.is_dir())
 
-        return os.stat(exp.analyze_dir).st_mtime_ns, tuple(folders)
+        return os.stat(exp.analyze_dir).st_mtime_ns, tuple(
+            (name, os.stat(path).st_mtime_ns)
+            + tuple(_file_stamp(os.path.join(path, n)) for n in _ANALYZE_READ_FILES)
+            for name, path in folders
+        )
     except OSError:
         return None
 
@@ -310,10 +315,9 @@ def _sorted_vol_mrc_paths(directory: str) -> list[tuple[int, str]]:
 
 def discover_analyze_volume_catalog(exp: DashboardExperiment) -> list[dict]:
     """Catalog ``kmeans*`` and ``pc*`` volumes from ``analyze.{epoch}/``."""
-    cache_key = (exp.workdir, int(exp.epoch), int(exp.kmeans_folder_id))
     stamp = _analyze_stamp(exp)
-    with _ANALYZE_VOL_CACHE_LOCK:
-        cached = _ANALYZE_CATALOG_CACHE.get(cache_key)
+    with exp.kept_lock:
+        cached = exp.kept.get("catalog")
 
         if cached is not None and cached[0] == stamp:
             return [dict(e) for e in cached[1]]
@@ -388,8 +392,8 @@ def discover_analyze_volume_catalog(exp: DashboardExperiment) -> list[dict]:
                     "has_volume": False,
                 }
             )
-    with _ANALYZE_VOL_CACHE_LOCK:
-        _ANALYZE_CATALOG_CACHE[cache_key] = (stamp, [dict(e) for e in catalog])
+    with exp.kept_lock:
+        exp.kept["catalog"] = (stamp, [dict(e) for e in catalog])
     return catalog
 
 
@@ -543,10 +547,9 @@ def discover_analyze_volume_markers(exp: DashboardExperiment) -> list[dict]:
     corresponding ``vol_*.mrc`` files. ``plot_row`` remains the nearest particle
     for UMAP axes and colour fallbacks.
     """
-    cache_key = (exp.workdir, int(exp.epoch), int(exp.kmeans_folder_id))
     stamp = _analyze_stamp(exp)
-    with _ANALYZE_VOL_CACHE_LOCK:
-        cached = _ANALYZE_MARKER_CACHE.get(cache_key)
+    with exp.kept_lock:
+        cached = exp.kept.get("markers")
 
         if cached is not None and cached[0] == stamp:
             return [dict(m) for m in cached[1]]
@@ -621,8 +624,8 @@ def discover_analyze_volume_markers(exp: DashboardExperiment) -> list[dict]:
             marker["z"] = z_list
         markers.append(marker)
 
-    with _ANALYZE_VOL_CACHE_LOCK:
-        _ANALYZE_MARKER_CACHE[cache_key] = (stamp, markers)
+    with exp.kept_lock:
+        exp.kept["markers"] = (stamp, markers)
     return [dict(m) for m in markers]
 
 
@@ -799,15 +802,10 @@ def analyze_volumes_catalog_payload(
     volumes is looked at anew each time, with no lock held, as it may read a header of
     analyze's: its command follows what decodes find out.
     """
-    cache_key = (
-        exp.workdir,
-        int(exp.epoch),
-        int(exp.kmeans_folder_id),
-        -1 if include_markers else -2,
-    )
+    kept_as = "reply with markers" if include_markers else "reply"
     stamp = _analyze_stamp(exp)
-    with _ANALYZE_VOL_CACHE_LOCK:
-        cached = _ANALYZE_VOL_CACHE.get(cache_key)
+    with exp.kept_lock:
+        cached = exp.kept.get(kept_as)
 
     if cached is not None and cached["stamp"] == stamp:
         return dict(cached["payload"], pc1_volumes=analyze_pc1_volume_status(exp))
@@ -827,8 +825,8 @@ def analyze_volumes_catalog_payload(
         "D": None,
         "pc1_volumes": analyze_pc1_volume_status(exp),
     }
-    with _ANALYZE_VOL_CACHE_LOCK:
-        _ANALYZE_VOL_CACHE[cache_key] = {"payload": payload, "stamp": stamp}
+    with exp.kept_lock:
+        exp.kept[kept_as] = {"payload": payload, "stamp": stamp}
     return payload
 
 
@@ -851,21 +849,12 @@ def analyze_volume_by_id_payload(
     *,
     target_d: int | None = None,
 ) -> dict:
-    """Load one analyze volume by catalog id (e.g. ``kmeans:0``, ``pc1:3``)."""
+    """Load one analyze volume by catalog id (e.g. ``kmeans:0``, ``pc1:3``), read from
+    its file at each request, as the batch route reads them.
+    """
     vol_id = str(vol_id)
     if target_d is None:
         target_d = PLOT3D_TARGET_D
-    cache_key = (
-        exp.workdir,
-        int(exp.epoch),
-        int(exp.kmeans_folder_id),
-        vol_id,
-        int(target_d),
-    )
-    with _ANALYZE_VOL_CACHE_LOCK:
-        cached = _ANALYZE_VOL_ENTRY_CACHE.get(cache_key)
-        if cached is not None:
-            return dict(cached["payload"])
 
     catalog = discover_analyze_volume_catalog(exp)
     entry = _catalog_entry_by_id(catalog, vol_id)
@@ -882,11 +871,7 @@ def analyze_volume_by_id_payload(
         "meta": meta,
         **vol_payload,
     }
-    with _ANALYZE_VOL_CACHE_LOCK:
-        _ANALYZE_VOL_ENTRY_CACHE[cache_key] = {
-            "payload": payload,
-            "t0": time.monotonic(),
-        }
+
     return payload
 
 

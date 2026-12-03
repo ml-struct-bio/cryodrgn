@@ -102,10 +102,37 @@ class VolumeOptions:
         return " ".join(words)
 
 
-def analyze_default_apix(workdir: str, train_configs: dict) -> float:
+def ctf_parameters_file(
+    workdir: str, train_configs: dict, start_folder: str | None = None
+) -> str | None:
+    """The file of CTF parameters that the run's configuration names, as
+    ``analyze_default_apix`` reads it: a relative path is looked for from
+    ``start_folder``, the folder the dashboard was started in (``configured_path``),
+    then from the current folder, then from the run's folder. None when it names none.
+    """
+    ctf = ((train_configs or {}).get("dataset_args") or {}).get("ctf")
+
+    if not ctf:
+        return None
+
+    from cryodrgn.dashboard.data import configured_path
+
+    found = configured_path(ctf, start_folder)
+
+    if os.path.isabs(found) or os.path.exists(found):
+        return found
+
+    return os.path.join(workdir, ctf)
+
+
+def analyze_default_apix(
+    workdir: str, train_configs: dict, start_folder: str | None = None
+) -> float:
     """The pixel size analyze gives its volumes when it is not given one: that of the
     CTF parameters (one for all particles) scaled from their box to the training box,
-    rounded as analyze rounds it; else 1 Å.
+    rounded as analyze rounds it; else 1 Å. A relative path of the CTF parameters is
+    looked for from ``start_folder``, the folder the dashboard was started in
+    (``configured_path``), then from the current folder, then from the run's folder.
     """
     try:
         ctf = (train_configs.get("dataset_args") or {}).get("ctf")
@@ -118,9 +145,9 @@ def analyze_default_apix(workdir: str, train_configs: dict) -> float:
 
     from cryodrgn import utils
 
-    path = ctf if os.path.isabs(ctf) or os.path.exists(ctf) else None
+    path = ctf_parameters_file(workdir, train_configs, start_folder)
     try:
-        params = np.asarray(utils.load_pkl(path or os.path.join(workdir, ctf)))
+        params = np.asarray(utils.load_pkl(path))
         apixs = set(params[:, 1].tolist())
         size = float(params[0, 0])
     except Exception:

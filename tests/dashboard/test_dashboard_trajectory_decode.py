@@ -48,7 +48,11 @@ from cryodrgn.dashboard.volume_slice_viewer import (
     spherical_window_mask_3d,
     vtk_transfer_volume_payload,
 )
-from tests.dashboard.conftest import _monkeypatch_explorer_volumes_eligible
+from tests.dashboard.conftest import (
+    DASHBOARD_ANALYZE_EPOCH,
+    _monkeypatch_explorer_volumes_eligible,
+    dashboard_linked_run,
+)
 from tests.dashboard.stand_ins import (
     _fake_decoder,
     _fake_renderer,
@@ -1479,6 +1483,149 @@ class TestCatalogMarkers:
             dashboard_experiment, np.asarray([m["z"] for m in pcs]), "PC1", "PC2"
         )
         assert np.allclose([m["xy"] for m in drawn], projected, atol=1e-5)
+
+
+class TestAnalyzeRunAgain:
+    """A user runs ``cryodrgn analyze`` again over the folder the dashboard shows (after
+    training again into the same folder, or with other options) while the dashboard
+    runs: analyze writes its files again in place, which leaves the time of every
+    folder as it was, and the trajectory creator (or a client of the volume routes)
+    asks again. Or the run is trained again, which writes ``z.N.pkl`` again in place,
+    and the user switches to another epoch and back before analyze runs again.
+    """
+
+    @pytest.mark.parametrize(
+        "written_again",
+        ["the k-means centres", "the points along PC1"],
+    )
+    def test_the_markers_follow_files_written_again_in_place(
+        self, dashboard_workdir, tmp_path, written_again
+    ):
+        analyze = f"analyze.{DASHBOARD_ANALYZE_EPOCH}"
+        run = dashboard_linked_run(dashboard_workdir, tmp_path / "run", own=[analyze])
+        top = Path(run, analyze)
+        kmeans = next(top.glob("kmeans*"))
+        centres = np.loadtxt(kmeans / "centers_ind.txt", dtype=int)
+        points = np.loadtxt(top / "pc1" / "z_values.txt")
+
+        def folder_times() -> list:
+            folders = [top, *sorted(p for p in top.iterdir() if p.is_dir())]
+
+            return [os.stat(p).st_mtime_ns for p in folders]
+
+        def marked(client) -> dict:
+            query = "/api/volume_viewer/analyze_markers?x=z0&y=z1"
+            markers = client.get(query).get_json()["markers"]
+
+            return {
+                "the k-means centres": [
+                    m["plot_row"] for m in markers if m["kind"] == "kmeans"
+                ],
+                "the points along PC1": [
+                    m["z"] for m in markers if m["vol_id"].startswith("pc1:")
+                ],
+            }
+
+        with dash_app.create_app(workdir=run).test_client() as client:
+            first = marked(client)
+            times = folder_times()
+
+            if written_again == "the k-means centres":
+                np.savetxt(kmeans / "centers_ind.txt", centres[::-1], fmt="%d")
+            else:
+                np.savetxt(top / "pc1" / "z_values.txt", points[::-1])
+
+            if folder_times() != times:
+                pytest.fail("Writing a file again in place changed a folder's time.")
+
+            again = marked(client)
+
+        files = {
+            "the k-means centres": centres.tolist(),
+            "the points along PC1": points.tolist(),
+        }
+        assert {"first": first, "again": again} == {
+            "first": files,
+            "again": {**files, written_again: files[written_again][::-1]},
+        }
+
+    def test_a_volume_written_again_in_place_is_sent_as_it_is_now(
+        self, dashboard_workdir, tmp_path
+    ):
+        import shutil
+
+        analyze = f"analyze.{DASHBOARD_ANALYZE_EPOCH}"
+        run = dashboard_linked_run(dashboard_workdir, tmp_path / "run", own=[analyze])
+        kmeans = next(Path(run, analyze).glob("kmeans*"))
+        with dash_app.create_app(workdir=run).test_client() as client:
+
+            def sent(vol_id: str) -> str:
+                query = f"/api/volume_viewer/analyze_volume?id={vol_id}"
+
+                return client.get(query).get_json()["volume_b64"]
+
+            first, second = sent("kmeans:0"), sent("kmeans:1")
+            shutil.copyfile(kmeans / "vol_002.mrc", kmeans / "vol_001.mrc")
+            again = sent("kmeans:0")
+
+        assert {"first": first == second, "again": again == second} == {
+            "first": False,
+            "again": True,
+        }
+
+    def test_a_run_loaded_again_gets_a_catalog_of_its_own(
+        self, dashboard_workdir, tmp_path
+    ):
+        """The catalog's values that come from the run (the norm of each k-means
+        centre's latent vector, the volume shown first, the particles nearest the PC
+        points) are those of the run as loaded again, as a dashboard started afresh on
+        the folder gives them, not those of the run loaded before.
+        """
+        from cryodrgn import utils
+
+        epoch = DASHBOARD_ANALYZE_EPOCH
+        analyze, latents = f"analyze.{epoch}", f"z.{epoch}.pkl"
+        run = dashboard_linked_run(
+            dashboard_workdir, tmp_path / "run", own=[analyze, latents]
+        )
+        os.symlink(analyze, os.path.join(run, "analyze.1"))  # a second epoch to choose
+        z = utils.load_pkl(os.path.join(run, latents))
+
+        def from_the_run(client) -> dict:
+            asked = "/api/volume_viewer/analyze_volumes?include_markers=0"
+            reply = client.get(asked).get_json()
+            markers = client.get("/api/volume_viewer/analyze_markers").get_json()
+
+            return {
+                "znorm of the k-means centres": [
+                    e["znorm"] for e in reply["catalog"] if e["kind"] == "kmeans"
+                ],
+                "the volume shown first": reply["default_vol_id"],
+                "the particles nearest the PC points": [
+                    m["plot_row"] for m in markers["markers"] if m["kind"] == "pc"
+                ],
+            }
+
+        with dash_app.create_app(workdir=run).test_client() as client:
+            before = from_the_run(client)
+            utils.save_pkl(z[::-1], os.path.join(run, latents))  # trained again
+            switches = [
+                client.post("/api/set_epoch", json={"epoch": chosen}).status_code
+                for chosen in (1, epoch)
+            ]
+            after = from_the_run(client)
+
+        afresh = dashboard_linked_run(run, tmp_path / "afresh")
+        with dash_app.create_app(workdir=afresh).test_client() as client:
+            expected = from_the_run(client)
+
+        if expected == before:
+            pytest.fail("The run trained again gives the catalog the values it had.")
+
+        assert {"switches": switches, "after": after} == {
+            "switches": [200, 200],
+            "after": expected,
+        }
 
 
 # ---------------------------------------------------------------------------

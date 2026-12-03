@@ -20,6 +20,7 @@ import numpy as np
 from cryodrgn.dashboard.data import (
     TILT_ABINIT_NO_PLOT_INDS_MSG,
     DashboardExperiment,
+    open_particle_images,
     particle_image_array,
 )
 from cryodrgn.dashboard.plots_figure_utils import ezlab_matplotlib_rc
@@ -68,6 +69,7 @@ def encode_particle_batch(
     max_px: int,
     *,
     src: object | None = None,
+    start_folder: str | None = None,
 ) -> list[str]:
     """Load and encode raw particles as base64 JPEGs for thumbnail preloading.
 
@@ -77,6 +79,8 @@ def encode_particle_batch(
 
     Pass a pre-opened ``src`` (e.g. from :meth:`DashboardExperiment.particle_image_source`)
     when encoding many batches in one process so multi-file stacks are not re-indexed.
+    Without one, the stacks are also looked for from ``start_folder``, the folder the
+    dashboard was started in (``open_particle_images``).
     """
     import base64 as _b64
     import io as _io
@@ -84,10 +88,8 @@ def encode_particle_batch(
     import numpy as _np
     from PIL import Image as PILImage
 
-    from cryodrgn.source import ImageSource
-
     if src is None:
-        src = ImageSource.from_file(mrcfile, lazy=True, datadir=datadir or "")
+        src = open_particle_images(mrcfile, datadir or "", start_folder)
     out: list[str] = []
     for gidx in global_indices:
         raw = src.images(gidx, as_numpy=True)

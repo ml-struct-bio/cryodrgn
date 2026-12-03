@@ -42,9 +42,13 @@ def pair(browser_page, dashboard_plain_live_url) -> PairPlotPage:
 
 @pytest.fixture
 def private_run(dashboard_workdir_plain_copy):
-    """The run as the journeys' server holds it, with the covariates loaded so far."""
+    """The run as the journeys' server holds it, with the covariates loaded so far: it
+    keeps a run for the folder it was started in, the tests' own.
+    """
     folder, store = dashboard_workdir_plain_copy, EXPERIMENT_STORE
-    return store.get_experiment(folder, max(store.epochs_for_workdir(folder)), -1)
+    epoch = max(store.epochs_for_workdir(folder))
+
+    return store.get_experiment(folder, epoch, -1, start_folder=os.getcwd())
 
 
 def colour_menu(run) -> list[str]:

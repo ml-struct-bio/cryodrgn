@@ -17,6 +17,7 @@ import base64
 import io
 import os
 import pickle
+import shlex
 import shutil
 import threading
 from contextlib import contextmanager
@@ -30,6 +31,7 @@ import yaml
 from matplotlib.path import Path as Outline
 
 from cryodrgn.dashboard import app as dash_app
+from cryodrgn.dashboard import decode_workers
 from cryodrgn.dashboard.context import PRELOAD_CACHE
 from cryodrgn.dashboard.data import (
     TILT_ABINIT_NO_EXPORT_MSG,
@@ -41,6 +43,7 @@ from cryodrgn.dashboard.particle_explorer import montage_cell_label
 from cryodrgn.dashboard.preload import (
     MAX_PRELOAD_IMAGES_PER_HTTP_RESPONSE,
     _grid_spaced_outlier_pick,
+    encode_particle_batch,
     explorer_initial_preload_image_limit,
     particle_thumbnail_b64_from_row,
 )
@@ -55,6 +58,7 @@ from tests.dashboard.conftest import (
 )
 from tests.dashboard.browser_support import HeldReplies
 from tests.dashboard.interface_pages.explorer import ExplorerPage
+from tests.dashboard.stand_ins import StandInDashboard, stand_in_gpu
 
 pytestmark = pytest.mark.dashboard
 
@@ -194,12 +198,12 @@ def _rewrite_as_tilt_abinit_run(workdir: str, *, ind: np.ndarray | None = None) 
         cfg["training"] = {"subtomogram_averaging": True}
 
 
-def _tilt_series_run(fixture_run: str, folder: Path) -> Run:
+def _tilt_series_run(fixture_run: str, folder: Path, stack: str = HAND_STACK) -> Run:
     """A tilt-series ab initio run of 100 particles with three tilt images each.
 
-    The star file gives each tilt an image of ``hand.mrcs`` and a dose. The lowest dose
-    is never on the first star row of a particle: it is on the second row of the even
-    particles and on the third of the odd ones.
+    The star file gives each tilt an image of ``hand.mrcs`` (which it names ``stack``)
+    and a dose. The lowest dose is never on the first star row of a particle: it is on
+    the second row of the even particles and on the third of the odd ones.
     """
     workdir = _copy_of_run(fixture_run, folder / "cryo_out")
     _rewrite_as_tilt_abinit_run(workdir)
@@ -211,7 +215,7 @@ def _tilt_series_run(fixture_run: str, folder: Path) -> Run:
             star_rows.append(
                 {
                     "GroupName": f"p{p}",
-                    "ImageName": f"{image + 1}@{HAND_STACK}",
+                    "ImageName": f"{image + 1}@{stack}",
                     "AccumulatedDose": dose,
                 }
             )
@@ -251,6 +255,136 @@ def _tilt_abinit_run_with_star(
         )
         cfg["dataset_args"]["tilt_ind"] = None
     return workdir, kept
+
+
+# Where a RELION and a cryoSPARC project keep the particle stack, and the file that
+# lists the particles, which names the stack from the project folder: not from its own.
+PROJECT_FILES = {
+    ".star": ("Extract/job007/Micrographs/hand.mrcs", "Select/job010/particles.star"),
+    ".cs": ("J10/extract/hand.mrc", "J20/J20_particles.cs"),
+}
+# What a run was trained on in a project folder (``_trained_in_a_project``). What a
+# configuration names from the project folder was written there by hand: cryoDRGN
+# writes full paths.
+PROJECT_RUNS = [
+    "a .star file",
+    "a .star file, without CTF parameters",
+    "a .cs file, without CTF parameters",
+    "a tilt series",
+    "a .star file, its configuration naming its files from the project folder",
+    "a .star file, its configuration naming its index file from the project folder",
+    "a .star file naming its stack alone, its configuration naming its datadir from"
+    " the project folder",
+    "a tilt series, its configuration naming its tilt index file from the project"
+    " folder",
+    "a .star file of a stack moved into the project folder, its configuration naming"
+    " its datadir '.'",
+]
+# The run of ``PROJECT_RUNS`` whose configuration names its CTF parameters from the
+# project folder.
+NAMED_FROM_THE_PROJECT = PROJECT_RUNS[4]
+
+
+def _write_cs(path, rows: list[tuple[str, int]]) -> str:
+    """A cryoSPARC particle file: for each particle its stack and its image there."""
+    table = np.zeros(len(rows), dtype=[("blob/path", "S128"), ("blob/idx", "<u4")])
+    table["blob/path"] = [stack.encode() for stack, _ in rows]
+    table["blob/idx"] = [image for _, image in rows]
+    with open(path, "wb") as fh:  # np.save would add .npy to a name
+        np.save(fh, table)
+    return str(path)
+
+
+def _trained_in_a_project(
+    fixture_run: str, project: Path, how: str, *, own=("config.yaml",)
+) -> Run:
+    """The fixture run as if trained in the folder of a RELION or cryoSPARC project,
+    without ``--datadir``, on ``how`` (one of ``PROJECT_RUNS``) of the project: row
+    ``i`` shows image ``i`` of ``hand.mrcs``, but in a tilt series, and with an index
+    file, which keeps the particles in reverse order. ``own``: the entries of the run
+    folder that are copies, not links.
+    """
+    kind = ".cs" if ".cs" in how else ".star"
+    stack, particles = PROJECT_FILES[kind]
+    for path in (project / stack, project / particles):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    moved = "moved" in how  # out of the folders its .star names
+    os.symlink(HAND_STACK, project / (os.path.basename(stack) if moved else stack))
+
+    if how.startswith("a tilt series"):
+        run = _tilt_series_run(fixture_run, (project / particles).parent, stack)
+
+        if "tilt index file" in how:  # every tilt image kept
+            every_tilt = np.arange(TILTS_PER_PARTICLE * N_PARTICLES)
+            with _config_of(run.workdir) as cfg:
+                _pickle_to(project / "tilts.pkl", every_tilt)
+                cfg["dataset_args"]["tilt_ind"] = "tilts.pkl"
+
+        return run
+
+    run = dashboard_linked_run(fixture_run, project.parent / "run", own=own)
+    kept = np.arange(N_PARTICLES)
+    with _config_of(run) as cfg:
+        ds = cfg["dataset_args"]
+        named = os.path.basename(stack) if "stack alone" in how else stack
+
+        if kind == ".cs":
+            listed = [(named, i) for i in range(N_PARTICLES)]
+            ds["particles"] = _write_cs(project / particles, listed)
+        else:
+            listed = [{"ImageName": f"{i + 1}@{named}"} for i in range(N_PARTICLES)]
+            ds["particles"] = _write_star(project / particles, listed)
+
+        if "stack alone" in how:
+            ds["datadir"] = os.path.dirname(stack)
+        elif moved:  # cryoDRGN looks for its name there
+            ds["datadir"] = "."
+        else:
+            ds["datadir"] = None
+
+        if "without CTF" in how:
+            ds["ctf"] = None
+
+        if "its files" in how:
+            for key, name in (("ctf", "ctf.pkl"), ("poses", "poses.pkl")):
+                os.symlink(ds[key], project / name)
+                ds[key] = name
+            ds["particles"] = particles
+
+        if "its index file" in how:
+            kept = kept[::-1]
+            _pickle_to(project / "kept.pkl", kept)
+            ds["ind"] = "kept.pkl"
+
+    return Run(run, kept, kept)
+
+
+def _without_volumes_of_analyzes(fixture_run: str, project: Path) -> Run:
+    """The fixture run as if trained in ``project`` on ``NAMED_FROM_THE_PROJECT``, with
+    no volume of analyze's: it is decoded with analyze's defaults.
+    """
+    analyze = f"analyze.{max(list_z_epochs(fixture_run))}"
+    own = ("config.yaml", analyze)
+    run = _trained_in_a_project(fixture_run, project, NAMED_FROM_THE_PROJECT, own=own)
+    for volume in Path(run.workdir, analyze).glob("*/vol_*.mrc"):
+        volume.unlink()
+
+    return run
+
+
+# What the trajectory creator asks for as it opens: analyze's volumes, and the command
+# that makes the volumes of PC1 again when none is left.
+ANALYZE_VOLUMES = "/api/volume_viewer/analyze_volumes?include_markers=0"
+
+
+def _restore_options(status: int, reply) -> list:
+    """The options of the command that makes the volumes of PC1 again, in a reply of
+    ``ANALYZE_VOLUMES``.
+    """
+    command = reply["pc1_volumes"]["restore_command"] if status == 200 else ""
+    words = shlex.split(command.partition(" && ")[2])
+
+    return words[words.index("-o") + 2 :] if words else []
 
 
 @lru_cache(maxsize=None)
@@ -345,7 +479,7 @@ def _no_thumbnails_from_another_test() -> None:
     """A dashboard that has just started holds no thumbnails.
 
     The dashboards of this file all run in the test process and share its thumbnail
-    store, which is keyed by epoch and axes but not by run.
+    store, and many of them show the same run.
     """
     PRELOAD_CACHE.clear()
 
@@ -2057,16 +2191,11 @@ class TestThumbnailReplies:
         assert reply.status_code == 400
         assert PRELOAD_CACHE == {}
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="The server's thumbnail store is keyed by epoch, k-means folder and"
-        " axes, not by run. Of two browsers that have each picked a run of one"
-        " dashboard (started on a folder of runs), the second is sent the images of the"
-        " first run when both show the same epoch and axes.",
-    )
-    def test_two_runs_picked_in_two_browsers_get_their_own_thumbnails(
-        self, dashboard_workdir, subset_run, tmp_path
-    ):
+    @pytest.fixture
+    def two_browsers(self, dashboard_workdir, subset_run, tmp_path) -> tuple:
+        """One dashboard started on a folder of two runs with the same epoch, k-means
+        and axes, and two browsers, one on each run (``subset``, then ``whole``).
+        """
         os.symlink(subset_run.workdir, tmp_path / "subset")
         _copy_of_run(dashboard_workdir, tmp_path / "whole")  # its row i is image i
         app = dash_app.create_app(workdir=None, discovery_root=str(tmp_path))
@@ -2076,12 +2205,31 @@ class TestThumbnailReplies:
                 "/api/set_workdir", json={"workdir": str(tmp_path / run)}
             )
             assert picked.status_code == 200, picked.get_json()
+
+        return one, other
+
+    def test_two_runs_picked_in_two_browsers_get_their_own_thumbnails(
+        self, two_browsers, subset_run
+    ):
+        one, other = two_browsers
         first = _thumbnails(one, cache_size=5)
         second = _thumbnails(other, cache_size=5)
         assert [_hand_image_in(image) for image in first["images"]] == (
             subset_run.image[first["rows"]].tolist()
         )
         assert [_hand_image_in(image) for image in second["images"]] == second["rows"]
+
+    def test_thumbnails_dropped_in_one_browser_stay_in_the_other(self, two_browsers):
+        one, other = two_browsers
+        for browser in (one, other):
+            _thumbnails(browser, cache_size=5)
+        dropped = one.post("/api/preload_images", json={"invalidate_cache": True})
+        kept = _thumbnails(other, cache_size=5, response_mode="delta")
+        assert (dropped.get_json(), kept["rows"], kept["total_cached"]) == (
+            {"ok": True, "cleared": 1},
+            [],  # nothing to add: its five are still there
+            5,
+        )
 
     def test_a_cache_grows_by_what_is_new_until_it_is_dropped(
         self, subset_client, subset_run
@@ -2155,6 +2303,221 @@ class TestPreviewMontageReplies:
             400,
             {"error": "rows must be integers"},
         )
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="StandInDashboard reads /proc")
+class TestARunTrainedInAProjectFolder:
+    """A run trained in the folder of a RELION or cryoSPARC project without
+    ``--datadir``: its .star or .cs file names the particle stack from the project
+    folder, where cryoDRGN finds it as the folder it runs in, and a configuration edited
+    by hand may name its files, or the datadir of its stack, from there too. ``cryodrgn
+    dashboard`` is started there, and works in the root of the file system.
+    """
+
+    @pytest.mark.parametrize("how", PROJECT_RUNS)
+    def test_the_dashboard_started_there_loads_it_and_shows_its_particles(
+        self, dashboard_workdir, tmp_path, how
+    ):
+        """Without CTF parameters, loading the run counts the particles in its stack.
+        A tilt series shows the lowest-dose image of each particle.
+        """
+        project = tmp_path / "project"
+        run = _trained_in_a_project(dashboard_workdir, project, how)
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        with StandInDashboard(
+            run.workdir, gpus=0, tmp_dir=str(tmp), cwd=str(project)
+        ) as dashboard:
+            page, _ = dashboard.answering().ask("/explorer")
+            status, reply = dashboard.ask(
+                "/api/preload_images", {"x": "UMAP1", "y": "UMAP2", "cache_size": 20}
+            )
+        rows = reply["rows"] if status == 200 else []
+        images = reply["images"] if status == 200 else []
+        their_images = [int(np.ravel(run.image[row])[0]) for row in rows]
+
+        assert {
+            "explorer": page,
+            "thumbnails": (status, len(rows)),
+            "they show": [_hand_image_in(image) for image in images],
+        } == {"explorer": 200, "thumbnails": (200, 20), "they show": their_images}
+
+    def test_thumbnails_made_without_the_runs_images_look_for_its_stack_there_too(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ):
+        """``encode_particle_batch`` opens the run's stacks itself when it is not given
+        the run's images, and then looks for them from the folder the dashboard was
+        started in too, as the run's images do.
+        """
+        project = tmp_path / "project"
+        _trained_in_a_project(dashboard_workdir, project, "a .star file")
+        star = str(project / PROJECT_FILES[".star"][1])
+        monkeypatch.chdir(tmp_path)  # it works in another folder
+        images = encode_particle_batch(star, "", [7, 3], 96, start_folder=str(project))
+
+        assert [_hand_image_in(image) for image in images] == [7, 3]
+
+    def test_two_dashboards_of_one_process_each_look_from_their_own_start_folder(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ):
+        """A program makes two dashboards of the run (``create_app``): one in another
+        folder, which holds another stack under the name the run's .star file gives,
+        and one in the project folder; then it works in a third folder. The first shows
+        its thumbnails first, of the other folder's stack; those of the second still
+        come from the stack of the project folder. The first's page then clears its
+        images: the server keeps the second's, which its page holds.
+        """
+        from cryodrgn.mrcfile import parse_mrc, write_mrc
+
+        project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+        away = tmp_path / "away"  # the folder it works in
+        run = _trained_in_a_project(dashboard_workdir, project, "a .star file")
+        stack = elsewhere / PROJECT_FILES[".star"][0]
+        stack.parent.mkdir(parents=True)
+        images, header = parse_mrc(HAND_STACK)
+        write_mrc(str(stack), np.ascontiguousarray(images[::-1]), header=header)
+        away.mkdir()
+        monkeypatch.chdir(elsewhere)
+        first = dash_app.create_app(workdir=run.workdir).test_client()
+        monkeypatch.chdir(project)
+        second = dash_app.create_app(workdir=run.workdir).test_client()
+        monkeypatch.chdir(away)
+        shown, expected = {}, {}
+        for name, client, image_of in (
+            ("the first's", first, lambda image: len(images) - 1 - image),
+            ("the second's", second, lambda image: image),
+        ):
+            reply = client.post(
+                "/api/preload_images",
+                json={"x": "UMAP1", "y": "UMAP2", "cache_size": 20},
+            )
+            thumbnails = reply.get_json() if reply.status_code == 200 else {}
+            rows = thumbnails.get("rows", [])
+            shown[name] = (
+                reply.status_code,
+                len(rows),
+                [_hand_image_in(image) for image in thumbnails.get("images", [])],
+            )
+            expected[name] = (200, 20, [image_of(int(run.image[row])) for row in rows])
+        cleared = first.post("/api/preload_images", json={"invalidate_cache": True})
+        kept = _thumbnails(second, cache_size=20, response_mode="delta")
+        shown["once the first's are cleared"] = (
+            cleared.get_json(),
+            kept["rows"],
+            kept["total_cached"],
+        )
+        expected["once the first's are cleared"] = ({"ok": True, "cleared": 1}, [], 20)
+
+        assert shown == expected
+
+    def test_its_volumes_are_made_at_the_pixel_size_of_the_ctf_parameters_it_names(
+        self, dashboard_workdir, tmp_path
+    ):
+        """A run of which analyze kept no volume is decoded with analyze's defaults:
+        the pixel size of its CTF parameters, which its configuration names from the
+        project folder. The trajectory creator gives it in the command that makes the
+        volumes of PC1 again: before a decode, as it reads it from the run; once a
+        decode has worked out the options that decodes follow, as the decode did.
+        """
+        project = tmp_path / "project"
+        run = _without_volumes_of_analyzes(dashboard_workdir, project)
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        with StandInDashboard(
+            run.workdir, gpus=1, tmp_dir=str(tmp), cwd=str(project)
+        ) as dashboard:
+            before = _restore_options(*dashboard.answering().ask(ANALYZE_VOLUMES))
+            decoded, _ = dashboard.ask("/api/volume_viewer/decode", {"row": 3})
+            after = _restore_options(*dashboard.ask(ANALYZE_VOLUMES))
+
+        # The particles' 30 pixels of 1 Å in the CTF parameters, in a box of 64.
+        apix = ["--Apix", "0.46875"]
+        assert (before, decoded, after) == (apix, 200, apix)
+
+    def test_two_dashboards_of_one_process_decode_at_their_own_folders_pixel_size(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ):
+        """The run of which analyze kept no volume, as above. A program makes two
+        dashboards of it (``create_app``): one in another folder, whose CTF parameters
+        under the name the configuration gives have twice the pixel size, and one in
+        the project folder; then it works in a third folder. Each decodes, the first
+        first: each makes its volumes at the pixel size of its own folder's CTF
+        parameters, as the command that makes the volumes of PC1 again says.
+        """
+        project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+        away = tmp_path / "away"  # the folder it works in
+        run = _without_volumes_of_analyzes(dashboard_workdir, project)
+        for name in ("poses.pkl", PROJECT_FILES[".star"][1]):  # what else it names
+            (elsewhere / name).parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(os.path.realpath(project / name), elsewhere / name)
+        ctf = _pickled(project / "ctf.pkl").copy()
+        ctf[:, 1] *= 2  # the pixel size of the particles
+        _pickle_to(elsewhere / "ctf.pkl", ctf)
+        away.mkdir()
+        monkeypatch.chdir(project)  # where the stand-in GPU loads the run from
+        with stand_in_gpu(run.workdir):
+            clients = {}
+            for name, folder in (("the first", elsewhere), ("the second", project)):
+                monkeypatch.chdir(folder)
+                clients[name] = dash_app.create_app(workdir=run.workdir).test_client()
+            monkeypatch.chdir(away)
+            made = {}
+            try:
+                for name, client in clients.items():
+                    reply = client.post("/api/volume_viewer/decode", json={"row": 3})
+                    offered = client.get(ANALYZE_VOLUMES)
+                    made[name] = (
+                        reply.status_code,
+                        _restore_options(offered.status_code, offered.get_json()),
+                    )
+            finally:  # the workers of the stand-in GPU
+                decode_workers.stop()
+
+        assert made == {
+            "the first": (200, ["--Apix", "0.9375"]),
+            "the second": (200, ["--Apix", "0.46875"]),
+        }
+
+    def test_its_volumes_follow_its_ctf_parameters_written_again_while_it_runs(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ):
+        """The run of which analyze kept no volume, as above. Its CTF parameters, a file
+        of the project's own, are written again in place while the dashboard runs, with
+        twice the pixel size (``cryodrgn parse_ctf_star`` run again): the file keeps its
+        path and its size, and the next decode makes its volume at the new pixel size,
+        as the command that makes the volumes of PC1 again says.
+        """
+        project = tmp_path / "project"
+        run = _without_volumes_of_analyzes(dashboard_workdir, project)
+        ctf = _pickled(project / "ctf.pkl").copy()
+        # A file of the project's own, not the link to the fixture's: pickled as it is
+        # written again below, at the same size.
+        os.unlink(project / "ctf.pkl")
+        _pickle_to(project / "ctf.pkl", ctf)
+        ctf[:, 1] *= 2  # the pixel size of the particles
+        monkeypatch.chdir(project)  # where the stand-in GPU loads the run from
+        with stand_in_gpu(run.workdir):
+            client = dash_app.create_app(workdir=run.workdir).test_client()
+            made = []
+            try:
+                for written_again in (False, True):
+                    if written_again:  # in place: only the file's time changes
+                        size = os.path.getsize(project / "ctf.pkl")
+                        _pickle_to(project / "ctf.pkl", ctf)
+                        assert os.path.getsize(project / "ctf.pkl") == size
+
+                    reply = client.post("/api/volume_viewer/decode", json={"row": 3})
+                    offered = client.get(ANALYZE_VOLUMES)
+                    made.append(
+                        (
+                            reply.status_code,
+                            _restore_options(offered.status_code, offered.get_json()),
+                        )
+                    )
+            finally:  # the workers of the stand-in GPU
+                decode_workers.stop()
+
+        assert made == [(200, ["--Apix", "0.46875"]), (200, ["--Apix", "0.9375"])]
 
 
 # ---------------------------------------------------------------------------

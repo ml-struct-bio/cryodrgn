@@ -33,6 +33,7 @@ import logging
 import multiprocessing
 import os
 import pickle
+import re
 import signal
 import subprocess
 import sys
@@ -42,6 +43,13 @@ import traceback
 from concurrent.futures import FIRST_EXCEPTION, Future, wait
 
 logger = logging.getLogger(__name__)
+
+# The folder a worker starts in, and the one ``cryodrgn dashboard`` works in while it
+# serves: the root of the file system. The folder the dashboard was started in may be
+# removed while it runs, and so may a temporary folder (a cleaner of /tmp removes
+# folders left unused for days), but not the root; and no user writes in the root, so
+# no file of theirs there is imported in place of a module.
+FOLDER = os.path.abspath(os.sep)
 
 # CPU threads of a worker. Its decodes run on the GPU, and a torch of 64 threads on a
 # quota of 32 CPUs makes a decode on the CPU a hundred times slower.
@@ -62,7 +70,7 @@ _THREAD_VARIABLES = (
 
 # A worker's Python takes the server's ``sys.path`` before it imports cryodrgn, so that
 # it runs the server's code (under pytest, the tree tested and its stand-ins). Until
-# then it leaves out the folder it runs in, which ``-c`` puts first (``''``; not with
+# then it leaves out the folder it starts in, which ``-c`` puts first (``''``; not with
 # PYTHONSAFEPATH): a select.py there would be imported in place of the standard one.
 _BOOT = (
     "import sys; sys.path[:] = [path for path in sys.path if path]; "
@@ -104,6 +112,27 @@ def idle_s() -> float:
 def worker_gpu() -> int | None:
     """The GPU this process decodes on, in a decode worker; ``None`` elsewhere."""
     return _gpu
+
+
+# The name that an editable install of setuptools (``pip install -e``) puts on
+# ``sys.path`` for its path hook (``__editable__.<project>.finder.__path_hook__``).
+_EDITABLE_ENTRY = re.compile(r"__editable__\..+\.__path_hook__")
+
+
+def paths_named_from(folder: str, entries: list) -> list:
+    """The entries of a ``sys.path`` named from ``folder``, for a process that works
+    in another folder: each as the path it names from ``folder`` (``''`` names
+    ``folder`` itself; an absolute one stays as it is), also one that names nothing
+    there yet, which would otherwise name a folder of the one the process works in
+    (/tmp, in the root). Those that are not strings stay as they are, and so does the
+    name an editable install of setuptools (``pip install -e``) puts on ``sys.path``
+    for its path hook, which answers that name only.
+    """
+
+    def as_it_is(entry) -> bool:
+        return not isinstance(entry, str) or bool(_EDITABLE_ENTRY.fullmatch(entry))
+
+    return [e if as_it_is(e) else os.path.join(folder, e) for e in entries]
 
 
 def serve(conn, gpu: int, server: int) -> None:
@@ -367,10 +396,21 @@ class _Worker:
 
         try:
             cwd = os.getcwd()
-        except OSError:  # the server's folder is gone: ``''`` finds nothing there
+        except OSError:  # the server's folder is gone: a relative entry names nothing
             cwd = None
 
-        paths = [path or cwd for path in sys.path if path or cwd]
+        # The worker starts in FOLDER: it is sent each entry of the server's as the path
+        # it names from the server's folder (``''`` is that folder), but for the name an
+        # editable install puts there for its path hook, which is sent as it is
+        # (``paths_named_from``), and none that imports pass over (one that is not a
+        # string). With the server's folder gone, only the absolute ones are sent.
+        entries = [path for path in sys.path if isinstance(path, str)]
+
+        if cwd is None:
+            paths = [path for path in entries if os.path.isabs(path)]
+        else:
+            paths = paths_named_from(cwd, entries)
+
         here, there = multiprocessing.Pipe()
         command = [sys.executable, *(f"-W{option}" for option in sys.warnoptions)]
         command += ["-c", _BOOT, str(there.fileno()), str(self.gpu), str(os.getpid())]
@@ -380,6 +420,7 @@ class _Worker:
         try:
             self.process = subprocess.Popen(
                 command,
+                cwd=FOLDER,  # not the server's, which may be removed meanwhile
                 env=env,
                 pass_fds=(there.fileno(),),
                 stdin=subprocess.DEVNULL,
@@ -607,6 +648,16 @@ class DecodeWorkers:
         for worker in workers:
             worker.stop(close=close)
 
+    def reopen(self) -> None:
+        """Take calls again once closed (``stop(close=True)``): a dashboard serves again
+        in this process. The workers closed then are let go, as each refuses every
+        call: the next call starts new ones.
+        """
+        with self._lock:
+            if self._closed:
+                self._closed = False
+                self._workers.clear()
+
 
 _WORKERS = DecodeWorkers()
 start = _WORKERS.start
@@ -615,6 +666,7 @@ call_each = _WORKERS.call_each
 pids = _WORKERS.pids
 waiting = _WORKERS.waiting
 stop = _WORKERS.stop
+reopen = _WORKERS.reopen
 
 
 def close() -> None:

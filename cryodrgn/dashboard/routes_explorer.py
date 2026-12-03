@@ -32,6 +32,7 @@ from cryodrgn.dashboard.context import (
     clear_preload_cache_for_experiment,
     command_builder_template_kwargs,
     _request_json_dict,
+    requested_path,
 )
 from cryodrgn.dashboard.covariate_pkl import merge_covariate_pkl
 from cryodrgn.dashboard.data import DashboardExperiment
@@ -256,7 +257,11 @@ def api_save_selection():
         out_base = os.path.join(e.workdir, "indices")
     else:
         sel_dir = (data.get("sel_dir") or "").strip()
-        dir_abs = os.path.abspath(sel_dir) if sel_dir else os.path.abspath(e.workdir)
+        try:
+            dir_abs = requested_path(sel_dir) if sel_dir else os.path.abspath(e.workdir)
+        except ValueError as err:
+            return jsonify(error=str(err)), 400
+
         if not os.path.isdir(dir_abs):
             return jsonify(error=f"Directory does not exist: {dir_abs}"), 400
         out_base = os.path.join(dir_abs, basename)
@@ -295,7 +300,12 @@ def api_load_covariate_pkl():
         return jsonify(error="No file path provided."), 400
     if not server_path.lower().endswith(".pkl"):
         return jsonify(error="Select a .pkl file."), 400
-    abs_path = os.path.abspath(server_path)
+
+    try:
+        abs_path = requested_path(server_path)
+    except ValueError as err:
+        return jsonify(error=str(err)), 400
+
     if not os.path.isfile(abs_path):
         return jsonify(error="File not found on server."), 400
     try:
@@ -1580,7 +1590,19 @@ def api_preload_images():
             return ("initial", tuple(sorted({int(r) for r in initial_list})))
         return ("full",)
 
-    key = (e.epoch, e.kmeans_folder_id, xcol, ycol, _preload_restriction_key())
+    restriction = _preload_restriction_key()
+    # The loaded run (its run folder, epoch, the id of the k-means folder it was loaded
+    # from and the folder its dashboard was started in, from which the images may be
+    # found), then the axes and the rows the thumbnails are taken from.
+    key = (
+        e.workdir,
+        e.epoch,
+        e.kmeans_folder_id,
+        e.start_folder,
+        xcol,
+        ycol,
+        restriction,
+    )
     cpus = int(current_app.config.get("PRELOAD_CPUS") or 4)
 
     def _preload_json(**payload):

@@ -11,9 +11,12 @@ import logging
 import os
 import secrets
 import signal
+import sys
 import uuid
 
 from flask import Flask
+from flask.cli import load_dotenv
+from flask.helpers import get_load_dotenv
 
 from cryodrgn.dashboard.access import (
     access_url,
@@ -21,7 +24,10 @@ from cryodrgn.dashboard.access import (
     new_access_token,
 )
 from cryodrgn.dashboard.bundled_plotly import bundled_plotly_js
-from cryodrgn.dashboard.chimerax_animation import close_render_workers
+from cryodrgn.dashboard.chimerax_animation import (
+    close_render_workers,
+    reopen_render_workers,
+)
 from cryodrgn.dashboard.command_builder_cli_help import jinja_arg_display_name
 from cryodrgn.dashboard.command_builder_data import (
     arg_is_batch_size_denominated,
@@ -39,6 +45,8 @@ from cryodrgn.dashboard.context import (
     discover_cryodrgn_workdirs,
     inject_meta,
     inject_meta_command_builder_only,
+    start_epoch,
+    start_epoch_warning,
 )
 from cryodrgn.dashboard import decode_workers
 from cryodrgn.dashboard.data import discover_analyzed_workdirs, list_z_epochs
@@ -191,8 +199,12 @@ def create_app(
     """Construct the Flask app: config, discovery mode, ``before_request``, routes.
 
     With ``access_token`` every request but those for package files must carry it
-    (:mod:`cryodrgn.dashboard.access`); ``cryodrgn dashboard`` always passes one.
+    (:mod:`cryodrgn.dashboard.access`); ``cryodrgn dashboard`` always passes one. The
+    decode workers and the render processes, ended as an earlier ``run_server`` of this
+    process returned, take decodes and renders again.
     """
+    decode_workers.reopen()
+    reopen_render_workers()
     app = Flask(
         __name__,
         template_folder=_TEMPLATE_DIR,
@@ -222,19 +234,28 @@ def create_app(
     )
     command_builder_only = workdir is None
     app.config["COMMAND_BUILDER_ONLY"] = command_builder_only
+    # The folder it was started in, taken once: it may be removed while it runs.
+    try:
+        start_folder = os.getcwd()
+    except OSError:  # it was removed before
+        start_folder = None
+    app.config["DASHBOARD_START_FOLDER"] = start_folder
 
     if command_builder_only:
         base = (
             os.path.abspath(discovery_root)
             if discovery_root is not None
-            else os.getcwd()
+            else start_folder
         )
         app.config["DASHBOARD_DISCOVERY_CWD"] = base
-        discovered = (
-            discover_analyzed_workdirs(base)
-            if discovery_root is not None
-            else discover_cryodrgn_workdirs(base)
-        )
+
+        if discovery_root is not None:
+            discovered = discover_analyzed_workdirs(base)
+        elif base is not None:  # the runs in the folder it was started in
+            discovered = discover_cryodrgn_workdirs(base)
+        else:  # that folder was removed before: none to look in
+            discovered = []
+
         if discovery_root is not None and not discovered:
             raise ValueError(
                 f"No cryoDRGN analyzed outputs found under {base!r}. Expected a run "
@@ -242,7 +263,7 @@ def create_app(
                 "subfolders are such outputs (after `cryodrgn analyze`)."
             )
     else:
-        app.config["DASHBOARD_DISCOVERY_CWD"] = os.getcwd()
+        app.config["DASHBOARD_DISCOVERY_CWD"] = app.config["DASHBOARD_START_FOLDER"]
         discovered = []
     app.config["DASHBOARD_DISCOVERED_WORKDIRS"] = discovered
     app.config["DASHBOARD_DISCOVERY_BOOT_ID"] = (
@@ -267,13 +288,22 @@ def create_app(
                 f"No analyzed epochs under {workdir!r} — need z.N.pkl and analyze.N/ "
                 "(run `cryodrgn analyze` first)."
             )
-        start_epoch = epoch if epoch != -1 else max(epochs)
-        if start_epoch not in epochs:
-            start_epoch = max(epochs)
         app.config["DASHBOARD_WORKDIR"] = workdir
         app.config["DASHBOARD_KMEANS"] = kmeans
         app.config["DASHBOARD_EPOCHS"] = epochs
-        app.config["DASHBOARD_START_EPOCH"] = start_epoch
+        # One whose analysis has its k-means labels written (``start_epoch``).
+        start = start_epoch(workdir, epochs, epoch, kmeans)
+        app.config["DASHBOARD_START_EPOCH"] = start
+        replaced = start_epoch_warning(epochs, epoch, start, kmeans)
+
+        if replaced:  # shown at the command's default verbosity
+            logging.getLogger(__name__).warning(replaced)
+
+        # A relative one names a file of the folder it was started in, which is read
+        # while the server works in another (``run_server``).
+        if filter_plot_inds and start_folder:
+            filter_plot_inds = os.path.join(start_folder, filter_plot_inds)
+
         app.config["FILTER_PLOT_INDS"] = filter_plot_inds
         app.context_processor(inject_meta)
 
@@ -308,6 +338,58 @@ def _exit_cleanly_on_termination_signals() -> None:
             pass
 
 
+def _work_in_a_folder_that_stays(start_folder: str | None) -> None:
+    """Make the root of the file system (``decode_workers.FOLDER``, where the decode
+    workers start too) the folder this process works in, once the app has taken the
+    folder it was started in (``start_folder``).
+
+    The folder it works in must stay while the dashboard runs: what the dashboard starts
+    starts in it (a torch built with Intel's MKL cannot be imported in a folder that is
+    gone, nor can loky start a render process from one), and numpy's text files look up
+    the folder they are read in. The start folder may be removed meanwhile, and so may
+    the dashboard's temporary folder (a cleaner of /tmp removes folders left unused for
+    days), but not the root. ``python -m`` (loky's render processes) also puts the
+    folder it starts in first on ``sys.path``, where a script of the user's named like
+    a module of the standard library (a select.py) would be imported in its place: no
+    user writes in the root. What is relative to the start folder is made absolute
+    first: a ``CHIMERAX_PATH`` with a folder in it; the entries of ``PATH`` (an empty
+    one is that folder), where Xvfb and a ChimeraX named alone are looked for, by this
+    process and by those it starts, unless ``PATH`` cannot name the start folder; and
+    those of ``sys.path`` (``''`` too), where this process and its decode workers find
+    the dashboard's code, even one that names nothing there yet, which would otherwise
+    name a folder of the root such as /tmp: only the name an editable install puts
+    there for its path hook stays as it is (``decode_workers.paths_named_from``).
+    """
+    chimerax = os.environ.get("CHIMERAX_PATH", "").strip()
+
+    if start_folder and os.sep in chimerax:
+        os.environ["CHIMERAX_PATH"] = os.path.join(start_folder, chimerax)
+
+    programs = os.environ.get("PATH")
+
+    # A start folder whose name holds the separator of PATH entries would split each
+    # entry made from it in two, the first of them another folder: PATH cannot name it,
+    # and is left as it is. An entry that starts with '~' is left too: bash, which runs
+    # a script that starts ChimeraX (a CHIMERAX_PATH may name one), takes it from the
+    # home folder.
+    if start_folder and programs and os.pathsep not in start_folder:
+        entries = programs.split(os.pathsep)
+        os.environ["PATH"] = os.pathsep.join(
+            entry if entry.startswith("~") else os.path.join(start_folder, entry)
+            for entry in entries
+        )
+
+    if start_folder:
+        sys.path[:] = decode_workers.paths_named_from(start_folder, sys.path)
+
+    try:
+        os.chdir(decode_workers.FOLDER)
+    except OSError as err:  # it serves on from where it is
+        logging.getLogger(__name__).warning(
+            "Could not move into %s: %s", decode_workers.FOLDER, err
+        )
+
+
 def run_server(
     workdir: str | None,
     epoch: int = -1,
@@ -323,9 +405,23 @@ def run_server(
     """Entry point for ``cryodrgn dashboard``: threaded Werkzeug development server.
 
     Without ``access_token`` a new one is made and the link that carries it is logged.
+    It serves from the root of the file system, not from the folder it was started in
+    (except with ``debug``), and goes back to that folder when it returns, with
+    ``sys.path``, ``PATH`` and ``CHIMERAX_PATH`` as it found them. A relative path that
+    a request names is still taken from the folder it was started in. The move is the
+    whole process's: a program that runs it in a thread of its own works in the root
+    too while it serves, where a relative path it opens names a file of the root, and a
+    file it writes there is refused. As it returns it ends the decode workers and the
+    render processes, and refuses more until a dashboard is made again in this process
+    (a program may run it again, or make one with ``create_app``), which takes decodes
+    and renders again.
     """
     sweep_stale_tempdirs()
     _exit_cleanly_on_termination_signals()
+    # Given back as it returns. Taken before the .env file of the start folder is read,
+    # which may name one.
+    chimerax = os.environ.get("CHIMERAX_PATH")
+
     if not access_token:
         access_token = new_access_token()
         logging.getLogger(__name__).warning(
@@ -341,8 +437,40 @@ def run_server(
         access_token=access_token,
     )
 
+    # Flask's run reads the .env and .flaskenv files (with python-dotenv) of the folder
+    # this process is in, or of the nearest folder above it that has one: here those
+    # of the folder it was started in are read, and never those of the folder it moves
+    # to.
+    if app.config["DASHBOARD_START_FOLDER"] and get_load_dotenv():
+        load_dotenv()
+
+    # What the move changes, given back as it returns.
+    paths, programs = sys.path[:], os.environ.get("PATH")
+
+    # Not with --debug: its reloader starts the command line again in the folder this
+    # process is in, where the paths typed on it would name other files.
+    if not debug:
+        _work_in_a_folder_that_stays(app.config["DASHBOARD_START_FOLDER"])
+
     try:
-        app.run(host=host, port=port, debug=debug, threaded=True)
+        app.run(host=host, port=port, debug=debug, threaded=True, load_dotenv=False)
     finally:  # Ctrl-C, SIGTERM, SIGHUP: decodes and renders under way end now
         decode_workers.close()
         close_render_workers()
+        # A program that called it goes on as it was: '' and the relative entries of
+        # sys.path and PATH name the folder it is in again, and CHIMERAX_PATH is as it
+        # was before the move made it absolute or a page chose a ChimeraX.
+        sys.path[:] = paths
+
+        if programs is not None:
+            os.environ["PATH"] = programs
+
+        if chimerax is None:
+            os.environ.pop("CHIMERAX_PATH", None)
+        else:
+            os.environ["CHIMERAX_PATH"] = chimerax
+
+        try:  # a program that called it goes on in the folder it called it from
+            os.chdir(app.config["DASHBOARD_START_FOLDER"])
+        except (OSError, TypeError):  # removed meanwhile, or before it started (None)
+            pass

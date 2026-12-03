@@ -38,6 +38,9 @@ from cryodrgn.dashboard.plots_figure_utils import (
 )
 from tests.dashboard.conftest import (
     DASHBOARD_ANALYZE_EPOCH,
+    _dashboard_write_minimal_landscape_full,
+    _dashboard_write_minimal_landscape_volpca,
+    dashboard_linked_run,
     decode_plotly_figure,
     png_b64_rgb,
 )
@@ -552,10 +555,9 @@ class TestPlotAnimations:
 
     @pytest.mark.xfail(
         strict=True,
-        reason="Defect: the 3-D landscape page plots from a table of sampled particles "
-        "that is cached without regard to the columns of the run, so a covariate "
-        "loaded from a file is refused by its scatter route ('bad color column'), and "
-        "the colour menu is refilled without the volume PC columns.",
+        reason="Defect: once a covariate is loaded from a file, the 3-D landscape page "
+        "fills its colour menu again from the reply, which lists the run's columns: "
+        "the volume PC columns of its sampled table are no longer offered.",
     )
     def test_a_covariate_loaded_from_a_file_colours_the_3d_landscape(
         self, landscape, dashboard_workdir_with_landscape_full, dashboard_experiment
@@ -918,6 +920,211 @@ class TestScatter3dReplies:
         assert reply.status_code == 200, reply.get_data(as_text=True)[:300]
         gif = Image.open(BytesIO(base64.b64decode(reply.get_json()["gif_b64"])))
         assert (gif.format, gif.n_frames) == ("GIF", len(categories))
+
+
+def _landscape_run(dashboard_workdir: str, folder: Path, *, sketched=True) -> Path:
+    """The fixture run as a folder of links, with a latent file of its own, a second
+    analysed epoch to choose, and a landscape of its own: the outputs of
+    ``analyze_landscape_full`` (each file the 3-D landscape reads of them) and, when
+    ``sketched``, the sketch of ``analyze_landscape``, three volumes whose own
+    particles are rows 0, 1 and 2.
+    """
+    epoch = DASHBOARD_ANALYZE_EPOCH
+    run = dashboard_linked_run(
+        dashboard_workdir,
+        folder,
+        own=[f"z.{epoch}.pkl"],
+        without=[f"landscape.{epoch}"],
+    )
+    Path(run, "analyze.1").symlink_to(f"analyze.{epoch}")
+    full = Path(_dashboard_write_minimal_landscape_full(run))
+    particles = len(utils.load_pkl(str(full / "vol_pca_all.pkl")))
+    umap = np.random.default_rng(1).standard_normal((particles, 2))
+    utils.save_pkl(umap, str(full / "umap_vol_pca.pkl"))
+    (full / "full_clustering").mkdir()
+    clusters = np.arange(particles) % 3
+    utils.save_pkl(clusters, str(full / "full_clustering" / "cluster_labels.pkl"))
+
+    if sketched:
+        _dashboard_write_minimal_landscape_volpca(run)
+
+    return Path(run)
+
+
+def _landscape_points(client, colour: str) -> dict:
+    """The points of the 3-D landscape as its page asks for them, or why it refuses."""
+    reply = client.post("/api/scatter3d_z_landscape_full", json={"color": colour})
+
+    if reply.status_code != 200:
+        return {"refused": reply.get_json()["error"]}
+
+    return decode_plotly_figure(reply.get_json())["data"][0]
+
+
+def _written_again(path: str, change):
+    """``analyze_landscape`` or ``analyze_landscape_full`` run again: one file of the
+    landscape written again in place, its content changed by ``change``.
+    """
+
+    def write_again(run: Path, client) -> None:
+        file = run / f"landscape.{DASHBOARD_ANALYZE_EPOCH}" / path
+
+        if file.suffix == ".txt":
+            np.savetxt(file, change(np.loadtxt(file, dtype=int)), fmt="%d")
+        else:
+            utils.save_pkl(change(utils.load_pkl(str(file))), str(file))
+
+    return write_again
+
+
+def _trained_and_loaded_again(run: Path, client) -> None:
+    """The run trained again into its folder, which writes ``z.N.pkl`` again in place,
+    then loaded again: another epoch chosen, and this one again.
+    """
+    latents = run / f"z.{DASHBOARD_ANALYZE_EPOCH}.pkl"
+    utils.save_pkl(utils.load_pkl(str(latents))[::-1], str(latents))
+    for epoch in (1, DASHBOARD_ANALYZE_EPOCH):
+        assert client.post("/api/set_epoch", json={"epoch": epoch}).status_code == 200
+
+
+# What the points of the 3-D landscape are made from, made again while the dashboard
+# shows them: the colour that shows it, and how it is made again.
+MADE_AGAIN = {
+    "ind.sampled.pkl": (
+        "none",
+        _written_again("landscape_full/ind.sampled.pkl", lambda rows: rows // 2),
+    ),
+    "z.sampled.pkl, of another width": (
+        "none",
+        _written_again("landscape_full/z.sampled.pkl", lambda z: z[:, 1:]),
+    ),
+    "vol_pca_all.pkl": (
+        "none",
+        _written_again("landscape_full/vol_pca_all.pkl", lambda pcs: -pcs),
+    ),
+    "umap_vol_pca.pkl": (
+        "landscape_vol_UMAP1",
+        _written_again("landscape_full/umap_vol_pca.pkl", lambda umap: -umap),
+    ),
+    "full_clustering/cluster_labels.pkl": (
+        "landscape_vol_cluster",
+        _written_again(
+            "landscape_full/full_clustering/cluster_labels.pkl", lambda c: c + 1
+        ),
+    ),
+    "the sketch's vol_pca_3.pkl": (
+        "none",
+        _written_again("vol_pca_3.pkl", lambda pcs: pcs[::-1]),
+    ),
+    "the sketch's centers_ind.txt": (
+        "none",
+        _written_again("kmeans3/centers_ind.txt", lambda rows: rows + 5),
+    ),
+    "the run, trained and loaded again": ("znorm", _trained_and_loaded_again),
+}
+
+
+class TestLandscapePointsFollowTheirFiles:
+    """``cryodrgn analyze_landscape`` or ``analyze_landscape_full`` runs again on the
+    run the 3-D landscape shows, the run is trained again, or a covariate is loaded
+    from a file, while the dashboard runs: the next points are made from what there is
+    now.
+    """
+
+    @pytest.mark.parametrize(
+        "colour, make_again", MADE_AGAIN.values(), ids=list(MADE_AGAIN)
+    )
+    def test_the_points_follow_each_file_they_are_made_from(
+        self, dashboard_workdir, tmp_path, colour, make_again
+    ):
+        run = _landscape_run(dashboard_workdir, tmp_path / "run")
+        with dash_app.create_app(workdir=str(run)).test_client() as client:
+            before = _landscape_points(client, colour)
+            make_again(run, client)
+            after = _landscape_points(client, colour)
+
+        afresh = dashboard_linked_run(str(run), tmp_path / "afresh")
+        with dash_app.create_app(workdir=afresh).test_client() as client:
+            expected = _landscape_points(client, colour)
+
+        if expected == before:
+            pytest.fail("A dashboard started afresh plots the same points as before.")
+
+        assert after == expected
+
+    def test_a_sketch_made_after_the_points_has_its_volumes_own_particles_in_the_next(
+        self, dashboard_workdir, tmp_path
+    ):
+        run = _landscape_run(dashboard_workdir, tmp_path / "run", sketched=False)
+
+        def sketched(client) -> dict:
+            # The points of a sketched landscape end with whether each is the own
+            # particle of a volume, and its nearest volume.
+            points = _landscape_points(client, "none")["customdata"]
+            rows = {int(point[0]) for point in points}
+
+            return {
+                "rows 0 to 2 plotted": sorted(rows & {0, 1, 2}),
+                "own particles of volumes": sorted(
+                    int(point[0]) for point in points if point[1:2] == [1]
+                ),
+            }
+
+        with dash_app.create_app(workdir=str(run)).test_client() as client:
+            before = sketched(client)
+            _dashboard_write_minimal_landscape_volpca(str(run))
+            after = sketched(client)
+
+        assert {"before": before, "after": after} == {
+            "before": {"rows 0 to 2 plotted": [0], "own particles of volumes": []},
+            "after": {
+                "rows 0 to 2 plotted": [0, 1, 2],
+                "own particles of volumes": [0, 1, 2],
+            },
+        }
+
+    def test_a_sketch_volume_written_after_the_points_is_named_in_the_next(
+        self, dashboard_workdir, tmp_path
+    ):
+        """``analyze_landscape`` writes the sketch's volumes one by one, and only the
+        time of their folder tells which are there: points made before the last one is
+        written name no nearest volume.
+        """
+        run = _landscape_run(dashboard_workdir, tmp_path / "run")
+        sketch = run / f"landscape.{DASHBOARD_ANALYZE_EPOCH}" / "kmeans3"
+        shutil.move(sketch / "vol_003.mrc", tmp_path / "vol_003.mrc")
+        with dash_app.create_app(workdir=str(run)).test_client() as client:
+            before = _landscape_points(client, "none")
+            shutil.move(tmp_path / "vol_003.mrc", sketch / "vol_003.mrc")
+            after = _landscape_points(client, "none")
+
+        afresh = dashboard_linked_run(str(run), tmp_path / "afresh")
+        with dash_app.create_app(workdir=afresh).test_client() as client:
+            expected = _landscape_points(client, "none")
+
+        if expected == before:
+            pytest.fail("A dashboard started afresh plots the same points as before.")
+
+        assert after == expected
+
+    def test_a_covariate_loaded_from_a_file_colours_the_next_points(
+        self, dashboard_workdir, tmp_path
+    ):
+        run = _landscape_run(dashboard_workdir, tmp_path / "run")
+        particles = len(utils.load_pkl(str(run / f"z.{DASHBOARD_ANALYZE_EPOCH}.pkl")))
+        values = np.linspace(0.0, 1.0, particles)
+        utils.save_pkl(values, str(run / "tilt.pkl"))
+        with dash_app.create_app(workdir=str(run)).test_client() as client:
+            _landscape_points(client, "none")
+            loaded = client.post(
+                "/api/load_covariate_pkl", json={"path": str(run / "tilt.pkl")}
+            )
+            coloured = _landscape_points(client, "tilt")
+
+        assert (loaded.status_code, "refused" in coloured) == (200, False), coloured
+        points = coloured["customdata"]  # each a row, its value, and its volume's
+        rows = [int(point[0]) for point in points]
+        assert [point[1] for point in points] == pytest.approx(list(values[rows]))
 
 
 # ---------------------------------------------------------------------------

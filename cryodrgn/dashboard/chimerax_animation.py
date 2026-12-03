@@ -2128,6 +2128,14 @@ def close_render_workers() -> None:
     _RENDER_POOL.close()
 
 
+def reopen_render_workers() -> None:
+    """Take renders again once closed (``close_render_workers``): a dashboard serves
+    again in this process. The next render starts new render processes.
+    """
+    with _RENDER_POOL._lock:
+        _RENDER_POOL._closed = False
+
+
 def parallel_jobs(chimerax_cpus: int, n_tasks: int) -> int:
     """Effective parallel workers for volume-level ChimeraX jobs."""
     cpus = max(1, min(int(chimerax_cpus), 32))

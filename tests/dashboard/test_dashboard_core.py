@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import json
 import os
 import pickle
 import queue
@@ -34,6 +35,7 @@ from scipy.spatial.transform import Rotation
 import cryodrgn
 from cryodrgn.dashboard import app as dash_app
 from cryodrgn.dashboard import experiment_store, tempdirs
+from cryodrgn.dashboard.analyze_volume_options import analyze_volume_probe
 from cryodrgn.dashboard.context import EXPERIMENT_STORE
 from tests.dashboard.conftest import (
     _dashboard_write_minimal_landscape_full,
@@ -114,6 +116,32 @@ def config_of(source: str, **changes) -> str:
         return yaml.safe_dump({**yaml.safe_load(fh), **changes})
 
 
+def analysis_under_way(run: str, source: str, epoch: int) -> str:
+    """The folder of ``cryodrgn analyze`` run on ``run`` at ``epoch``, while it runs:
+    made, with the PC traversals in it (those of the trained run ``source``), and not
+    yet the k-means and the UMAP, which analyze writes after the PC volumes.
+    """
+    folder = os.path.join(run, f"analyze.{epoch}")
+    os.makedirs(folder)
+    for name in ("pc1", "pc2"):
+        os.symlink(
+            os.path.join(source, f"analyze.{ANALYZE_EPOCH}", name),
+            os.path.join(folder, name),
+        )
+
+    return folder
+
+
+def analysis_done(folder: str, source: str) -> None:
+    """The analysis under way in ``folder`` (``analysis_under_way``) done: the k-means
+    and the UMAP of ``source`` written there too.
+    """
+    analysis = os.path.join(source, f"analyze.{ANALYZE_EPOCH}")
+    for name in os.listdir(analysis):
+        if name.startswith("kmeans") or name == "umap.pkl":
+            os.symlink(os.path.join(analysis, name), os.path.join(folder, name))
+
+
 def synthetic_run(folder, *, particles: int, zdim: int = 2, epoch: int = 1) -> str:
     """A run folder written from scratch: random latents for ``particles`` particles."""
     folder = str(folder)
@@ -180,7 +208,7 @@ def runs_held(parent) -> set:
     """The runs under ``parent`` the server has loaded, as ``(folder name, epoch)``."""
     return {
         (os.path.basename(workdir), epoch)
-        for workdir, epoch, _kmeans in list(EXPERIMENT_STORE.experiments)
+        for workdir, epoch, *_ in list(EXPERIMENT_STORE.experiments)
         if os.path.dirname(workdir) == str(parent)
     }
 
@@ -496,6 +524,33 @@ def gallery(dashboard_workdir, tmp_path_factory, playwright_browser):
         yield landing
 
 
+def analysing_another_epoch(run: str, source: str) -> None:
+    """``cryodrgn analyze`` started on the run's epoch 3, and under way."""
+    analysis_under_way(run, source, 3)
+
+
+def removing_its_analysis(run: str, source: str) -> None:
+    """The analysis of the epoch shown removed, for analyze to make it again."""
+    shutil.rmtree(os.path.join(run, f"analyze.{ANALYZE_EPOCH}"))
+
+
+def analysed_with_k_means_named(run: str, epoch: int, name: str) -> None:
+    """The k-means of the run's analysis of ``epoch`` in a folder named ``name``, not in
+    the ``kmeans5`` of the other analyses: ``kmeans7`` after ``cryodrgn analyze
+    --ksample 7``, ``kmeans5_old`` when kept aside by hand.
+    """
+    analysis = os.path.join(run, f"analyze.{epoch}")
+    os.rename(os.path.join(analysis, "kmeans5"), os.path.join(analysis, name))
+
+
+# What happens to the analyses of a run while the bar shows its epoch 2: the epochs
+# analysed before, the change, and the epochs the menu then offers, 2 still shown.
+ANALYSES_CHANGED = {
+    "another being made": ((ANALYZE_EPOCH,), analysing_another_epoch, [ANALYZE_EPOCH]),
+    "its own removed": ((1, ANALYZE_EPOCH), removing_its_analysis, [1, ANALYZE_EPOCH]),
+}
+
+
 class TestWhatTheBarShowsOfARun:
     """One dashboard on a folder of runs that differ in one file each; the user chooses
     them in turn."""
@@ -547,6 +602,37 @@ class TestWhatTheBarShowsOfARun:
         offered = EPOCHS_ANALYSED[run][1]
         state = self.bar_of(gallery, run)
         assert (state["epochs"], state["epoch"]) == (offered, offered[-1])
+
+    @pytest.mark.parametrize("change", ANALYSES_CHANGED)
+    def test_the_epochs_offered_are_those_that_open_and_the_one_shown_stays(
+        self, dashboard_workdir, tmp_path, browser_page, change
+    ) -> None:
+        analysed, make_change, offered = ANALYSES_CHANGED[change]
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=analysed)
+        with serving(dash_app.create_app(workdir=run)) as url:  # on its epoch 2
+            landing = LandingPage(browser_page, url).open()
+            make_change(run, dashboard_workdir)
+            bar = landing.open().nav.state()
+        assert (bar["epochs"], bar["epoch"]) == (offered, ANALYZE_EPOCH)
+
+    @pytest.mark.parametrize("asked", [-1, 1], ids=["none asked", "that one asked"])
+    def test_with_k_means_asked_for_the_epochs_offered_are_those_that_have_them(
+        self, dashboard_workdir, tmp_path, browser_page, asked
+    ) -> None:
+        """``cryodrgn dashboard --kmeans 5`` on a run whose epoch 1 has other k-means:
+        the menu offered epoch 1, and once it was chosen, or asked for with ``-e 1``,
+        every page answered Internal Server Error ("No k-means results for k=5").
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        analysed_with_k_means_named(run, 1, "kmeans7")
+        app = dash_app.create_app(workdir=run, epoch=asked, kmeans=5)
+        with serving(app) as url:
+            bar = LandingPage(browser_page, url).open().nav.state()
+        assert (bar["epochs"], bar["epoch"], bar["kmeans"]) == (
+            [ANALYZE_EPOCH],
+            ANALYZE_EPOCH,
+            "k-means 5",
+        )
 
     @pytest.mark.xfail(
         strict=True,
@@ -1081,6 +1167,481 @@ class TestPagesAndTheirAddresses:
         assert (reply.status_code, reply.headers.get("Location")) == (status, leads_to)
 
 
+@pytest.fixture(scope="class")
+def run_with_a_landscape(dashboard_workdir, tmp_path_factory) -> str:
+    """The trained run in a folder of its own, with a volume landscape."""
+    run = linked_run(dashboard_workdir, tmp_path_factory.mktemp("landscape") / "run")
+    _dashboard_write_minimal_landscape_volpca(run)
+
+    return run
+
+
+class TestAFolderThatIsGone:
+    """The folder the dashboard was started in is removed while it runs (a temporary
+    folder, or one deleted from another terminal): its pages do not need it, and a path
+    given relative to it is refused with the reason.
+    """
+
+    # A request of each kind that names a file or a folder on the server, here by a
+    # path relative to the folder the dashboard was started in.
+    RELATIVE = {
+        "a selection saved": ("/api/save_selection", {"rows": [1], "sel_dir": "mine"}),
+        "a covariate file loaded": ("/api/load_covariate_pkl", {"path": "labels.pkl"}),
+        "anchors imported": (
+            "/api/trajectory_import_anchors",
+            {"server_path": "a.txt"},
+        ),
+        "a folder browsed": ("/api/list_server_files?dir=mine", None),
+        "volumes saved": (
+            "/api/trajectory_save_volumes",
+            {"volume_cache_id": "made", "out_dir": "volumes"},
+        ),
+        "GIFs saved": (
+            "/api/landscape_volpca/save_animations",
+            {"token": "made", "out_dir": "gifs"},
+        ),
+        "ChimeraX named": ("/api/set_chimerax_path", {"path": "chimerax/ChimeraX"}),
+    }
+
+    @pytest.fixture(autouse=True)
+    def _no_gpu(self):
+        with _patch_explorer_volumes_eligible(False):
+            yield
+
+    @pytest.mark.parametrize(
+        "with_a_run, pages",
+        [
+            (
+                True,
+                [
+                    "/",
+                    "/explorer",
+                    "/pairplot",
+                    "/latent-3d",
+                    "/command-builder",
+                    "/landscape-volpca",
+                    "/landscape-full-3d",
+                    "/trajectory",
+                ],
+            ),
+            (False, ["/", "/command-builder"]),
+        ],
+        ids=["a run", "no run"],
+    )
+    def test_every_page_answers_once_the_folder_is_gone(
+        self, plain_run, tmp_path, monkeypatch, with_a_run, pages
+    ) -> None:
+        folder = tmp_path / "started here"
+        folder.mkdir()
+        monkeypatch.chdir(folder)
+        app = dash_app.create_app(workdir=plain_run if with_a_run else None)
+        folder.rmdir()
+        client = app.test_client()
+        answered = {page: client.get(page).status_code for page in pages}
+
+        assert answered == dict.fromkeys(pages, 200)
+
+    def test_a_dashboard_without_a_run_made_once_the_folder_is_gone_answers(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A program makes a dashboard without a run (``create_app``) in a folder that
+        was removed before: it finds no run there to offer, and its pages answer.
+        """
+        folder = tmp_path / "started here"
+        folder.mkdir()
+        monkeypatch.chdir(folder)
+        folder.rmdir()
+        client = dash_app.create_app(workdir=None).test_client()
+        pages = ["/", "/command-builder"]
+        answered = {page: client.get(page).status_code for page in pages}
+
+        assert answered == dict.fromkeys(pages, 200)
+
+    @pytest.mark.parametrize("asked", list(RELATIVE))
+    def test_a_path_relative_to_it_is_refused_with_the_reason(
+        self, run_with_a_landscape, tmp_path, monkeypatch, asked
+    ) -> None:
+        monkeypatch.delenv("CHIMERAX_PATH", raising=False)  # else no page may name one
+        folder = tmp_path / "started here"
+        folder.mkdir()
+        monkeypatch.chdir(folder)
+        started_in = os.getcwd()
+        app = dash_app.create_app(workdir=run_with_a_landscape)
+        folder.rmdir()
+        route, body = self.RELATIVE[asked]
+        with _patch_explorer_volumes_eligible(True):
+            reply = app.test_client().open(
+                route, method="GET" if body is None else "POST", json=body
+            )
+        said = (reply.get_json(silent=True) or {}).get("error", "")
+        # Not a route's own refusal of a folder that does not exist: it names the
+        # folder the path was taken from, and why.
+        reason = (
+            f"is relative to the folder the dashboard was started in ({started_in}), "
+            "which does not exist any more"
+        )
+
+        assert (reply.status_code, reason in said) == (400, True)
+
+
+@pytest.fixture
+def run_server_here(tmp_path, monkeypatch, temp_dir_of_its_own):
+    """``run_server(workdir, while_serving, **options)`` in this process, as ``cryodrgn
+    dashboard`` calls it in the folder ``tmp_path / "started here"``: in place of
+    serving, Werkzeug's ``run_simple`` calls ``while_serving`` with a client of the app
+    that carries its token. What that returned (``"result"``) is given back with the
+    folder the process worked in meanwhile (``"folder"``).
+
+    The dashboard's temporary folder is made in a temporary directory of the test's
+    own. What ``run_server`` changes in this process (its folder, ``sys.path``,
+    ``PATH``, ``CHIMERAX_PATH``) is undone after the test, and what would outlast the
+    test is not done: its signal handlers, the end of the decode workers and of the
+    render processes, the sweep of the temporary directory.
+    """
+    import werkzeug.serving
+
+    folder = tmp_path / "started here"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("PATH", os.environ["PATH"])
+    monkeypatch.setenv("CHIMERAX_PATH", "")
+    for name in (
+        "sweep_stale_tempdirs",
+        "_exit_cleanly_on_termination_signals",
+        "close_render_workers",
+    ):
+        monkeypatch.setattr(dash_app, name, lambda: None)
+    monkeypatch.setattr(dash_app.decode_workers, "close", lambda: None)
+    token = "the-token-of-this-test"
+
+    def run(workdir, while_serving=lambda client: None, **options) -> dict:
+        served: dict = {}
+
+        def instead_of_serving(host, port, app, **_options) -> None:
+            client = app.test_client()
+            client.set_cookie(app.config["DASHBOARD_ACCESS_COOKIE"], token)
+            served["folder"] = os.getcwd()
+            served["result"] = while_serving(client)
+
+        monkeypatch.setattr(werkzeug.serving, "run_simple", instead_of_serving)
+        dash_app.run_server(workdir, port=0, access_token=token, **options)
+
+        return served
+
+    return run
+
+
+def python_dotenv() -> types.ModuleType:
+    """A stand-in for python-dotenv, which the tests' environment lacks: the two
+    functions Flask calls, which do what python-dotenv's do. ``find_dotenv`` looks for
+    the file in the folder the process is in, then in each folder above it;
+    ``dotenv_values`` reads its ``NAME=value`` lines.
+    """
+    module = types.ModuleType("dotenv")
+
+    def find_dotenv(filename=".env", raise_error_if_not_found=False, usecwd=False):
+        folder = os.getcwd()
+        while not os.path.isfile(os.path.join(folder, filename)):
+            if os.path.dirname(folder) == folder:
+                return ""
+
+            folder = os.path.dirname(folder)
+
+        return os.path.join(folder, filename)
+
+    def dotenv_values(path, encoding=None):
+        with open(path, encoding=encoding) as fh:
+            return dict(line.strip().split("=", 1) for line in fh if "=" in line)
+
+    module.find_dotenv, module.dotenv_values = find_dotenv, dotenv_values
+
+    return module
+
+
+class TestTheFolderItServesFrom:
+    """``cryodrgn dashboard`` serves from the root of the file system, a folder that no
+    one removes while it runs: the folder it was started in may be removed meanwhile,
+    and so may its temporary folder (a cleaner of /tmp removes folders left unused for
+    days). (``run_server`` called in this process: ``run_server_here``.)
+    """
+
+    # The requests that read analyze's text files (numpy's text files look up the
+    # folder they are read in).
+    READ_FROM_ANALYZE = {
+        "analyze's volumes": ("/api/volume_viewer/analyze_volumes", None),
+        "the k-means centres as a path": (
+            "/api/trajectory_kmeans_centers",
+            {"x": "z0", "y": "z1", "mode": "direct"},
+        ),
+        "the volume landscape": ("/api/landscape_volpca/scatter", None),
+    }
+
+    def test_what_reads_analyzes_files_answers_once_its_temporary_folder_is_removed(
+        self, run_server_here, dashboard_workdir, tmp_path
+    ) -> None:
+        """A cleaner of /tmp removes the dashboard's temporary folder while it serves:
+        what reads analyze's text files still answers, and its decodes still find a
+        volume of analyze's whose options they follow.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run")  # none of it read yet
+        _dashboard_write_minimal_landscape_volpca(run)
+
+        def asked_once_it_is_removed(client) -> dict:
+            shutil.rmtree(tempdirs.session_root())
+            with _patch_explorer_volumes_eligible(True):
+                replies = {
+                    name: client.open(
+                        route, method="GET" if body is None else "POST", json=body
+                    ).status_code
+                    for name, (route, body) in self.READ_FROM_ANALYZE.items()
+                }
+            probe = analyze_volume_probe(os.path.join(run, f"analyze.{ANALYZE_EPOCH}"))
+
+            return {"replies": replies, "a volume of analyze's": probe is not None}
+
+        served = run_server_here(run, asked_once_it_is_removed)
+
+        assert served["result"] == {
+            "replies": dict.fromkeys(self.READ_FROM_ANALYZE, 200),
+            "a volume of analyze's": True,
+        }
+
+    @pytest.mark.parametrize(
+        "debug", [False, True], ids=["without --debug", "with --debug"]
+    )
+    def test_it_serves_from_the_root_and_with_debug_from_the_folder_it_was_started_in(
+        self, run_server_here, plain_run, tmp_path, debug
+    ) -> None:
+        """With ``--debug``, Werkzeug's reloader starts the command line again in the
+        folder the process is in, where the paths typed on it must name the files they
+        named.
+        """
+        served = run_server_here(plain_run, debug=debug)
+        started_in = os.path.realpath(tmp_path / "started here")
+
+        assert served["folder"] == (started_in if debug else os.path.abspath(os.sep))
+
+    @pytest.mark.parametrize(
+        "skip, of_the_start_folder",
+        [(None, "read"), ("1", None)],
+        ids=["FLASK_SKIP_DOTENV unset", "FLASK_SKIP_DOTENV=1"],
+    )
+    def test_it_reads_the_dotenv_file_of_the_folder_it_was_started_in_only(
+        self,
+        run_server_here,
+        plain_run,
+        tmp_path,
+        temp_dir_of_its_own,
+        monkeypatch,
+        skip,
+        of_the_start_folder,
+    ) -> None:
+        """With python-dotenv, Flask reads the .env file of the folder the process is
+        in, or of the nearest folder above it that has one, unless FLASK_SKIP_DOTENV
+        says not to: the dashboard reads that of the folder it was started in, as
+        before it moved, and never one above the folder it moves to, which here lies in
+        the temporary directory, where any user of the machine may write one (/tmp).
+        Each folder with a .env has a .flaskenv too, where the search for one ends:
+        none above the test's folders is read into the environment of later tests.
+        """
+        monkeypatch.setitem(sys.modules, "dotenv", python_dotenv())
+
+        if skip is None:
+            monkeypatch.delenv("FLASK_SKIP_DOTENV", raising=False)
+        else:
+            monkeypatch.setenv("FLASK_SKIP_DOTENV", skip)
+
+        moves_to = temp_dir_of_its_own / "served from here"
+        moves_to.mkdir()
+        monkeypatch.setattr(dash_app.decode_workers, "FOLDER", str(moves_to))
+        written = {
+            "the temporary directory's": (temp_dir_of_its_own, "CRYODRGN_TEST_OF_TMP"),
+            "the start folder's": (tmp_path / "started here", "CRYODRGN_TEST_OF_START"),
+        }
+        for folder, name in written.values():
+            (folder / ".env").write_text(f"{name}=read\n")
+            (folder / ".flaskenv").write_text("")
+            monkeypatch.setenv(name, "")  # so that the end of the test unsets it again
+            monkeypatch.delenv(name)
+        run_server_here(plain_run)
+        read = {which: os.environ.get(name) for which, (_, name) in written.items()}
+
+        assert read == {
+            "the temporary directory's": None,
+            "the start folder's": of_the_start_folder,
+        }
+
+    def test_a_relative_plot_inds_names_a_file_of_the_folder_it_was_started_in(
+        self, run_server_here, plain_run, tmp_path
+    ) -> None:
+        """A program that runs the dashboard names the file of the particles to select
+        (``plot_inds``) by a path relative to its folder (the command line of
+        ``cryodrgn dashboard`` makes it absolute): the explorer opens with those
+        particles selected.
+        """
+        write(tmp_path / "started here" / "kept.pkl", np.array([2, 4, 6]))
+
+        def selected_as_the_explorer_opens(client) -> list:
+            page = client.get("/explorer").get_data(as_text=True)
+
+            return json.loads(re.search(r"initialRows: (\[[^\]]*\])", page)[1])
+
+        served = run_server_here(
+            plain_run, selected_as_the_explorer_opens, plot_inds="kept.pkl"
+        )
+
+        assert served["result"] == [2, 4, 6]
+
+    def test_path_never_names_another_folder_when_the_start_folders_name_holds_a_colon(
+        self, run_server_here, plain_run, tmp_path, monkeypatch
+    ) -> None:
+        """``PATH`` has an empty entry (as ``PATH=$UNSET:$PATH`` makes it), which names
+        the folder the dashboard was started in, and that folder's name holds a ``:``
+        (a time of day, say), which separates the entries of ``PATH``: an entry made of
+        its path would name the folder of its name cut at the ``:``, which anyone may
+        have made, and a program there would run in place of the user's.
+        """
+        start, cut = tmp_path / "run:1", tmp_path / "run"
+        for folder in (start, cut):
+            folder.mkdir()
+        program = write(cut / "program_of_another_folder", "#!/bin/sh\necho other\n")
+        os.chmod(program, 0o755)
+        monkeypatch.setenv("PATH", os.pathsep + "/usr/bin:/bin")
+        monkeypatch.chdir(start)
+        served = run_server_here(
+            plain_run, lambda client: shutil.which("program_of_another_folder")
+        )
+
+        assert served["result"] is None
+
+    def test_a_path_entry_of_the_home_folder_is_left_for_bash(
+        self, run_server_here, plain_run, tmp_path, monkeypatch
+    ) -> None:
+        """``export PATH="~/bin:$PATH"``, quoted, puts ``~/bin`` itself on ``PATH``,
+        which bash takes from the home folder in its own lookups: a script that starts
+        ChimeraX (``CHIMERAX_PATH`` may name one) still finds the programs there.
+        """
+        home = tmp_path / "home"
+        (home / "bin").mkdir(parents=True)
+        program = write(home / "bin" / "program_of_the_home", "#!/bin/sh\necho ran\n")
+        os.chmod(program, 0o755)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("PATH", "~/bin:/usr/bin:/bin")
+
+        def run_by_bash(client) -> str:
+            ran = ["/bin/bash", "-c", "program_of_the_home"]
+
+            return subprocess.run(ran, capture_output=True, text=True).stdout
+
+        served = run_server_here(plain_run, run_by_bash)
+
+        assert served["result"] == "ran\n"
+
+    def test_a_program_that_ran_it_is_back_in_its_folder_once_it_returns(
+        self, run_server_here, plain_run, tmp_path
+    ) -> None:
+        """``run_server`` returns when it is interrupted (Werkzeug's server takes Ctrl-C
+        for the end of serving): a notebook that ran it goes on in its own folder, where
+        its relative paths name the files they named before.
+        """
+        run_server_here(plain_run)
+
+        assert os.getcwd() == os.path.realpath(tmp_path / "started here")
+
+    def test_a_program_that_ran_it_finds_modules_and_programs_in_the_folder_it_goes_to(
+        self, run_server_here, plain_run, tmp_path, monkeypatch
+    ) -> None:
+        """A notebook (IPython puts ``''`` on ``sys.path``) runs it, and once it returns
+        goes on in another folder: ``''`` of ``sys.path`` and ``.`` of ``PATH`` name
+        that folder, as they did before it ran.
+        """
+        import importlib.util
+
+        other = tmp_path / "other"
+        other.mkdir()
+        write(other / "module_of_the_other_folder.py", "")
+        program = write(other / "program_of_the_other_folder", "#!/bin/sh\n")
+        os.chmod(program, 0o755)
+        monkeypatch.setattr(sys, "path", ["", *sys.path])
+        monkeypatch.setenv("PATH", os.pathsep.join([".", os.environ["PATH"]]))
+        run_server_here(plain_run)
+        monkeypatch.chdir(other)
+        importlib.invalidate_caches()
+        found = (
+            importlib.util.find_spec("module_of_the_other_folder") is not None,
+            shutil.which("program_of_the_other_folder"),
+        )
+
+        assert found == (True, os.path.join(".", "program_of_the_other_folder"))
+
+    def test_a_chimerax_chosen_on_its_page_is_for_that_run_only(
+        self, run_server_here, plain_run, tmp_path
+    ) -> None:
+        """A notebook with no ChimeraX named runs it, chooses one on its page, and runs
+        it again once it returns: the second run's page takes another ChimeraX, as the
+        first's did, and once each returned the notebook has none named.
+        """
+        chosen = []
+        for name in ("first", "second"):
+            program = write(tmp_path / f"the {name} chimerax", "#!/bin/sh\n")
+            os.chmod(program, 0o755)
+
+            def choose(client, program=program) -> int:
+                reply = client.post("/api/set_chimerax_path", json={"path": program})
+
+                return reply.status_code
+
+            chosen.append(run_server_here(plain_run, choose)["result"])
+
+        assert (chosen, os.environ["CHIMERAX_PATH"]) == ([200, 200], "")
+
+    def test_a_chimerax_chosen_where_none_is_named_is_for_that_run_only(
+        self, run_server_here, plain_run, tmp_path, monkeypatch
+    ) -> None:
+        """As above, in a notebook whose environment has no ``CHIMERAX_PATH`` at all
+        (above it is set to nothing): once each run returned the notebook has none
+        again, and the second run's page takes another ChimeraX, as the first's did.
+        """
+        monkeypatch.delenv("CHIMERAX_PATH", raising=False)  # run_server_here sets it
+        chosen, named = [], []
+        for name in ("first", "second"):
+            program = write(tmp_path / f"the {name} chimerax", "#!/bin/sh\n")
+            os.chmod(program, 0o755)
+
+            def choose(client, program=program) -> int:
+                reply = client.post("/api/set_chimerax_path", json={"path": program})
+
+                return reply.status_code
+
+            chosen.append(run_server_here(plain_run, choose)["result"])
+            named.append(os.environ.get("CHIMERAX_PATH"))
+
+        assert (chosen, named) == ([200, 200], [None, None])
+
+    def test_a_chimerax_named_from_the_folder_it_is_run_from_is_that_folders(
+        self, run_server_here, plain_run, tmp_path, monkeypatch
+    ) -> None:
+        """A notebook names its ChimeraX relative to the folder it is in, and runs it
+        from one folder, then from another: each run takes the program of the folder
+        it is run from.
+        """
+        monkeypatch.setenv("CHIMERAX_PATH", os.path.join("tools", "chimerax"))
+        used, programs = [], []
+        for folder in (tmp_path / "started here", tmp_path / "other"):
+            (folder / "tools").mkdir(parents=True)
+            program = write(folder / "tools" / "chimerax", "#!/bin/sh\n")
+            os.chmod(program, 0o755)
+            programs.append(os.path.realpath(program))
+            monkeypatch.chdir(folder)
+            served = run_server_here(
+                plain_run, lambda client: os.path.realpath(os.environ["CHIMERAX_PATH"])
+            )
+            used.append(served["result"])
+
+        assert used == programs
+
+
 class TestScatterRoute:
     """``/api/scatter``, which draws the 2-D plot of the explorer and of the trajectory
     creator, asked about the trained run of 100 particles."""
@@ -1265,6 +1826,18 @@ class TestSwitchingRoutes:
     menus could not have sent the request, or the folder has changed since the page was
     drawn. (The switches a user makes are in ``TestSwitchingRunAndEpoch``.)"""
 
+    @staticmethod
+    def analysis_shown(client) -> str | None:
+        """The analysis folder of the epoch a browser is shown (the run folder when that
+        analysis is gone), or None when its pages fail.
+        """
+        reply = client.get("/api/list_server_files")
+
+        if reply.status_code != 200:
+            return None
+
+        return os.path.basename(reply.get_json()["dir"])
+
     @pytest.mark.parametrize(
         "started_on, route, body, reply",
         [
@@ -1299,16 +1872,12 @@ class TestSwitchingRoutes:
         expected = (400, {"error": reply}) if refused else (200, reply)
         assert (got.status_code, got.get_json()) == expected
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="/api/set_workdir accepts a run that cannot be loaded (here: analysed, "
-        "but without k-means). From then on every page of that browser, the landing "
-        "page included, answers Internal Server Error, and no menu is left to switch "
-        "back with: the dashboard must be restarted or its cookie deleted.",
-    )
     def test_a_run_that_cannot_be_loaded_is_refused_and_the_one_in_use_stays(
         self, dashboard_workdir, tmp_path, monkeypatch
     ) -> None:
+        """Here a run analysed without k-means. Once accepted, every page of the browser
+        answered Internal Server Error, with no menu left to switch back with.
+        """
         without_clusters = {f"analyze.{ANALYZE_EPOCH}/kmeans5": None}
         good = linked_run(dashboard_workdir, tmp_path / "runs" / "analysed")
         half = linked_run(
@@ -1322,16 +1891,16 @@ class TestSwitchingRoutes:
         )
         refused = client.post("/api/set_workdir", json={"workdir": half})
         landing_page = client.get("/")
-        assert (refused.status_code, landing_page.status_code) == (400, 200)
+        missing = (
+            f"No epoch of {half} has an analysis with k-means outputs yet (is cryodrgn "
+            "analyze still running?)"
+        )
+        assert (refused.status_code, refused.get_json(), landing_page.status_code) == (
+            400,
+            {"error": missing},
+            200,
+        )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="the epochs of a run folder are listed once per dashboard process "
-        "(ExperimentStore.epochs_for_workdir; clear_epochs_for_workdir is never "
-        "called). An epoch whose analysis was deleted since stays on offer, "
-        "/api/set_epoch accepts it, and every page then answers Internal Server "
-        "Error. For the same reason an epoch analysed since is not offered.",
-    )
     def test_an_epoch_whose_analysis_is_gone_is_refused_and_the_one_in_use_stays(
         self, dashboard_workdir, tmp_path, monkeypatch
     ) -> None:
@@ -1344,6 +1913,677 @@ class TestSwitchingRoutes:
         refused = client.post("/api/set_epoch", json={"epoch": 1})
         landing_page = client.get("/")
         assert (refused.status_code, landing_page.status_code) == (400, 200)
+
+    def test_an_epoch_analysed_while_the_dashboard_runs_can_be_chosen(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        run = linked_run(dashboard_workdir, tmp_path / "run")
+        client = dash_app.create_app(workdir=run).test_client()
+        assert client.get("/").status_code == 200
+        shutil.copytree(  # analyze run on epoch 3, which has its z.3.pkl
+            os.path.join(run, f"analyze.{ANALYZE_EPOCH}"),
+            os.path.join(run, "analyze.3"),
+            symlinks=True,
+        )
+        chosen = client.post("/api/set_epoch", json={"epoch": 3})
+        landing_page = client.get("/")
+        assert (chosen.status_code, chosen.get_json(), landing_page.status_code) == (
+            200,
+            {"ok": True, "epoch": 3},
+            200,
+        )
+
+    def test_an_epoch_still_being_analysed_is_taken_only_once_its_k_means_are_there(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """Chosen while analyze wrote its PC volumes, the epoch was taken, and every
+        page of the browser then answered Internal Server Error until the k-means were
+        there (for good if analyze stopped before).
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run")
+        app = dash_app.create_app(workdir=run)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+        assert client.get("/").status_code == 200
+        analysis = analysis_under_way(run, dashboard_workdir, 3)
+        refused = client.post("/api/set_epoch", json={"epoch": 3})
+        landing_page = client.get("/")
+        analysis_done(analysis, dashboard_workdir)
+        chosen = client.post("/api/set_epoch", json={"epoch": 3})
+        its_landing_page = client.get("/")
+        assert {
+            "while it is analysed": (
+                refused.status_code,
+                refused.get_json(),
+                landing_page.status_code,
+            ),
+            "once it is": (
+                chosen.status_code,
+                chosen.get_json(),
+                its_landing_page.status_code,
+            ),
+        } == {
+            "while it is analysed": (
+                400,
+                {
+                    "error": "The analysis of epoch 3 has no k-means outputs yet (is "
+                    "cryodrgn analyze still running?)"
+                },
+                200,
+            ),
+            "once it is": (200, {"ok": True, "epoch": 3}, 200),
+        }
+
+    def test_an_epoch_whose_k_means_were_removed_since_it_was_listed_is_refused(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """The run's list of epochs, kept while its folder's time stays, still offered
+        it: once it was taken, every page of the browser answered Internal Server Error,
+        the switch back included.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        app = dash_app.create_app(workdir=run)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+        assert client.get("/").status_code == 200
+        # by hand, as before analyze runs again: the time of the run folder stays
+        os.remove(os.path.join(run, "analyze.1", "kmeans5"))
+        refused = client.post("/api/set_epoch", json={"epoch": 1})
+        landing_page = client.get("/")
+        missing = (
+            "The analysis of epoch 1 has no k-means outputs yet (is cryodrgn analyze "
+            "still running?)"
+        )
+        assert (refused.status_code, refused.get_json(), landing_page.status_code) == (
+            400,
+            {"error": missing},
+            200,
+        )
+
+    @pytest.mark.parametrize(
+        "folder, asked, reason",
+        [
+            (
+                "kmeans7",
+                5,
+                "The analysis of epoch 1 has no k-means outputs for k=5 (cryodrgn "
+                "analyze --ksample 5 makes them)",
+            ),
+            (
+                "kmeans5_old",
+                -1,
+                "The analysis of epoch 1 has no k-means outputs yet (is cryodrgn "
+                "analyze still running?)",
+            ),
+        ],
+        ids=["other than asked for", "only kept aside"],
+    )
+    def test_an_epoch_without_the_k_means_its_run_is_loaded_with_is_refused(
+        self, dashboard_workdir, tmp_path, monkeypatch, folder, asked, reason
+    ) -> None:
+        """Any ``kmeans*/labels.pkl`` passed, whatever ``--kmeans K`` asked for and
+        whatever the folder's name, where a run is loaded with ``kmeans{K}`` or the
+        first folder named ``kmeans`` and a number: once such an epoch was taken, every
+        page of the browser answered Internal Server Error ("No k-means results for
+        k=5", "No k-means outputs found under the analysis folder."), the switch back
+        included.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        analysed_with_k_means_named(run, 1, folder)
+        app = dash_app.create_app(workdir=run, kmeans=asked)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+        refused = client.post("/api/set_epoch", json={"epoch": 1})
+        landing_page = client.get("/")
+        assert (refused.status_code, refused.get_json(), landing_page.status_code) == (
+            400,
+            {"error": reason},
+            200,
+        )
+
+    @pytest.mark.parametrize("started_on", ["a run", "a folder"])
+    def test_a_browser_whose_run_fails_to_load_can_switch_away(
+        self, dashboard_workdir, tmp_path, monkeypatch, started_on
+    ) -> None:
+        """A switch loaded the run in use first, as every other request does, and failed
+        with it: the browser had no way to another epoch or run.
+        """
+        runs = tmp_path / "runs"
+        # analyze writing the UMAP, after the k-means: the file is there, still empty
+        empty_umap = {f"analyze.{ANALYZE_EPOCH}/umap.pkl": ""}
+        failing = linked_run(
+            dashboard_workdir,
+            runs / "failing",
+            epochs=(1, ANALYZE_EPOCH),
+            own=empty_umap,
+        )
+        other = linked_run(dashboard_workdir, runs / "other")
+        app, switch, shown = {
+            "a run": (
+                lambda: dash_app.create_app(workdir=failing),
+                ("set_epoch", {"epoch": 1}),
+                ("failing", 1),
+            ),
+            "a folder": (
+                lambda: on_folder(runs),
+                ("set_workdir", {"workdir": other}),
+                ("other", ANALYZE_EPOCH),
+            ),
+        }[started_on]
+        app = app()
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+
+        if started_on == "a folder":
+            client.post("/api/set_workdir", json={"workdir": failing})
+
+        failed = client.get("/")
+        route, body = switch
+        switched = client.post(f"/api/{route}", json=body)
+        landing_page = client.get("/")
+        assert {
+            "its run": failed.status_code,
+            "the switch": switched.status_code,
+            "the run it switched to": landing_page.status_code,
+            "held": runs_held(runs),
+        } == {
+            "its run": 500,
+            "the switch": 200,
+            "the run it switched to": 200,
+            "held": {shown},
+        }
+
+    def test_an_epoch_chosen_as_the_first_request_after_a_restart_stays(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """The switch marks the session as one of this process itself: it does not load
+        the run in use, which marked it before.
+        """
+        monkeypatch.setenv("CRYODRGN_DASHBOARD_SECRET", "kept-between-launches")
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        before = dash_app.create_app(workdir=run).test_client()
+        assert before.get("/").status_code == 200
+        after = dash_app.create_app(workdir=run).test_client()  # on its latest epoch
+        after.set_cookie("session", before.get_cookie("session").value)
+        chosen = after.post("/api/set_epoch", json={"epoch": 1})
+        shown = after.get("/api/list_server_files").get_json()["dir"]
+        assert (chosen.status_code, shown) == (200, os.path.join(run, "analyze.1"))
+
+    def test_a_run_started_while_its_only_analysis_is_under_way_says_what_is_missing(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        """Its pages failed with "No z.N.pkl epochs in workdir." (The folder menu's
+        words for such a run are in the test of a run that cannot be loaded.)
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=())
+        analysis_under_way(run, dashboard_workdir, ANALYZE_EPOCH)
+        app = dash_app.create_app(workdir=run)
+        app.testing = True  # the error reaches the test
+        missing = (
+            f"No epoch of {run} has an analysis with k-means outputs yet (is cryodrgn "
+            "analyze still running?)"
+        )
+        with pytest.raises(RuntimeError, match=re.escape(missing)):
+            app.test_client().get("/")
+
+    def test_a_run_whose_folder_is_removed_says_it_has_no_analysed_epoch_any_more(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        """Its pages asked whether cryodrgn analyze was still running."""
+        runs = tmp_path / "runs"
+        gone = linked_run(dashboard_workdir, runs / "gone")
+        other = linked_run(dashboard_workdir, runs / "other")
+        app = on_folder(runs)
+        app.testing = True  # the error reaches the test
+        mine, theirs = app.test_client(), app.test_client()
+        assert mine.post("/api/set_workdir", json={"workdir": gone}).status_code == 200
+        assert mine.get("/").status_code == 200
+        picked = theirs.post("/api/set_workdir", json={"workdir": other})
+        assert picked.status_code == 200
+        shutil.rmtree(gone)
+        missing = f"{gone} has no analysed epoch (z.N.pkl beside analyze.N/) any more."
+        with pytest.raises(RuntimeError, match=re.escape(missing)):
+            mine.get("/")
+
+    def test_a_run_picked_in_the_folder_menu_stays_open_while_an_epoch_is_analysed(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """The browser followed the run's latest epoch: once analyze had made the folder
+        of another, every page answered Internal Server Error, with no action of the
+        user's.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "runs" / "analysed")
+        app = on_folder(tmp_path / "runs")
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+        picked = client.post("/api/set_workdir", json={"workdir": run})
+        landing_page = client.get("/")
+        analysis_under_way(run, dashboard_workdir, 3)
+        while_analysed = client.get("/")
+        replies = (picked, landing_page, while_analysed)
+        assert [reply.status_code for reply in replies] == [200, 200, 200]
+
+    @pytest.mark.parametrize("asked", [-1, 3], ids=["none asked", "that one asked"])
+    def test_a_dashboard_started_while_an_epoch_is_analysed_stays_on_the_one_it_shows(
+        self, dashboard_workdir, tmp_path, asked
+    ) -> None:
+        """It started on the epoch under way and showed another until that epoch's
+        k-means were written; then its pages moved to it with no switch made, and the
+        server held both runs.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run")
+        analysis = analysis_under_way(run, dashboard_workdir, 3)
+        client = dash_app.create_app(workdir=run, epoch=asked).test_client()
+        shown = client.get("/api/list_server_files").get_json()["dir"]
+        analysis_done(analysis, dashboard_workdir)
+        shown_once_done = client.get("/api/list_server_files").get_json()["dir"]
+        in_use = os.path.join(run, f"analyze.{ANALYZE_EPOCH}")
+        assert (shown, shown_once_done, runs_held(tmp_path)) == (
+            in_use,
+            in_use,
+            {("run", ANALYZE_EPOCH)},
+        )
+
+    @pytest.mark.parametrize(
+        "analysed", [(ANALYZE_EPOCH,), (1, ANALYZE_EPOCH)], ids=["alone", "of two"]
+    )
+    def test_the_epoch_in_use_stays_while_its_analysis_is_made_again(
+        self, dashboard_workdir, tmp_path, monkeypatch, analysed
+    ) -> None:
+        """Its analysis removed for analyze to make it again, the pages went over to
+        another epoch, loaded beside it, or with none other answered Internal Server
+        Error.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=analysed)
+        app = dash_app.create_app(workdir=run)  # on its latest epoch
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+        assert client.get("/").status_code == 200
+        shutil.rmtree(os.path.join(run, f"analyze.{ANALYZE_EPOCH}"))
+        landing_page = client.get("/")
+        assert (landing_page.status_code, runs_held(tmp_path)) == (
+            200,
+            {("run", ANALYZE_EPOCH)},
+        )
+
+    @pytest.mark.parametrize("chosen_in", ["the epoch menu", "the folder menu"])
+    def test_an_epoch_chosen_stays_while_its_analysis_is_made_again(
+        self, dashboard_workdir, tmp_path, monkeypatch, chosen_in
+    ) -> None:
+        """The epoch of the session (chosen in the menu, or given with the run picked in
+        the folder menu) must stay as the one a dashboard starts on does.
+        """
+        runs = tmp_path / "runs"
+        run = linked_run(dashboard_workdir, runs / "run", epochs=(1, ANALYZE_EPOCH))
+        app, route, body, chosen = {
+            "the epoch menu": (
+                lambda: dash_app.create_app(workdir=run),
+                "set_epoch",
+                {"epoch": 1},
+                1,
+            ),
+            "the folder menu": (
+                lambda: on_folder(runs),
+                "set_workdir",
+                {"workdir": run},
+                ANALYZE_EPOCH,
+            ),
+        }[chosen_in]
+        app = app()
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of a failure
+        client = app.test_client()
+        assert client.post(f"/api/{route}", json=body).status_code == 200
+        assert client.get("/").status_code == 200
+        shutil.rmtree(os.path.join(run, f"analyze.{chosen}"))
+        landing_page = client.get("/")
+        assert (landing_page.status_code, runs_held(runs)) == (200, {("run", chosen)})
+
+    def test_the_epoch_in_use_stays_when_another_browser_chooses_an_epoch(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """Its analysis removed for analyze to make it again, the choice of another
+        browser dropped its run: its pages went over to the epoch chosen there.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        app = dash_app.create_app(workdir=run)  # on its latest epoch
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of a failure
+        mine, theirs = app.test_client(), app.test_client()
+        assert mine.get("/").status_code == 200
+        shutil.rmtree(os.path.join(run, f"analyze.{ANALYZE_EPOCH}"))
+        chosen = theirs.post("/api/set_epoch", json={"epoch": 1})
+        landing_page = mine.get("/")
+        assert (chosen.status_code, landing_page.status_code, runs_held(tmp_path)) == (
+            200,
+            200,
+            {("run", ANALYZE_EPOCH)},
+        )
+
+    def test_a_run_in_use_stays_open_when_another_browser_picks_another_run(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """Its only analysis removed for analyze to make it again, the pick of another
+        browser dropped its run: every page of the browser answered Internal Server
+        Error, the switches included, until analyze had written the k-means again.
+        """
+        runs = tmp_path / "runs"
+        run = linked_run(dashboard_workdir, runs / "run")
+        other = linked_run(dashboard_workdir, runs / "other")
+        app = on_folder(runs)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        mine, theirs = app.test_client(), app.test_client()
+        assert mine.post("/api/set_workdir", json={"workdir": run}).status_code == 200
+        assert mine.get("/").status_code == 200
+        shutil.rmtree(os.path.join(run, f"analyze.{ANALYZE_EPOCH}"))
+        picked = theirs.post("/api/set_workdir", json={"workdir": other})
+        landing_page = mine.get("/")
+        assert (picked.status_code, landing_page.status_code, runs_held(runs)) == (
+            200,
+            200,
+            {("run", ANALYZE_EPOCH)},
+        )
+
+    def test_a_switch_before_the_analysis_in_use_is_removed_does_not_move_the_browser(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        """Another browser's switch dropped the run in use while its analysis could
+        still be loaded. Once that analysis was removed to be made again, the pages
+        showed another epoch with no switch made, and went back to theirs once analyze
+        was done. A browser opened meanwhile stays on the epoch it is shown first.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        app = dash_app.create_app(workdir=run)  # on its latest epoch
+        app.testing = True  # the error reaches the test
+        mine, theirs, newcomer = (app.test_client() for _ in range(3))
+        assert mine.get("/").status_code == 200
+        assert theirs.post("/api/set_epoch", json={"epoch": 1}).status_code == 200
+        shutil.rmtree(os.path.join(run, f"analyze.{ANALYZE_EPOCH}"))
+        analysis = analysis_under_way(run, dashboard_workdir, ANALYZE_EPOCH)
+        missing = (
+            f"The analysis of epoch {ANALYZE_EPOCH} has no k-means outputs now (is "
+            "cryodrgn analyze making it again?)"
+        )
+        with pytest.raises(RuntimeError, match=re.escape(missing)):
+            mine.get("/")
+        opened_meanwhile = self.analysis_shown(newcomer)
+        analysis_done(analysis, dashboard_workdir)
+        assert (
+            opened_meanwhile,
+            self.analysis_shown(mine),
+            self.analysis_shown(newcomer),
+        ) == ("analyze.1", f"analyze.{ANALYZE_EPOCH}", "analyze.1")
+
+    def test_a_browser_whose_k_means_are_made_again_for_another_k_says_what_makes_them(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        """Started with ``--kmeans 5``, another browser's switch dropped the run in use
+        while its analysis could still be loaded, and that analysis was then made again
+        with ``--ksample 7``: its pages asked whether cryodrgn analyze was making it
+        again, while nothing ran that would write ``kmeans5``.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        app = dash_app.create_app(workdir=run, kmeans=5)  # on its latest epoch
+        app.testing = True  # the error reaches the test
+        mine, theirs = app.test_client(), app.test_client()
+        assert mine.get("/").status_code == 200
+        assert theirs.post("/api/set_epoch", json={"epoch": 1}).status_code == 200
+        analysed_with_k_means_named(run, ANALYZE_EPOCH, "kmeans7")
+        missing = (
+            f"The analysis of epoch {ANALYZE_EPOCH} has no k-means outputs for k=5 "
+            "(cryodrgn analyze --ksample 5 makes them)"
+        )
+        with pytest.raises(RuntimeError, match=re.escape(missing)):
+            mine.get("/")
+
+    def test_a_browser_whose_analysis_is_removed_for_good_moves_once_and_stays(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        """Another browser's switch dropped the run in use while its analysis could
+        still be loaded. Once that analysis was removed, the pages showed another
+        epoch, and went back to theirs with no switch made once it was analysed again,
+        maybe much later.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        app = dash_app.create_app(workdir=run)  # on its latest epoch
+        mine, theirs = app.test_client(), app.test_client()
+        assert mine.get("/").status_code == 200
+        assert theirs.post("/api/set_epoch", json={"epoch": 1}).status_code == 200
+        shutil.rmtree(os.path.join(run, f"analyze.{ANALYZE_EPOCH}"))
+        moved_to = self.analysis_shown(mine)
+        analysis = analysis_under_way(run, dashboard_workdir, ANALYZE_EPOCH)
+        analysis_done(analysis, dashboard_workdir)
+        assert (moved_to, self.analysis_shown(mine)) == ("analyze.1", "analyze.1")
+
+    def test_a_new_browser_does_not_open_on_a_run_kept_after_everyone_left_it(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        """A run whose analysis is removed is kept at every switch, and so stays once
+        the browsers that showed it have left it too: every browser opened since was
+        shown that run, the start epoch's, whose analysis is gone.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        app = dash_app.create_app(workdir=run)  # on its latest epoch
+        mine, newcomer = app.test_client(), app.test_client()
+        assert mine.get("/").status_code == 200
+        shutil.rmtree(os.path.join(run, f"analyze.{ANALYZE_EPOCH}"))  # for good
+        assert mine.post("/api/set_epoch", json={"epoch": 1}).status_code == 200
+        held = runs_held(tmp_path)
+        assert (held, self.analysis_shown(newcomer)) == (
+            {("run", ANALYZE_EPOCH)},
+            "analyze.1",
+        )
+
+    def test_a_new_browser_opens_on_an_epoch_whose_k_means_are_there(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """Removed by hand, the k-means of the start epoch's analysis leave the time of
+        the run folder, and with it the run's kept list of epochs, as they were: a
+        browser opened since was given that epoch, and its pages answered Internal
+        Server Error.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        app = dash_app.create_app(workdir=run)  # its start keeps the list [1, 2]
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        os.remove(os.path.join(run, f"analyze.{ANALYZE_EPOCH}", "kmeans5"))
+        client = app.test_client()
+        landing_page = client.get("/")
+        assert (landing_page.status_code, self.analysis_shown(client)) == (
+            200,
+            "analyze.1",
+        )
+
+    def test_a_run_that_a_switch_keeps_is_there_at_every_moment_of_the_switch(
+        self, tmp_path
+    ) -> None:
+        """A switch emptied the runs held and then put back those it keeps: a request of
+        another browser in between found the run it shows missing, and was answered
+        from another epoch's run, or failed.
+        """
+        kept, gone = tmp_path / "kept", tmp_path / "gone"
+        kept.mkdir()
+        (kept / "z.2.pkl").write_bytes(b"")  # its analysis made again: it stays
+        (gone / "analyze.1" / "kmeans5").mkdir(parents=True)
+        (gone / "z.1.pkl").write_bytes(b"")
+        (gone / "analyze.1" / "kmeans5" / "labels.pkl").write_bytes(b"")
+        store, seen = experiment_store.ExperimentStore(), []
+
+        class Watched(dict):
+            """The runs held, asked for the kept one after each change a switch makes to
+            them, as a request of another browser may at any moment.
+            """
+
+            def look(self) -> None:
+                seen.append(2 in store.loaded_epochs(str(kept), -1, None))
+
+            def clear(self) -> None:
+                super().clear()
+                self.look()
+
+            def pop(self, *args):
+                value = super().pop(*args)
+                self.look()
+
+                return value
+
+            def __delitem__(self, key) -> None:
+                super().__delitem__(key)
+                self.look()
+
+        store.experiments = Watched(
+            {(str(kept), 2, -1, None): object(), (str(gone), 1, -1, None): object()}
+        )
+        store.clear_all()
+        assert (seen and all(seen), set(store.experiments)) == (
+            True,
+            {(str(kept), 2, -1, None)},
+        )
+
+    def test_a_switch_keeps_the_run_in_use_whose_k_means_were_removed_by_hand(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """Removing them leaves the time of the run folder, and with it the run's kept
+        list of epochs, as they were: the switch of another browser looks at the
+        analysis itself, and keeps the run, without which the pages would fail.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        app = dash_app.create_app(workdir=run)  # on its latest epoch
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of a failure
+        mine, theirs = app.test_client(), app.test_client()
+        assert mine.get("/").status_code == 200
+        os.remove(os.path.join(run, f"analyze.{ANALYZE_EPOCH}", "kmeans5"))
+        assert theirs.post("/api/set_epoch", json={"epoch": 1}).status_code == 200
+        assert (mine.get("/").status_code, runs_held(tmp_path)) == (
+            200,
+            {("run", ANALYZE_EPOCH)},
+        )
+
+    def test_a_switch_keeps_the_run_in_use_without_the_k_means_it_was_loaded_with(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """Started with ``--kmeans 5``, the run in use loses its ``kmeans5`` to a
+        ``kmeans7`` (analyze made again with ``--ksample 7``): it cannot be loaded again
+        with k=5, though it could with the first k-means folder, and the switch of
+        another browser keeps it.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        app = dash_app.create_app(workdir=run, kmeans=5)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of a failure
+        mine, theirs = app.test_client(), app.test_client()
+        assert mine.get("/").status_code == 200
+        analysed_with_k_means_named(run, ANALYZE_EPOCH, "kmeans7")
+        assert theirs.post("/api/set_epoch", json={"epoch": 1}).status_code == 200
+        assert (mine.get("/").status_code, runs_held(tmp_path)) == (
+            200,
+            {("run", ANALYZE_EPOCH)},
+        )
+
+    def test_a_run_picked_again_gets_an_epoch_whose_k_means_are_there(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """The k-means of its latest analysis removed by hand since it was first picked,
+        the run's kept list of epochs still offers that epoch: the pick looks at the
+        analyses themselves, or the browser is given an epoch whose pages fail.
+        """
+        runs = tmp_path / "runs"
+        run = linked_run(dashboard_workdir, runs / "run", epochs=(1, ANALYZE_EPOCH))
+        other = linked_run(dashboard_workdir, runs / "other")
+        app = on_folder(runs)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of a failure
+        mine, theirs = app.test_client(), app.test_client()
+        assert mine.post("/api/set_workdir", json={"workdir": run}).status_code == 200
+        assert mine.get("/").status_code == 200
+        assert mine.post("/api/set_workdir", json={"workdir": other}).status_code == 200
+        os.remove(os.path.join(run, f"analyze.{ANALYZE_EPOCH}", "kmeans5"))
+        picked = theirs.post("/api/set_workdir", json={"workdir": run})
+        landing_page = theirs.get("/")
+        assert (picked.get_json()["epoch"], landing_page.status_code) == (1, 200)
+
+    def test_two_dashboards_of_one_process_keep_in_use_only_the_runs_each_loaded(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """Dashboards of one process (a notebook's) started in two folders each keep a
+        run of their own; the run that one loaded does not keep an epoch whose analysis
+        is made again in use for the other, which could not load it.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
+        folders = {}
+        for name in ("first", "second"):
+            (tmp_path / name).mkdir()
+            monkeypatch.chdir(tmp_path / name)
+            folders[name] = (dash_app.create_app(workdir=run), os.getcwd())
+        for app, _ in folders.values():
+            monkeypatch.setattr(app.logger, "disabled", True)  # no trace of a failure
+        first, second = (app.test_client() for app, _ in folders.values())
+        assert first.get("/").status_code == 200
+        shutil.rmtree(os.path.join(run, f"analyze.{ANALYZE_EPOCH}"))
+        pages = {"first": first.get("/"), "second": second.get("/")}
+        held = {
+            (epoch, start)
+            for workdir, epoch, _, start in list(EXPERIMENT_STORE.experiments)
+            if workdir == run
+        }
+        assert ({name: page.status_code for name, page in pages.items()}, held) == (
+            {"first": 200, "second": 200},
+            {(ANALYZE_EPOCH, folders["first"][1]), (1, folders["second"][1])},
+        )
+
+    def test_a_run_picked_in_the_folder_menu_keeps_its_epoch_as_another_is_analysed(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        """The run's latest epoch was taken at each request: a page drawn for one epoch
+        had its next requests answered from the run of an epoch analysed since.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "runs" / "analysed")
+        client = on_folder(tmp_path / "runs").test_client()
+        picked = client.post("/api/set_workdir", json={"workdir": run})
+        assert client.get("/").status_code == 200
+        shutil.copytree(  # analyze run on epoch 3, which has its z.3.pkl
+            os.path.join(run, f"analyze.{ANALYZE_EPOCH}"),
+            os.path.join(run, "analyze.3"),
+            symlinks=True,
+        )
+        browsed = client.get("/api/list_server_files").get_json()["dir"]
+        assert (picked.get_json()["epoch"], browsed, runs_held(tmp_path / "runs")) == (
+            ANALYZE_EPOCH,
+            os.path.join(run, f"analyze.{ANALYZE_EPOCH}"),
+            {("analysed", ANALYZE_EPOCH)},
+        )
+
+    def test_a_run_chosen_before_its_first_analysis_opens_once_it_is_analysed(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        trained = {"cmd": ["cryodrgn", "train_vae", "particles.mrcs", "-o", "out"]}
+        config = config_of(dashboard_workdir, **trained)
+        run = linked_run(
+            dashboard_workdir,
+            tmp_path / "runs" / "trained",
+            epochs=(),
+            own={"config.yaml": config},
+        )
+        monkeypatch.chdir(tmp_path / "runs")  # the dashboard started beside the run
+        client = dash_app.create_app(workdir=None).test_client()
+        chosen = os.path.realpath(run)
+        before = os.stat(run)
+        refused = client.post("/api/set_workdir", json={"workdir": chosen})
+        os.symlink(  # analyze run on the run's epoch
+            os.path.join(dashboard_workdir, f"analyze.{ANALYZE_EPOCH}"),
+            os.path.join(run, f"analyze.{ANALYZE_EPOCH}"),
+        )
+        # Within one tick of a clock that counts whole seconds: the folder's time stays.
+        os.utime(run, ns=(before.st_atime_ns, before.st_mtime_ns))
+        opened = client.post("/api/set_workdir", json={"workdir": chosen})
+        landing_page = client.get("/")
+        assert {
+            "before its analysis": (refused.status_code, refused.get_json()),
+            "after it": (opened.status_code, opened.get_json()),
+            "its landing page": landing_page.status_code,
+        } == {
+            "before its analysis": (
+                400,
+                {"error": "No analyzed epochs found in selected output folder."},
+            ),
+            "after it": (200, {"ok": True, "workdir": chosen, "epoch": ANALYZE_EPOCH}),
+            "its landing page": 200,
+        }
 
 
 TOKEN = "the-token-of-this-launch"
@@ -1517,17 +2757,103 @@ class TestLoadingARun:
         with pytest.raises(ValueError, match=reason):
             dash_app.create_app(**how[started_on])
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="``cryodrgn dashboard <run> --kmeans K`` starts for a K that ``cryodrgn "
-        "analyze`` did not compute, and then answers every page with Internal Server "
-        "Error: 'No k-means results for k=K' reaches the terminal only.",
-    )
     def test_a_k_means_that_was_not_computed_is_refused_at_the_start(
         self, plain_run
     ) -> None:
+        """``cryodrgn dashboard <run> --kmeans K`` started for a K that ``cryodrgn
+        analyze`` did not compute, and then answered every page with Internal Server
+        Error: "No k-means results for k=K" reached the terminal only.
+        """
         with pytest.raises(ValueError, match="No k-means results for k=7"):
             dash_app.create_app(workdir=plain_run, kmeans=7)
+
+    def test_a_k_means_that_was_not_computed_is_refused_before_the_link_is_printed(
+        self, plain_run, monkeypatch, capsys
+    ) -> None:
+        """The command printed the link, and asked a browser to open it a second later,
+        before the server it starts refused to start.
+        """
+        import argparse
+
+        from cryodrgn.commands import dashboard as command
+
+        started: list = []
+        monkeypatch.setattr(command, "run_server", lambda **kw: started.append(kw))
+        parser = argparse.ArgumentParser()
+        command.add_args(parser)
+        asked = parser.parse_args([plain_run, "--kmeans", "7", "--no-browser"])
+        with pytest.raises(ValueError, match="No k-means results for k=7"):
+            command.main(asked)
+        assert (capsys.readouterr().out, started) == ("", [])
+
+    @pytest.mark.parametrize(
+        "asked, warning",
+        [
+            (
+                3,
+                "The analysis of epoch 3 has no k-means outputs: the dashboard "
+                f"opens on epoch {ANALYZE_EPOCH}, and its menu offers 3 once they "
+                "are written.",
+            ),
+            (
+                9,
+                "Epoch 9 has no analysis: the dashboard opens on epoch "
+                f"{ANALYZE_EPOCH}.",
+            ),
+        ],
+        ids=["its analysis under way", "never analysed"],
+    )
+    def test_an_epoch_asked_for_that_cannot_be_opened_is_replaced_with_a_warning(
+        self, dashboard_workdir, tmp_path, caplog, asked, warning
+    ) -> None:
+        """``cryodrgn dashboard <run> -e N`` opened on another epoch without a word."""
+        run = linked_run(dashboard_workdir, tmp_path / "run")
+        analysis_under_way(run, dashboard_workdir, 3)
+        with caplog.at_level("WARNING", logger="cryodrgn.dashboard"):
+            app = dash_app.create_app(workdir=run, epoch=asked)
+        said = [r.getMessage() for r in caplog.records if r.name.startswith("cryodrgn")]
+        assert (app.config["DASHBOARD_START_EPOCH"], said) == (ANALYZE_EPOCH, [warning])
+
+    def test_an_epoch_is_offered_only_when_its_first_k_means_folder_has_labels(
+        self, dashboard_workdir, tmp_path, monkeypatch
+    ) -> None:
+        """A run is loaded with the first folder named ``kmeans`` and a number that its
+        analysis lists, here a ``kmeans20`` whose labels are not written yet, listed
+        before a whole ``kmeans5``: the epoch is offered exactly when it can be loaded.
+        """
+        from cryodrgn.dashboard.data import load_experiment
+
+        run = linked_run(dashboard_workdir, tmp_path / "run")
+        analysis = os.path.join(run, f"analyze.{ANALYZE_EPOCH}")
+        os.mkdir(os.path.join(analysis, "kmeans20"))
+        listdir = os.listdir
+
+        def kmeans20_first(path="."):
+            names = listdir(path)
+
+            return sorted(names) if str(path) == analysis else names
+
+        monkeypatch.setattr(os, "listdir", kmeans20_first)
+        store = experiment_store.ExperimentStore()
+        offered = ANALYZE_EPOCH in store.epochs_for_workdir(run)
+        try:
+            load_experiment(run, epoch=ANALYZE_EPOCH)
+        except FileNotFoundError:  # the labels of kmeans20
+            loaded = False
+        else:
+            loaded = True
+
+        assert (offered, loaded) == (False, False)
+
+    def test_a_run_in_a_folder_whose_name_has_brackets_opens(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        """Its analyses are looked for under the folder's name as it is, not as a
+        pattern, in which ``run[1]`` names ``run1``.
+        """
+        run = linked_run(dashboard_workdir, tmp_path / "run[1]")
+        landing_page = dash_app.create_app(workdir=run).test_client().get("/")
+        assert landing_page.status_code == 200
 
     def test_tilt_vae_load_skips_parsing_the_star_file(
         self, dashboard_workdir: str, tmp_path, monkeypatch: pytest.MonkeyPatch
@@ -1582,19 +2908,48 @@ class TestLoadingARun:
         assert len(latent["data"][0]["customdata"]) == 100
         assert pair.get_json()["error"] == "UMAP is not available for this run."
 
+    def test_a_run_without_ctf_parameters_whose_datadir_is_gone_opens(
+        self, dashboard_workdir, tmp_path
+    ) -> None:
+        """A run without CTF parameters is loaded by counting its particles in their
+        stacks. Its .star file lies beside its stack, which it names alone, where
+        cryoDRGN looks without a datadir; the datadir it was trained with (a copy of the
+        stacks) has been removed since.
+        """
+        with open(os.path.join(dashboard_workdir, "config.yaml")) as fh:
+            dataset = yaml.safe_load(fh)["dataset_args"]
+        (tmp_path / "data").mkdir()
+        os.symlink(dataset["particles"], tmp_path / "data" / "hand.mrcs")
+        star = write(
+            tmp_path / "data" / "particles.star",
+            "data_particles\n\nloop_\n_rlnImageName #1\n"
+            + "".join(f"{i + 1}@hand.mrcs\n" for i in range(100)),
+        )
+        dataset.update(particles=star, ctf=None, datadir=str(tmp_path / "copy"))
+        own = {"config.yaml": config_of(dashboard_workdir, dataset_args=dataset)}
+        run = linked_run(dashboard_workdir, tmp_path / "run", own=own)
+        client = dash_app.create_app(workdir=run).test_client()
+        landing, explorer = client.get("/"), client.get("/explorer")
+        counted = re.findall(r"totalParticles: (\d+)", explorer.get_data(as_text=True))
+
+        assert {
+            "the landing page": landing.status_code,
+            "the explorer": explorer.status_code,
+            "its particles": counted,
+        } == {"the landing page": 200, "the explorer": 200, "its particles": ["100"]}
+
     def test_a_run_that_fails_to_load_is_tried_again_at_the_next_request(
         self, dashboard_workdir, tmp_path, monkeypatch
     ) -> None:
         """A failure must neither be kept as the run nor leave the loading locked."""
-        clusters = f"analyze.{ANALYZE_EPOCH}/kmeans5"
-        run = linked_run(dashboard_workdir, tmp_path / "run", own={clusters: None})
+        # analyze writing the UMAP, after the k-means: the file is there, still empty
+        umap = f"analyze.{ANALYZE_EPOCH}/umap.pkl"
+        run = linked_run(dashboard_workdir, tmp_path / "run", own={umap: ""})
         app = dash_app.create_app(workdir=run)
         monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
         client = app.test_client()
         assert client.get("/").status_code == 500
-        os.symlink(
-            os.path.join(dashboard_workdir, clusters), os.path.join(run, clusters)
-        )
+        shutil.copyfile(os.path.join(dashboard_workdir, umap), os.path.join(run, umap))
         assert client.get("/").status_code == 200
 
     def test_requests_that_arrive_together_load_the_run_once(
@@ -1608,7 +2963,7 @@ class TestLoadingARun:
         loading, finish = threading.Event(), threading.Event()
         loads: list = []
 
-        def slow_load(workdir, epoch=-1, kmeans=-1):
+        def slow_load(workdir, epoch=-1, kmeans=-1, start_folder=None):
             loads.append((workdir, epoch, kmeans))
             loading.set()
             finish.wait(timeout=60)

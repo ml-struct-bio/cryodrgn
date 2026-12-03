@@ -782,18 +782,23 @@ def fails_while(marker: str, decode, *args, **kwargs):
     raise RuntimeError("CUDA out of memory")
 
 
-# ``cryodrgn dashboard`` on stand-in GPUs, in a process of its own:
-# ``python -c STAND_IN_DASHBOARD <gpus> <run> <its other arguments>``.
+# ``cryodrgn dashboard`` on stand-in GPUs, in a process of its own, started as the
+# ``cryodrgn`` command starts it: ``python <this script> <gpus> <run> <its other
+# arguments>``. A script's own folder goes first on its ``sys.path``, not the folder it
+# is started in, and the render processes run the script again as ``__mp_main__``:
+# hence the guard.
 STAND_IN_DASHBOARD = """
 import sys
 
 from cryodrgn.command_line import main_commands
-from tests.dashboard.stand_ins import stand_in_gpu
 
-gpus, run, *arguments = sys.argv[1:]
-with stand_in_gpu(run, gpus=int(gpus)):
-    sys.argv[1:] = ["dashboard", run, *arguments]
-    main_commands()
+if __name__ == "__main__":
+    from tests.dashboard.stand_ins import stand_in_gpu
+
+    gpus, run, *arguments = sys.argv[1:]
+    with stand_in_gpu(run, gpus=int(gpus)):
+        sys.argv[1:] = ["dashboard", run, *arguments]
+        main_commands()
 """
 
 _REPOSITORY = os.path.dirname(
@@ -804,15 +809,20 @@ _REPOSITORY = os.path.dirname(
 class StandInDashboard:
     """``cryodrgn dashboard <run>`` on ``gpus`` stand-in GPUs, in a process of its own
     and a session of its own, as a user starts it in a terminal (``options``: more of
-    its command line): its replies, what it printed, and the processes it started. On
-    the way out, whatever of it still runs is killed. The machine's own GPUs are hidden
-    from it: on any machine its decode workers see none, and the stand-in GPUs decode
-    on the CPU.
+    its command line; ``cwd``: the folder it is started in, else the tests'): its
+    replies, what it printed, and the processes it started. On the way out, whatever of
+    it still runs is killed. The machine's own GPUs are hidden from it: on any machine
+    its decode workers see none, and the stand-in GPUs decode on the CPU.
     """
 
     TOKEN = "stand-in-dashboard"
+    # The folder of the script it runs, removed on the way out (a subclass that starts
+    # another command has none).
+    _script_folder = None
 
-    def __init__(self, run: str, *, gpus: int, tmp_dir: str, options=()) -> None:
+    def __init__(
+        self, run: str, *, gpus: int, tmp_dir: str, options=(), cwd=None
+    ) -> None:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
@@ -820,10 +830,15 @@ class StandInDashboard:
         env["CUDA_VISIBLE_DEVICES"] = ""
         path = (_REPOSITORY, env.get("PYTHONPATH"))
         env["PYTHONPATH"] = os.pathsep.join(p for p in path if p)
-        argv = [sys.executable, "-c", STAND_IN_DASHBOARD, str(gpus), run]
+        self._script_folder = tempfile.mkdtemp(prefix="stand_in_dashboard_")
+        script = os.path.join(self._script_folder, "cryodrgn")
+        with open(script, "w") as fh:
+            fh.write(STAND_IN_DASHBOARD)
+        argv = [sys.executable, script, str(gpus), run]
         argv += ["--no-browser", "--port", str(self.port), *options]
         self.process = subprocess.Popen(
             argv,
+            cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -857,6 +872,9 @@ class StandInDashboard:
         self._reading.join(10)
         self.process.stdout.close()
 
+        if self._script_folder is not None:
+            shutil.rmtree(self._script_folder, ignore_errors=True)
+
     def printed(self) -> str:
         """What it printed, on either stream: all of it once it has ended."""
         if self.process.poll() is not None:
@@ -873,7 +891,10 @@ class StandInDashboard:
         return not self._reading.is_alive()
 
     def ask(self, route: str, body: dict | None = None, timeout_s: float = 120.0):
-        """The status and JSON of a request, a POST of ``body`` (a GET without one)."""
+        """The status and JSON of a request, a POST of ``body`` (a GET without one): the
+        text of a reply that is not JSON (a page, or the page of an error the server
+        did not catch).
+        """
         data = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.port}{route}",
@@ -885,9 +906,9 @@ class StandInDashboard:
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout_s) as reply:
-                return reply.status, json.loads(reply.read() or b"null")
+                return reply.status, _json_or_text(reply.read())
         except urllib.error.HTTPError as err:
-            return err.code, json.loads(err.read() or b"null")
+            return err.code, _json_or_text(err.read())
 
     def answering(self, timeout_s: float = 120.0) -> "StandInDashboard":
         """Wait until it answers a request (``timeout_s`` at most)."""
@@ -907,6 +928,13 @@ class StandInDashboard:
                 self.process.wait(timeout=0.1)
             except subprocess.TimeoutExpired:
                 pass
+
+
+def _json_or_text(body: bytes):
+    try:
+        return json.loads(body or b"null")
+    except ValueError:
+        return body.decode(errors="replace")
 
 
 def family(pid: int) -> dict:

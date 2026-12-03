@@ -28,6 +28,7 @@ from cryodrgn.dashboard.analyze_volume_options import (
     VolumeOptions,
     analyze_default_apix,
     analyze_volume_probe,
+    ctf_parameters_file,
     header_options,
     options_from_analyze_volume,
 )
@@ -564,7 +565,8 @@ def volume_options_of(exp: DashboardExperiment, run: DecodeRun) -> VolumeOptions
             if key in _OPTIONS_OF_RUNS:  # worked out meanwhile
                 return _OPTIONS_OF_RUNS[key]
 
-        options = _work_out_options(run, probe)  # an error is not kept: tried again
+        # An error is not kept: tried again.
+        options = _work_out_options(run, probe, exp.start_folder)
         with _OPTIONS_LOCK:
             _OPTIONS_OF_RUNS[key] = options
 
@@ -575,18 +577,24 @@ def _options_key(exp: DashboardExperiment, run: DecodeRun) -> tuple:
     """What a run's options are kept under (its weights, configuration and analyze's
     volume, as the files are), and analyze's volume and point they are worked out from
     (``analyze_volume_probe``; ``None`` for a run of which analyze made no volume).
+    Analyze's defaults are kept for the file of CTF parameters their pixel size is read
+    from, as it is (the run may name it from the folder the dashboard was started in).
     """
     probe = analyze_volume_probe(exp.analyze_dir, first=(exp.kmeans_dir,))
     weights = os.path.realpath(os.path.join(run.workdir, f"weights.{run.epoch}.pkl"))
+
+    if probe:
+        source = ("volume", os.path.realpath(probe[0]), _file_stamp(probe[0]))
+    else:
+        ctf = ctf_parameters_file(run.workdir, run.train_configs, exp.start_folder)
+        source = ("defaults", os.path.realpath(run.workdir), exp.start_folder)
+        source += (os.path.realpath(ctf), _file_stamp(ctf)) if ctf else (None, None)
+
     key = (
         weights,
         _file_stamp(weights),
         json.dumps(run.train_configs, sort_keys=True, default=str),
-        (
-            ("volume", os.path.realpath(probe[0]), _file_stamp(probe[0]))
-            if probe
-            else ("defaults", os.path.realpath(run.workdir))
-        ),
+        source,
     )
 
     return key, probe
@@ -606,7 +614,9 @@ def eval_vol_options_of(exp: DashboardExperiment) -> list[str]:
 
     if probe is None:
         if options is None:
-            apix = analyze_default_apix(run.workdir, run.train_configs)
+            apix = analyze_default_apix(
+                run.workdir, run.train_configs, exp.start_folder
+            )
             options = VolumeOptions(apix=apix)
 
         return options.eval_vol_args()
@@ -637,14 +647,18 @@ def _full_box(run: DecodeRun) -> int | None:
     return int(run.train_configs["lattice_args"]["D"]) - 1
 
 
-def _work_out_options(run: DecodeRun, probe) -> VolumeOptions:
+def _work_out_options(
+    run: DecodeRun, probe, start_folder: str | None = None
+) -> VolumeOptions:
     """The options of ``volume_options_of``, from ``probe`` (analyze's volume and its
     point, or ``None``): the decode of the point and the comparison run in the first
-    GPU's decode worker, which writes in a folder of this process's.
+    GPU's decode worker, which writes in a folder of this process's. Without a probe,
+    analyze's defaults, with the folder the dashboard was started in (``start_folder``)
+    for a relative path of the CTF parameters.
     """
     if probe is None:
         options = VolumeOptions(
-            apix=analyze_default_apix(run.workdir, run.train_configs)
+            apix=analyze_default_apix(run.workdir, run.train_configs, start_folder)
         )
         logger.info(
             "%s has no volume of analyze's: decodes follow its defaults (%s).",

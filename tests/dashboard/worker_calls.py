@@ -51,6 +51,26 @@ def facts(names=()) -> dict:
     }
 
 
+def module_file(name: str) -> str:
+    """The file that the worker it runs in imports the module ``name`` from."""
+    import importlib
+
+    return importlib.import_module(name).__file__
+
+
+def writes_z_values(path: str) -> dict:
+    """Write a z file as a decode does (``np.savetxt``, which looks up the folder it
+    runs in) and read it back: the GPU of the worker it runs in, and what was read.
+    """
+    import numpy as np
+
+    from cryodrgn.dashboard.decode_workers import worker_gpu
+
+    np.savetxt(path, [[1.0, 2.0]])
+
+    return {"gpu": worker_gpu(), "read back": np.loadtxt(path, ndmin=2).tolist()}
+
+
 def fails_with(kind: str, args: tuple, *_decode, **_options):
     """Raise the error ``ERRORS[kind](*args)``, made here: also as a stand-in for a
     decode (``_decode_z_values_worker``), whose arguments it takes and leaves.
@@ -139,3 +159,29 @@ def marks(path: str) -> None:
 def modules() -> list:
     """The modules imported in the worker it runs in."""
     return sorted(sys.modules)
+
+
+def imported_through_a_path_hook(entry: str, folder: str, name: str) -> str:
+    """Where the process it runs in imports the module ``name`` from, through a path
+    hook that answers the ``sys.path`` entry ``entry`` (a name of no folder) with the
+    folder ``folder``, and no other entry: as the hook of an editable install of
+    setuptools answers its own entry, which each Python puts on ``sys.path`` with the
+    hook as it starts. The module's file, or the import's error.
+    """
+    import importlib
+    import importlib.machinery
+
+    def hook(path: str):
+        if path != entry:
+            raise ImportError(f"only {entry} is answered here")
+
+        loaders = (importlib.machinery.SourceFileLoader, [".py"])
+
+        return importlib.machinery.FileFinder(folder, loaders)
+
+    sys.path_hooks.append(hook)
+    sys.path_importer_cache.pop(entry, None)  # looked up before the hook was there
+    try:
+        return importlib.import_module(name).__file__
+    except ImportError as err:
+        return f"{type(err).__name__}: {err}"

@@ -18,7 +18,8 @@ import yaml
 from scipy.spatial import transform
 
 from cryodrgn import analysis, utils
-from cryodrgn.dataset import ImageDataset, TiltSeriesData
+from cryodrgn.dataset import TiltSeriesData
+from cryodrgn.source import CsSource, ImageSource, StarfileSource
 
 
 def list_z_epochs(workdir: str) -> list[int]:
@@ -96,6 +97,77 @@ def is_tilt_series_abinit(train_configs: dict[str, Any]) -> bool:
     return isinstance(training, dict) and bool(training.get("subtomogram_averaging"))
 
 
+def configured_path(name: str | None, start_folder: str | None) -> str | None:
+    """Where a file or folder that a run's configuration names is.
+
+    cryoDRGN writes these paths absolute. A relative one, written by hand, is taken from
+    ``start_folder``, the folder the dashboard was started in, when it is there, as the
+    dashboard took it while it worked in that folder (``cryodrgn dashboard`` works in
+    the root of the file system): ``.`` is that folder. Else it is left as it is, for
+    what opens it to take from the current folder, as cryoDRGN takes it, or to fail
+    with its error.
+    """
+    if not name or os.path.isabs(name) or not start_folder:
+        return name
+
+    there = os.path.join(start_folder, name)
+
+    return there if os.path.exists(there) else name
+
+
+class _StacksFoundFromTheStartFolder:
+    """What ``open_particle_images`` adds to cryoDRGN's sources of .star and .cs files:
+    a stack that one of them names and that cryoDRGN does not find where it looks (the
+    current folder, then the ``datadir`` given in training, else the file's own folder)
+    is looked for from ``start_folder``, the folder the dashboard was started in.
+    """
+
+    def __init__(self, path: str, *, start_folder: str | None, **options) -> None:
+        self.start_folder = start_folder
+        super().__init__(path, **options)
+
+    def parse_filename(self, filename: str) -> str:
+        try:
+            return super().parse_filename(filename)
+        except ValueError:  # cryoDRGN's "Cannot find file": its error, unless found
+            if self.start_folder:
+                there = os.path.join(self.start_folder, filename)
+
+                if os.path.exists(there):
+                    return there
+
+            raise
+
+
+class _StarfileStacks(_StacksFoundFromTheStartFolder, StarfileSource):
+    """The particles of a .star file (``open_particle_images``)."""
+
+
+class _CsStacks(_StacksFoundFromTheStartFolder, CsSource):
+    """The particles of a cryoSPARC .cs file (``open_particle_images``)."""
+
+
+def open_particle_images(
+    particles: str, datadir: str = "", start_folder: str | None = None
+) -> ImageSource:
+    """The particle images of a run (``particles``, with the ``datadir`` it was trained
+    with), opened lazily as cryoDRGN opens them; but a stack that a .star or .cs file
+    names and that cryoDRGN does not find is also looked for from ``start_folder``, the
+    folder the dashboard was started in. A run trained in a RELION or cryoSPARC project
+    folder without ``--datadir`` names its stacks from that folder
+    (``Extract/job007/...``), where cryoDRGN finds them only as the folder it runs in,
+    and ``cryodrgn dashboard`` works in the root of the file system. A stack found
+    nowhere fails with cryoDRGN's error.
+    """
+    sources = {".star": _StarfileStacks, ".cs": _CsStacks}
+    source = sources.get(os.path.splitext(particles)[-1])
+
+    if source is None:
+        return ImageSource.from_file(particles, lazy=True, datadir=datadir)
+
+    return source(particles, start_folder=start_folder, datadir=datadir, lazy=True)
+
+
 @dataclass
 class DashboardExperiment:
     """Everything the dashboard needs for scatter / pair-grid / image preview."""
@@ -115,6 +187,11 @@ class DashboardExperiment:
     z: np.ndarray
     # Tilt-series ab initio run: rows are particles, images are per tilt.
     tilt_abinit: bool = False
+    # The folder the dashboard was started in (None when unknown): the relative paths of
+    # the run's configuration are taken from it first (``configured_path``), and the
+    # stacks its particle file names are looked for there when cryoDRGN does not find
+    # them.
+    start_folder: str | None = None
     # Reads the tilt map of a tilt-series run from its star file. Parsing a large
     # star file is slow, so loading a run only stores how to do it:
     # ``tilt_by_particle`` calls this once, when a page first needs an image.
@@ -132,6 +209,16 @@ class DashboardExperiment:
     )
     user_covariate_columns: list[str] = field(
         default_factory=list, init=False, repr=False, compare=False
+    )
+    # What pages keep of the run's files for the run as loaded, each with the stamp of
+    # the files it was made from: the catalog of analyze's volumes, their markers and
+    # the catalog's replies (``volume_slice_viewer``), the sampled table of the 3-D
+    # landscape (``landscape_full_3d``). A run loaded again starts with none.
+    kept: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    # Held while ``kept`` is read or written: the server answers a page's requests in
+    # threads of their own.
+    kept_lock: Any = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
     )
 
     @cached_property
@@ -256,10 +343,8 @@ class DashboardExperiment:
     def particle_image_source(self):
         """Lazily opened particle stack shared by explorer thumbnail preload."""
         if self._image_source is None:
-            from cryodrgn.source import ImageSource
-
-            self._image_source = ImageSource.from_file(
-                self.particles_path, lazy=True, datadir=self.datadir or ""
+            self._image_source = open_particle_images(
+                self.particles_path, self.datadir or "", self.start_folder
             )
         return self._image_source
 
@@ -268,12 +353,16 @@ def load_experiment(
     workdir: str,
     epoch: int = -1,
     kmeans: int = -1,
+    start_folder: str | None = None,
 ) -> DashboardExperiment:
     """Build a :class:`DashboardExperiment` from a training output folder.
 
     When ``epoch`` is ``-1``, uses the latest epoch that has both ``z.N.pkl``
     and ``analyze.N/``. When ``kmeans`` is ``-1``, uses the first ``kmeans*``
-    directory found under that analysis folder.
+    directory found under that analysis folder. ``start_folder`` is the folder the
+    dashboard was started in: the relative paths of the run's configuration are taken
+    from it first (``configured_path``), and the stacks of its particles are also
+    looked for there (``open_particle_images``).
     """
     train_configs_file = os.path.join(workdir, "config.yaml")
     if not os.path.isfile(train_configs_file):
@@ -312,14 +401,14 @@ def load_experiment(
         f"pose.{epoch}.pkl",
     )
     # ``abinit --no-trans`` saves the rotations alone instead of a (rot, trans) pair.
-    poses = utils.load_pkl(pose_pkl)
+    poses = utils.load_pkl(configured_path(pose_pkl, start_folder))
     if isinstance(poses, (tuple, list)):
         rot = poses[0]
         trans = poses[1] if len(poses) > 1 else None
     else:
         rot, trans = poses, None
 
-    ctf_path = ds_args["ctf"]
+    ctf_path = configured_path(ds_args["ctf"], start_folder)
     ctf_params = utils.load_pkl(ctf_path) if ctf_path is not None else None
 
     enc_mode = train_configs["model_args"].get("encode_mode", "autodec")
@@ -328,13 +417,14 @@ def load_experiment(
     if isinstance(ind_raw, int):
         indices = slice(ind_raw)
     elif ind_raw is not None:
-        indices = utils.load_pkl(ind_raw)
+        indices = utils.load_pkl(configured_path(ind_raw, start_folder))
     else:
         indices = None
 
-    imgs_fl = ds_args["particles"]
-    datadir = ds_args.get("datadir") or ""
+    imgs_fl = configured_path(ds_args["particles"], start_folder)
+    datadir = configured_path(ds_args.get("datadir"), start_folder) or ""
     tilt_abinit = is_tilt_series_abinit(train_configs)
+    images = None  # the particle images, when loading opens them
 
     if tilt_abinit:
         # Rows of z are particles. Older runs stored tilt-image indices in
@@ -364,8 +454,20 @@ def load_experiment(
                     f"Tilt-series z has {z.shape[0]} rows but the particle "
                     f"index list has {all_indices.shape[0]} entries."
                 )
-    else:
-        all_indices = np.arange(len(ImageDataset(mrcfile=imgs_fl, lazy=True)))
+    else:  # opened to count the particles, and kept for their images
+        try:
+            images = open_particle_images(imgs_fl, datadir, start_folder)
+            n_images = len(images)
+        except ValueError:  # cryoDRGN's "Cannot find file" under the datadir
+            if not datadir:
+                raise
+
+            # A datadir that no longer holds them (a copy of the stacks, since
+            # removed): counted where cryoDRGN looks without one, the folder of the
+            # particle file, and not kept, so that their images fail with cryoDRGN's
+            # error, which names the datadir.
+            n_images = len(open_particle_images(imgs_fl, "", start_folder))
+        all_indices = np.arange(n_images)
 
     # Per-tilt tables (CTF, poses) are sliced by tilt-image indices. A new
     # abinit config records those separately from particle ``ind``.
@@ -375,7 +477,7 @@ def load_experiment(
         if isinstance(tilt_raw, int):
             table_indices = slice(tilt_raw)
         elif tilt_raw is not None:
-            table_indices = utils.load_pkl(tilt_raw)
+            table_indices = utils.load_pkl(configured_path(tilt_raw, start_folder))
         else:
             table_indices = None
     if table_indices is not None:
@@ -428,7 +530,7 @@ def load_experiment(
             if isinstance(tilt_raw, int):
                 tilt_raw = np.arange(tilt_raw)
             elif tilt_raw is not None:
-                tilt_raw = utils.load_pkl(tilt_raw)
+                tilt_raw = utils.load_pkl(configured_path(tilt_raw, start_folder))
             try:
                 keep_tilts = TiltSeriesData.image_indices_for_abinit(
                     imgs_fl, ind_raw if isinstance(ind_raw, int) else indices, tilt_raw
@@ -465,7 +567,7 @@ def load_experiment(
             z=z, pc=pc, labels=kmeans_lbls, umap=umap, znorm=znorm
         )
 
-    return DashboardExperiment(
+    exp = DashboardExperiment(
         workdir=workdir,
         epoch=epoch,
         kmeans_folder_id=kmeans_folder_id,
@@ -480,8 +582,13 @@ def load_experiment(
         pc=pc,
         z=z,
         tilt_abinit=tilt_abinit,
+        start_folder=start_folder,
         tilt_map_loader=read_tilt_map if tilt_abinit or enc_mode == "tilt" else None,
     )
+    # The particles were counted in it: their images do not look for the stacks again.
+    exp._image_source = images
+
+    return exp
 
 
 def particle_image_array(

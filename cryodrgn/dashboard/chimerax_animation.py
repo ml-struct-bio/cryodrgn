@@ -16,6 +16,7 @@ from __future__ import annotations
 import atexit
 import concurrent.futures.thread  # noqa: F401  (see _stop_live_chimerax)
 import contextlib
+import contextvars
 import ctypes
 import functools
 import html
@@ -24,6 +25,7 @@ import itertools
 import logging
 import math
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -34,6 +36,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Sequence
+from concurrent.futures import InvalidStateError
 from dataclasses import dataclass
 from typing import Any
 
@@ -147,7 +150,8 @@ def _chimerax_opengl_unavailable(out: str, err: str) -> bool:
 # ChimeraX executables whose ``--offscreen`` mode failed for lack of OpenGL. The
 # failure costs a full ChimeraX launch, so it is paid once per executable rather
 # than once per image. The environment variable hands the result to the worker
-# processes that render in parallel (``_carrying_chimerax_environ``).
+# processes that render in parallel (``_carrying_chimerax_environ``), and what one of
+# them finds comes back with its task's outcome (``_outcome_of``).
 _OFFSCREEN_UNAVAILABLE: set[str] = set()
 _OFFSCREEN_UNAVAILABLE_ENV = "CRYODRGN_CHIMERAX_OFFSCREEN_UNAVAILABLE"
 
@@ -158,6 +162,9 @@ CHIMERAX_TIMEOUT_ENV = "CRYODRGN_CHIMERAX_TIMEOUT_S"
 # ChimeraX named in the page header (``context.py``) and a failed ``--offscreen``
 # start remembered; and the time limit, which tests set.
 _CHIMERAX_ENVIRON = ("CHIMERAX_PATH", _OFFSCREEN_UNAVAILABLE_ENV, CHIMERAX_TIMEOUT_ENV)
+
+# The server's virtual display, which its render processes are told with each task.
+_XVFB_DISPLAY_ENV = "CRYODRGN_CHIMERAX_XVFB_DISPLAY"
 
 
 def _offscreen_known_unavailable(cx: str) -> bool:
@@ -183,13 +190,31 @@ def _run_in_environ(environ: dict[str, str | None], func, *args, **kwargs):
     return func(*args, **kwargs)
 
 
-def _carrying_chimerax_environ(func):
-    """``func`` as a task for the render processes that first takes on the server's
-    ChimeraX environment of this moment. A worker keeps the environment it
-    started with, and the workers are reused: one started before the user named
-    ChimeraX in the header, or before ``--offscreen`` failed, would not know.
+def _chimerax_environ(display: str) -> dict:
+    """The server's ChimeraX environment of this moment (``_CHIMERAX_ENVIRON``), and
+    ``display``, its virtual display (``_XVFB_DISPLAY_ENV``): taken once for a drawing
+    (``_carrying_chimerax_environ``).
     """
     environ = {name: os.environ.get(name) for name in _CHIMERAX_ENVIRON}
+    environ[_XVFB_DISPLAY_ENV] = display or None
+
+    return environ
+
+
+def _carrying_chimerax_environ(func, environ: dict):
+    """``func`` as a task for the render processes that first takes on ``environ``, the
+    server's ChimeraX environment as the task's drawing began (``_chimerax_environ``),
+    with what the server knows, as the task is sent, of that ChimeraX's
+    ``--offscreen``. A worker keeps the environment it started with, and the workers
+    are reused: one started before the user named ChimeraX in the header, or before
+    ``--offscreen`` failed, would not know. The rest is not read again: a request of
+    another browser sets ``CHIMERAX_PATH`` to the ChimeraX named there
+    (``context.py``), which is not this drawing's.
+    """
+    cx = (environ.get("CHIMERAX_PATH") or "").strip()
+
+    if cx and _offscreen_known_unavailable(cx):
+        environ = {**environ, _OFFSCREEN_UNAVAILABLE_ENV: cx}
 
     return functools.partial(_run_in_environ, environ, func)
 
@@ -199,26 +224,57 @@ _SHARED_XVFB_PROC: subprocess.Popen | None = None
 _SHARED_XVFB_DISPLAY: str | None = None
 _SHARED_XVFB_EXIT_HOOK = False
 
-# How long Xvfb may take to say which display it took.
+# How long Xvfb may take to say that it is ready.
 XVFB_START_TIMEOUT_S = 10.0
 
+# The displays of the dashboard's virtual X servers: from 1000 up, far above those that
+# people and programs ask for by number (":0" up, ssh's ":10" up, xvfb-run's ":99" up),
+# ten for each user (the user's id modulo 5000: the highest display, 51053, still has a
+# TCP port, 6000 + N). A start tries the first of its user's ten, then the next of the
+# 64 from there that no other X server holds.
+XVFB_FIRST_DISPLAY = 1000
+XVFB_DISPLAYS_PER_USER = 10
+_XVFB_USER_BLOCKS = 5000
+XVFB_DISPLAY_TRIES = 64
 
-def _signal_when_its_thread_ends():
-    """What a child runs before its program starts, on Linux: the kernel is to send it
-    SIGTERM when the thread that started it ends, as all of them do when this process
-    is killed (``prctl(PR_SET_PDEATHSIG)``). libc is found here, so that the child makes
-    one C call between fork and exec. ``None`` elsewhere: Xvfb then ends with the exit
-    hook of this process only.
+# What X.Org's servers say as they end when another server holds the display they
+# were told: its sockets (with -displayfd, which makes no lock file), or its lock file.
+_XVFB_DISPLAY_TAKEN = (
+    "server already running",
+    "Cannot establish any listening sockets",
+    "Server is already active for display",
+)
+
+
+def _libc_prctl():
+    """libc's ``prctl`` on Linux, else ``None``. It is found here, so that a child that
+    asks for a signal as its parent ends makes one C call between fork and exec.
     """
     if not sys.platform.startswith("linux"):
         return None
 
     try:
-        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        return ctypes.CDLL(None, use_errno=True).prctl
     except (OSError, AttributeError):
         return None
 
-    return functools.partial(prctl, 1, int(signal.SIGTERM), 0, 0, 0)
+
+_PRCTL = _libc_prctl()
+
+# The option of ``prctl`` that has the kernel send a child a signal as its parent ends.
+_PR_SET_PDEATHSIG = 1
+
+
+def _signal_when_its_thread_ends():
+    """What a child runs before its program starts, on Linux: the kernel is to send it
+    SIGTERM when the thread that started it ends, as all of them do when this process
+    is killed (``prctl(PR_SET_PDEATHSIG)``). ``None`` elsewhere: Xvfb then ends with the
+    exit hook of this process only.
+    """
+    if _PRCTL is None:
+        return None
+
+    return functools.partial(_PRCTL, _PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
 
 
 _SIGNAL_WHEN_ITS_THREAD_ENDS = _signal_when_its_thread_ends()
@@ -243,16 +299,33 @@ def _shutdown_shared_xvfb() -> None:
             pass
 
 
-def _start_xvfb(xvfb_bin: str) -> tuple[subprocess.Popen, str]:
-    """Start Xvfb on a display it chooses itself; return it and its ``DISPLAY`` value.
+def xvfb_displays() -> range:
+    """The displays a start of Xvfb tries, in order: from the first of this user's
+    block up.
+    """
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    first = XVFB_FIRST_DISPLAY + XVFB_DISPLAYS_PER_USER * (uid % _XVFB_USER_BLOCKS)
 
-    With ``-displayfd`` the X server takes the first display whose socket it can bind,
-    which two servers never both do, and writes the number to a pipe once it accepts
-    connections; it makes no lock file. A thread of this process starts it, then waits
-    for it to end: on Linux Xvfb is sent SIGTERM when that thread ends, so a process
-    that is killed takes its Xvfb with it (which removes its socket as it ends). The
-    signal follows the thread that started Xvfb, not the process: started from the
-    thread of a request, Xvfb would end with the request.
+    return range(first, first + XVFB_DISPLAY_TRIES)
+
+
+class _DisplayTaken(Exception):
+    """Another X server holds the display that Xvfb was told."""
+
+
+def _start_xvfb_on(xvfb_bin: str, display: int) -> tuple[subprocess.Popen, str]:
+    """Start Xvfb on ``display``; return it and its ``DISPLAY`` value, or raise
+    ``_DisplayTaken`` when another server holds that display.
+
+    With ``-displayfd`` the X server writes its display to a pipe once it accepts
+    connections; it makes no lock file. Told a display, it takes that one (X.Org 1.16
+    and later; earlier ones choose the first free display from 0 up, and say which),
+    or ends at once when another server's socket is bound there. A thread of this
+    process starts it, then waits for it to end: on Linux Xvfb is sent SIGTERM when
+    that thread ends, so a process that is killed takes its Xvfb with it (which
+    removes its socket as it ends). The signal follows the thread that started Xvfb,
+    not the process: started from the thread of a request, Xvfb would end with the
+    request.
     """
     started: dict = {}
     ready = threading.Event()
@@ -262,8 +335,8 @@ def _start_xvfb(xvfb_bin: str) -> tuple[subprocess.Popen, str]:
         read_end, write_end = os.pipe()
         try:
             proc = subprocess.Popen(
-                [xvfb_bin, "-displayfd", str(write_end), "-screen", "0", "1024x768x24"]
-                + ["-nolisten", "tcp"],
+                [xvfb_bin, f":{display}", "-displayfd", str(write_end)]
+                + ["-screen", "0", "1024x768x24", "-nolisten", "tcp"],
                 pass_fds=(write_end,),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -289,12 +362,12 @@ def _start_xvfb(xvfb_bin: str) -> tuple[subprocess.Popen, str]:
 
     threading.Thread(target=keep, name="cryodrgn-xvfb", daemon=True).start()
     in_time = ready.wait(XVFB_START_TIMEOUT_S)
-    proc, display = started.get("proc"), started.get("display", "")
+    proc, taken = started.get("proc"), started.get("display", "")
 
-    if in_time and display.isdigit():
+    if in_time and taken.isdigit():
         said.close()
 
-        return proc, f":{display}"
+        return proc, f":{taken}"
 
     if proc is not None:
         proc.kill()
@@ -304,15 +377,18 @@ def _start_xvfb(xvfb_bin: str) -> tuple[subprocess.Popen, str]:
     words = said.read().decode("utf-8", "replace").strip()
     said.close()
 
+    if in_time and any(phrase in words for phrase in _XVFB_DISPLAY_TAKEN):
+        raise _DisplayTaken(words)
+
     if "Unrecognized option: -displayfd" in words:
         raise ChimeraxUnavailableError(
-            f"{xvfb_bin} cannot choose a display of its own (-displayfd, an option of "
-            "X.Org's servers since 1.13): install a newer Xvfb, or set "
+            f"{xvfb_bin} cannot say when it is ready (-displayfd, an option of X.Org's "
+            "servers since 1.13): install a newer Xvfb, or set "
             "CRYODRGN_CHIMERAX_XVFB=0 if your ChimeraX build supports true offscreen."
         )
 
     if not in_time:
-        why = f"it named no display within {XVFB_START_TIMEOUT_S:g} s"
+        why = f"it was not ready within {XVFB_START_TIMEOUT_S:g} s"
     else:
         why = started.get("error") or words[-800:] or f"it ended with {proc.returncode}"
 
@@ -321,15 +397,34 @@ def _start_xvfb(xvfb_bin: str) -> tuple[subprocess.Popen, str]:
     )
 
 
+def _start_xvfb(xvfb_bin: str) -> tuple[subprocess.Popen, str]:
+    """Start Xvfb on the first display of this user's block that no other X server
+    holds (``xvfb_displays``); return it and its ``DISPLAY`` value.
+    """
+    displays = xvfb_displays()
+    for display in displays:
+        try:
+            return _start_xvfb_on(xvfb_bin, display)
+        except _DisplayTaken:
+            continue
+
+    raise ChimeraxUnavailableError(
+        "Could not start Xvfb for ChimeraX rendering: other X servers hold displays "
+        f":{displays[0]} to :{displays[-1]}."
+    )
+
+
 def _ensure_shared_xvfb_display() -> str:
     """Start (or reuse) a process-local ``Xvfb`` and return its ``DISPLAY`` value.
 
     Prefer a managed ``Xvfb`` over ``xvfb-run`` so parallel render processes do not race
     on ``xvfb-run`` cleanup (which can yield exit code 1 after a successful render).
-    Each process that draws (the server, the render processes) has its own, on a display
-    of its own (``_start_xvfb``).
+    The server starts it, and its render processes draw on it too
+    (``_display_for_renders``); a render process starts one of its own only when it
+    was told none (``_xvfb_display``).
     """
     global _SHARED_XVFB_PROC, _SHARED_XVFB_DISPLAY, _SHARED_XVFB_EXIT_HOOK
+    global _XVFB_FAILED_UNNEEDED
     with _SHARED_XVFB_LOCK:
         if (
             _SHARED_XVFB_PROC is not None
@@ -347,12 +442,58 @@ def _ensure_shared_xvfb_display() -> str:
             )
 
         _SHARED_XVFB_PROC, _SHARED_XVFB_DISPLAY = _start_xvfb(xvfb_bin)
+        _XVFB_FAILED_UNNEEDED = False  # the render processes are told it from now on
 
         if not _SHARED_XVFB_EXIT_HOOK:
             atexit.register(_shutdown_shared_xvfb)
             _SHARED_XVFB_EXIT_HOOK = True
 
         return _SHARED_XVFB_DISPLAY
+
+
+def _xvfb_display() -> str:
+    """The display ChimeraX draws on in a window: the server's virtual display, which
+    a render process is told with each task, else this process's own.
+    """
+    return os.environ.get(_XVFB_DISPLAY_ENV) or _ensure_shared_xvfb_display()
+
+
+# Whether the server's virtual display failed to start while the renders might not
+# need it (``_display_for_renders``): it is not tried again until they do, or until it
+# starts for a render in the server's own thread (``_ensure_shared_xvfb_display``).
+_XVFB_FAILED_UNNEEDED = False
+
+
+def _display_for_renders() -> str:
+    """The virtual display that the render processes are to draw on in a window: this
+    process's, started here if it is not running. "" when no ChimeraX is named, when it
+    is to draw with ``--offscreen`` only, and when Xvfb does not start while
+    ``--offscreen`` may still draw: a render that then needs a display starts one of its
+    own, or says why it cannot. A failed start is raised only when the renders are
+    known to need Xvfb (``use_chimerax_xvfb``, or ``--offscreen`` known to fail), and
+    is not tried again for each drawing until they are; once it runs, every drawing is
+    told it.
+    """
+    global _XVFB_FAILED_UNNEEDED
+    cx = os.environ.get("CHIMERAX_PATH", "").strip()
+
+    if not cx or _env_truthy_flag("CRYODRGN_CHIMERAX_XVFB") is False:
+        return ""
+
+    needed = use_chimerax_xvfb() or _offscreen_known_unavailable(cx)
+
+    if _XVFB_FAILED_UNNEEDED and not needed:
+        return ""
+
+    try:
+        return _ensure_shared_xvfb_display()
+    except ChimeraxUnavailableError:
+        if needed:
+            raise
+
+        _XVFB_FAILED_UNNEEDED = True
+
+        return ""
 
 
 class ChimeraxTimeoutError(RuntimeError):
@@ -433,6 +574,29 @@ def _end_chimerax_session(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
+# Whether this process is one of the server's render processes, the only ones where
+# ``_render_outcome`` runs: the ChimeraX it starts ends with it (``_killed_with``).
+_RENDER_PROCESS = False
+
+
+def _killed_with(parent: int) -> None:
+    """What a ChimeraX start of the render process ``parent`` runs before ChimeraX, on
+    Linux: the kernel is to kill it when the thread that started it ends
+    (``prctl(PR_SET_PDEATHSIG)``), the thread that runs the process's tasks, which
+    ends with the process; and it ends at once when that process has ended already,
+    which the kernel would not tell it. In a session of its own, ChimeraX would
+    otherwise go on drawing after its render process was killed: loky kills a render
+    process with what it started as its pool breaks, but lists those before it kills
+    the process, and the kernel, out of memory, kills the process alone. The task is
+    then sent again, to a new pool, and two ChimeraX would draw into its files at
+    once, one of them read while the other writes it.
+    """
+    _PRCTL(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+
+    if os.getppid() != parent:
+        os._exit(1)
+
+
 def _chimerax_subprocess(
     cx: str, cmds: Sequence[str], *, xvfb: bool, log_path: str | None = None
 ) -> subprocess.CompletedProcess[str]:
@@ -447,13 +611,17 @@ def _chimerax_subprocess(
     (``chimerax_time_limit``) the whole session is ended: the helper processes ChimeraX
     starts, and ChimeraX itself when ``CHIMERAX_PATH`` is a script that starts it. So
     is it when the wait is interrupted otherwise, and when the process exits
-    (``_stop_live_chimerax``).
+    (``_stop_live_chimerax``). Started by a render process, the program started here
+    is also killed as that process ends, however it ends (``_killed_with``): ChimeraX,
+    or the script of ``CHIMERAX_PATH``, whose ChimeraX then goes on. The server's own
+    starts are not: Python code between fork and exec is not safe in a process with
+    threads, as the server's are.
     """
     args = [cx]
     env = None
     if xvfb:
         # A GL context in a window on the virtual display: no --offscreen.
-        env = {**os.environ, "DISPLAY": _ensure_shared_xvfb_display()}
+        env = {**os.environ, "DISPLAY": _xvfb_display()}
     else:
         args.append("--offscreen")
 
@@ -462,6 +630,11 @@ def _chimerax_subprocess(
         args += ["--cmd", f"log save {shlex.quote(log_path)}"]
 
     limit = chimerax_time_limit(cmds)
+    killed_with = None
+
+    if _RENDER_PROCESS and _PRCTL is not None:
+        killed_with = functools.partial(_killed_with, os.getpid())
+
     proc = subprocess.Popen(
         args,
         stdin=subprocess.DEVNULL,
@@ -470,6 +643,7 @@ def _chimerax_subprocess(
         text=True,
         env=env,
         start_new_session=True,
+        preexec_fn=killed_with,
     )
     with _LIVE_CHIMERAX_LOCK:
         _LIVE_CHIMERAX.add(proc.pid)
@@ -512,9 +686,17 @@ def _chimerax_errors(err: str, log_path: str | None) -> list[str]:
 
 
 class RenderSkipped(Exception):
-    """A render that started no ChimeraX: another render of its request had failed
-    (``run_chimerax_cmds``'s ``stop``).
+    """A render that started no ChimeraX, or did not start it again on the virtual
+    display: another render of its request had failed (``run_chimerax_cmds``'s
+    ``stop``).
     """
+
+
+# The stop of the request whose task a render process runs (``_render_outcome``), for
+# the ChimeraX starts of that task, which are given none.
+_TASK_STOP: contextvars.ContextVar = contextvars.ContextVar(
+    "cryodrgn_render_task_stop", default=None
+)
 
 
 @contextlib.contextmanager
@@ -551,10 +733,15 @@ def run_chimerax_cmds(
     whatever failed, so a missing image is the failure, told in ChimeraX's words.
 
     ``stop``, an event of the renders of one request: once it is set, ChimeraX is not
-    started (``RenderSkipped``). It is looked at once a slot is taken, and a failure
-    sets it before the slot is given back: a render that waits for a slot when another
-    fails starts no ChimeraX.
+    started (``RenderSkipped``). It is looked at once a slot is taken, and again before
+    ChimeraX is started a second time on the virtual display; a failure sets it before
+    the slot is given back: a render that waits for a slot when another fails starts no
+    ChimeraX. In a render process it is the stop of the request whose task runs there,
+    unless another is given.
     """
+    if stop is None:
+        stop = _TASK_STOP.get()
+
     cx = chimerax_path()
     if _env_truthy_flag("CRYODRGN_CHIMERAX_XVFB") is False:
         attempts = [False]
@@ -572,6 +759,9 @@ def run_chimerax_cmds(
         prefix="cryodrgn_chimerax_log_"
     ) as log_dir:
         for attempt_idx, xvfb in enumerate(attempts):
+            if attempt_idx and stop is not None and stop.is_set():
+                raise RenderSkipped("Another render of the request failed.")
+
             log_path = os.path.join(log_dir, f"start_{attempt_idx}.html")
             proc = _chimerax_subprocess(cx, cmds, xvfb=xvfb, log_path=log_path)
             last_out, last_err = proc.stdout or "", proc.stderr or ""
@@ -1824,6 +2014,23 @@ def render_landscape_rotate_gifs(
 RENDER_POOL_SIZE = PARALLEL_VOLUME_JOB_CAP
 RENDER_POOL_IDLE_S = 300.0
 
+# How long a drawing waits for its renders before it looks again whether the pool can
+# still answer them: one whose manager thread died never would (``_RenderPool.run``).
+RENDER_POOL_CHECK_S = 1.0
+
+# How long a render that began in a pool that broke waits, before it is sent again,
+# for loky to have ended that pool's processes (``_RenderPool._ended``). loky kills
+# them one after the other, each after it listed the machine's processes: eight took
+# 0.3 to 0.8 s on della-rse at a load of 50 to 80.
+RENDER_POOL_END_S = 60.0
+
+# What the renders left in a pool whose manager thread died fail with
+# (``_RenderPool._shut_down``).
+_NO_MANAGER = (
+    "The render processes were ended, as the thread that hands them their renders had "
+    "stopped (the dashboard's terminal says why); the next drawing starts new ones."
+)
+
 # The thread counts that the render processes, and the ChimeraX they start, are given.
 _THREAD_VARIABLES = (
     "OMP_NUM_THREADS",
@@ -1857,23 +2064,66 @@ class _StopFile:
             os.remove(self.path)
 
 
-def _render_outcome(task, args: tuple, stop: _StopFile | None = None) -> tuple:
-    """``task(*args)`` in a render process: ``(True, value)``, or ``(False, (kind,
-    message))`` for what it raised. It never raises: what it raised keeps its kind,
-    which the routes answer with 503, 400 or 500 (``_RENDER_FAILURES``), where the pool
-    would only say that the render did not run (``_outcome_of``); and an error that
-    cannot be sent back (it does not pickle here, or does not unpickle in the server)
-    would break the pool that the other requests' renders run in.
+@dataclass(frozen=True)
+class _TaskToken:
+    """A task's leave to begin, a file of the server's: the task takes it as it begins
+    in a render process, or the server takes it back once the request no longer waits
+    for the task. A file is removed once, so only one of them has it: the server knows
+    then whether the task began.
+    """
+
+    path: str
+
+    def give(self) -> None:
+        open(self.path, "x").close()
+
+    def take(self) -> bool:
+        try:
+            os.remove(self.path)
+        except OSError:  # taken already, or the server's folder is gone: it is ending
+            return False
+
+        return True
+
+
+def _render_outcome(
+    task, args: tuple, stop: _StopFile | None = None, token: _TaskToken | None = None
+) -> tuple:
+    """``task(*args)`` in a render process: ``(True, value, found)``, or ``(False,
+    (kind, message), found)`` for what it raised, where ``found`` names each ChimeraX
+    whose ``--offscreen`` start failed for OpenGL in the task, for the server to
+    remember (``_outcome_of``). It never raises: what it raised keeps its kind, which
+    the routes answer with 503, 400 or 500 (``_RENDER_FAILURES``), where the pool would
+    only say that the render did not run; and an error that cannot be sent back (it
+    does not pickle here, or does not unpickle in the server) would break the pool that
+    the other requests' renders run in.
 
     ``stop`` is set once a task of its call has failed: a task that begins then does
-    not run (``"skipped"``), and one that fails sets it before its process takes
-    another task.
+    not run (``"skipped"``), the ChimeraX starts of one under way look at it
+    (``run_chimerax_cmds``), and one that fails sets it before its process takes
+    another task. A task whose ``token`` the server took back does not run either. The
+    ChimeraX starts of the process end with it from now on (``_killed_with``).
     """
-    if stop is not None and stop.is_set():
-        return False, ("skipped", "Another render of the request failed.")
+    global _RENDER_PROCESS
+    _RENDER_PROCESS = True
+    skipped = ("skipped", "Another render of the request failed.")
 
+    if token is not None and not token.take():
+        return False, skipped, ()
+
+    if stop is not None and stop.is_set():
+        return False, skipped, ()
+
+    known = set(_OFFSCREEN_UNAVAILABLE)
+
+    def found() -> tuple:
+        return tuple(sorted(_OFFSCREEN_UNAVAILABLE - known))
+
+    marked = _TASK_STOP.set(stop)
     try:
-        return True, task(*args)
+        return True, task(*args), found()
+    except RenderSkipped:
+        return False, skipped, found()
     except ChimeraxUnavailableError as err:
         failure = ("unavailable", str(err))
     except ChimeraxTimeoutError as err:
@@ -1882,11 +2132,13 @@ def _render_outcome(task, args: tuple, stop: _StopFile | None = None) -> tuple:
         failure = ("value", str(err))
     except BaseException as err:  # Ctrl-C in the terminal reaches these processes too
         failure = ("error", str(err) or type(err).__name__)
+    finally:
+        _TASK_STOP.reset(marked)
 
     if stop is not None:
         stop.set()
 
-    return False, failure
+    return False, failure, found()
 
 
 # What each kind of failure of ``_render_outcome`` is raised as in the request: the
@@ -1900,32 +2152,45 @@ _RENDER_FAILURES = {
 
 
 def _outcome_of(future) -> tuple:
-    """The ``_render_outcome`` of a task, or what the pool says of a task it could not
-    run: ``"broken"`` when a render process ended while the task was in the pool
-    (killed, or out of memory, maybe while it ran another request's task), else when the
-    pool was stopped or could not send the task.
+    """The ``_render_outcome`` of a task, ``(ok, value)``, or what the pool says of a
+    task it could not run: ``"broken"`` when a render process ended while the task was
+    in the pool (killed, or out of memory, maybe while it ran another request's task),
+    else when the pool was stopped or could not send the task. A ChimeraX whose
+    ``--offscreen`` start failed for OpenGL in the task is remembered here
+    (``_remember_offscreen_unavailable``): the server's own renders, and the tasks it
+    sends later (those of the same drawing among them), to these render processes or
+    to new ones, go straight to the virtual display.
     """
     from joblib.externals.loky import BrokenProcessPool
 
     try:
-        return future.result()
+        ok, value, found = future.result()
     except BrokenProcessPool as err:
         return False, ("broken", f"A render process ended while it drew: {err}")
     except BaseException as err:
         return False, ("error", f"The render did not run ({type(err).__name__}): {err}")
 
+    for cx in found:
+        _remember_offscreen_unavailable(cx)
+
+    return ok, value
+
 
 class _RenderPool:
     """The processes that draw volumes for every request: loky's
     ``ProcessPoolExecutor`` of ``RENDER_POOL_SIZE`` processes, made when first needed
-    and made again when it broke (one of its processes died). Their temporary folders,
-    and those of the ChimeraX they start, are in a folder of this process's own
-    (``TMPDIR``), which goes when it ends: renders killed as it stops leave none.
+    and made again when it broke (one of its processes died), when its manager thread
+    died (``_manager_ended``) or did not run once a submit failed (``_send``), and when
+    its processes' temporary folder is gone (``_end_if_folder_gone``). Their temporary
+    folders, and those of the ChimeraX they start, are in a folder of this process's
+    own (``TMPDIR``), which goes when it ends: renders killed as it stops leave none.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._executor = None
+        self._folder = ""  # the TMPDIR of the executor's processes
+        self._submit_failed = False
         self._closed = False
         self._exit_hook = False
         self._counting = threading.Lock()
@@ -1935,6 +2200,8 @@ class _RenderPool:
     def _current(self):
         from joblib.externals.loky import ProcessPoolExecutor, cpu_count
 
+        self._end_if_manager_ended()
+        self._end_if_folder_gone()
         with self._lock:
             if self._closed:
                 raise RuntimeError("The dashboard is stopping: nothing more is drawn.")
@@ -1944,12 +2211,13 @@ class _RenderPool:
                 # them, else its CPUs shared out between the processes.
                 share = str(max(1, cpu_count() // RENDER_POOL_SIZE))
                 env = {name: os.environ.get(name, share) for name in _THREAD_VARIABLES}
-                env["TMPDIR"] = make_tempdir(prefix="cryodrgn_render_")
+                self._folder = env["TMPDIR"] = make_tempdir(prefix="cryodrgn_render_")
                 self._executor = ProcessPoolExecutor(
                     max_workers=RENDER_POOL_SIZE,
                     timeout=RENDER_POOL_IDLE_S,
                     env=env,
                 )
+                self._submit_failed = False
 
             return self._executor
 
@@ -1958,20 +2226,129 @@ class _RenderPool:
             if self._executor is executor:
                 self._executor = None
 
-    def _submit(self, task, args: tuple, stop: _StopFile):
-        """``task(*args)`` sent to the pool, through ``_render_outcome`` with ``stop``:
-        a new executor takes it when the one of the moment is broken, or was stopped
-        meanwhile.
+    @staticmethod
+    def _manager_ended(executor) -> bool:
+        """Whether loky's manager thread of ``executor``, which hands its tasks to its
+        processes and answers them, has ended while the executor was in use. It dies
+        when a process that it starts itself, for tasks that wait as one of the
+        processes idled out, cannot start (the user's limit of processes reached, say):
+        loky never starts it again, and the tasks would wait for ever. The executor
+        holds it in a private attribute only: ``None`` before the first task is sent
+        and once the executor is shut down; a thread made but not started yet cannot be
+        joined: a submit is starting it, or its start was refused, and then the submit's
+        failure ends the executor (``_send``).
+        """
+        thread = getattr(executor, "_executor_manager_thread", None)
+
+        if thread is None:
+            return False
+
+        try:
+            thread.join(0)
+        except RuntimeError:
+            return False
+
+        return not thread.is_alive()
+
+    def _end_if_manager_ended(self) -> None:
+        """End the executor of the moment once its manager thread has ended
+        (``_manager_ended``), as ``close`` would: its processes are killed with what
+        they run, and the tasks in it fail, saying why (``_shut_down``). The next render
+        makes a new one.
+        """
+        with self._lock:
+            executor = self._executor
+
+            if executor is None or not self._manager_ended(executor):
+                return
+
+            self._executor = None
+
+        self._shut_down(executor, kill=True)
+
+    def _end_if_folder_gone(self) -> None:
+        """End the executor of the moment once its processes' temporary folder is gone:
+        it goes with this process's own (``session_root``) when that is removed while
+        the dashboard serves, as a cleaner of /tmp removes folders left unused for days.
+        A process keeps the ``TMPDIR`` it started with, and loky starts the executor's
+        later processes with the same one: a process that made a temporary file before
+        the folder went fails at its next ("No such file or directory"), and the others
+        make theirs elsewhere (in /tmp, say). The executor is ended as one whose manager
+        thread died (``_end_if_manager_ended``): its processes are killed with what they
+        run, whose files went with the folder. The next render makes a new one, in a new
+        folder. Each render sent costs one ``stat`` here.
+        """
+        with self._lock:
+            executor = self._executor
+
+            if executor is None or os.path.isdir(self._folder):
+                return
+
+            self._executor = None
+
+        self._shut_down(executor, kill=True)
+
+    def _send(self, executor, sent: tuple):
+        """``executor.submit(*sent)``. A submit that raises anything but a broken or
+        shut-down pool (a process that could not start, or loky's manager thread) is
+        marked on the pool before the error goes on: loky queued the task before it
+        started its processes and its manager thread. An executor whose manager thread
+        does not run then (its first processes did not all start, so none was made; or
+        the start of the one made was refused, and loky never starts another) would
+        never hand the task to a process, nor end its processes: it is taken away and
+        ended at once, its processes killed and its task failed (``_shut_down``), and
+        the next render makes a new one. Otherwise the task stays in the queue, for the
+        processes left or those that a later submit starts. While loky starts
+        processes, it may hand the task to one left already. The caller takes back the
+        task's token, so that it ends without drawing when a process takes it, or, when
+        one took it first, raises the failure without waiting for it and leaves the stop
+        set, so that it starts no ChimeraX again (``run``). With no process left, none
+        takes it, and loky would wait for it for ever as the pool is shut down:
+        ``close`` kills the processes then, and ``stop`` when none is left.
         """
         from joblib.externals.loky import BrokenProcessPool
         from joblib.externals.loky.process_executor import ShutdownExecutorError
 
+        try:
+            return executor.submit(*sent)
+        except (BrokenProcessPool, ShutdownExecutorError):
+            raise
+        except BaseException:
+            # Under loky's submit lock too: no other drawing's submit starts the
+            # executor's processes and manager thread meanwhile, and one that comes
+            # after finds it shut down, and goes to a new executor (``_submit``).
+            with self._lock, executor._shutdown_lock:
+                self._submit_failed = True
+                thread = getattr(executor, "_executor_manager_thread", None)
+                ended = self._executor is executor and (
+                    thread is None or thread.ident is None
+                )
+
+                if ended:
+                    executor._flags.shutdown = True
+                    self._executor = None
+
+            if ended:
+                self._shut_down(executor, kill=True)
+
+            raise
+
+    def _submit(self, task, args: tuple, stop: _StopFile, token: _TaskToken):
+        """``task(*args)`` sent to the pool, through ``_render_outcome`` with ``stop``
+        and ``token``: a new executor takes it when the one of the moment is broken, or
+        was stopped meanwhile (``_send``). Its future, and the executor that took it.
+        """
+        from joblib.externals.loky import BrokenProcessPool
+        from joblib.externals.loky.process_executor import ShutdownExecutorError
+
+        sent = (_render_outcome, task, args, stop, token)
         executor = self._current()
         try:
-            future = executor.submit(_render_outcome, task, args, stop)
+            future = self._send(executor, sent)
         except (BrokenProcessPool, ShutdownExecutorError):
             self._forget(executor)
-            future = self._current().submit(_render_outcome, task, args, stop)
+            executor = self._current()
+            future = self._send(executor, sent)
 
         with self._counting:
             self._under_way += 1
@@ -1979,7 +2356,26 @@ class _RenderPool:
         future.add_done_callback(self._done)
         self._close_at_exit()
 
-        return future
+        return future, executor
+
+    @staticmethod
+    def _ended(executor) -> bool:
+        """Whether the processes of ``executor``, which broke, have all ended, within
+        ``RENDER_POOL_END_S``. As an executor breaks, loky's manager thread fails the
+        tasks in it at once, then kills its processes one after the other, each with
+        what it started, and ends: until then, a process may still draw a task that
+        began there, into the files that the task sent again draws into. There is none
+        to wait for when the thread never ran (it handed out no task), or when the
+        executor was shut down once it had ended.
+        """
+        thread = getattr(executor, "_executor_manager_thread", None)
+
+        if thread is None or thread.ident is None:
+            return True
+
+        thread.join(RENDER_POOL_END_S)
+
+        return not thread.is_alive()
 
     def _done(self, _future) -> None:
         with self._counting:
@@ -2006,55 +2402,114 @@ class _RenderPool:
         except RuntimeError:  # this process is exiting already
             pass
 
+    @staticmethod
+    def _take_back(running: dict) -> None:
+        """Leave in ``running`` only the tasks under way: of those that have not begun,
+        loky cancels what it has not queued for its processes yet, and the token of each
+        is taken back, so that it ends at once whenever a process takes it.
+        """
+        for future, (*_, token) in list(running.items()):
+            cancelled = future.cancel()
+
+            if token.take() or cancelled:
+                del running[future]
+
     def run(self, func, arg_tuples: Sequence[tuple], *, n_jobs: int) -> list:
         """``func(*args)`` for each of ``arg_tuples`` in the pool's processes, at most
         ``n_jobs`` of them at once, each as a task that takes on the server's ChimeraX
-        environment of this moment (``_carrying_chimerax_environ``); their values, in
-        order. Once one has failed, none of them begins: no more are sent, and those
-        sent that wait for a process end at once when one takes them, as the failure is
-        marked for them (``_StopFile``) before its process takes another task. The
-        first failure is raised once all that were sent have ended: the files of those
-        under way are in folders that the caller removes then. Other requests' renders,
-        in the same processes, go on. A task in the pool when one of its processes ended
-        is sent once more, to a new pool.
+        environment and virtual display as the drawing began, with what the server
+        knows of that ChimeraX's ``--offscreen`` as the task is sent (what an earlier
+        task found among it) (``_carrying_chimerax_environ``, ``_display_for_renders``);
+        their values, in order. Once one has failed, none of them begins: no more are
+        sent, those sent that have not begun are taken back (``_TaskToken``), and the
+        failure is marked (``_StopFile``) before its process takes another task. The
+        first failure is raised once the tasks under way have ended: their files are in
+        folders that the caller removes then. A task whose submit failed once a process
+        had taken it (``_send``) is not waited for, as it has no future: the failure is
+        raised without it, and the mark stays, so that the task starts no ChimeraX
+        again (on the virtual display, after ``--offscreen``) into folders the caller
+        has removed. Those taken back end at once whenever a process takes them, behind
+        other requests' renders, which go on in the same processes. A task in the pool
+        when one of its processes ended is sent once more, to a new pool; one that had
+        begun there only once that pool's processes have ended (``_ended``), else it
+        fails: it may still draw there, into the files of the task sent again. That is
+        waited for once for each pool, by a drawing that has failed too: its tasks
+        under way there end before its failure is raised. While none ends, the pool is
+        looked at every ``RENDER_POOL_CHECK_S``: one whose manager thread died is
+        ended, and the tasks in it fail, saying why (``_end_if_manager_ended``).
         """
         from joblib.externals.loky import FIRST_COMPLETED, wait
 
-        task = _carrying_chimerax_environ(func)
-        name = f"cryodrgn_render_failed_{next(self._calls)}"
-        stop = _StopFile(os.path.join(session_root(), name))
+        environ = _chimerax_environ(_display_for_renders())
+        call = next(self._calls)
+        stop = _StopFile(os.path.join(session_root(), f"cryodrgn_render_failed_{call}"))
+        tokens = (
+            _TaskToken(os.path.join(session_root(), f"cryodrgn_render_{call}_task_{n}"))
+            for n in itertools.count()
+        )
         queued = [(i, tuple(args), False) for i, args in enumerate(arg_tuples)]
         values: list = [None] * len(queued)
         running: dict = {}
+        ended: dict = {}  # whether a pool that broke under a begun task has ended
         failure = None
+        keep_stop = False  # set for a task under way that is not waited for
         try:
             while running or (queued and failure is None):
                 while queued and failure is None and len(running) < max(1, n_jobs):
                     i, args, again = queued.pop(0)
+                    token = next(tokens)
+                    task = _carrying_chimerax_environ(func, environ)
+                    given = False
                     try:
-                        running[self._submit(task, args, stop)] = (i, args, again)
+                        token.give()
+                        given = True
+                        future, executor = self._submit(task, args, stop, token)
                     except Exception as err:  # stopping, or no process can start
                         failure = ("error", f"Could not draw: {err}")
                         stop.set()
 
-                done, _ = wait(tuple(running), return_when=FIRST_COMPLETED)
+                        if given and not token.take():
+                            # A process took the task as loky started others: it is
+                            # under way, with no future to wait for (``_send``).
+                            keep_stop = True
+                    else:
+                        running[future] = (i, args, again, executor, token)
+
+                if failure is not None:
+                    self._take_back(running)
+
+                done, _ = wait(
+                    tuple(running),
+                    timeout=RENDER_POOL_CHECK_S,
+                    return_when=FIRST_COMPLETED,
+                )
+
+                if running and not done:
+                    self._end_if_manager_ended()
+
                 for future in done:
-                    i, args, again = running.pop(future)
+                    i, args, again, executor, token = running.pop(future)
+                    began = not token.take()  # one that never began left its token
                     ok, value = _outcome_of(future)
+                    broke = not ok and value[0] == "broken" and not again
+
+                    # Once for each pool, whether or not the drawing has failed.
+                    if broke and began and executor not in ended:
+                        ended[executor] = self._ended(executor)
 
                     if ok:
                         values[i] = value
-                    elif value[0] == "broken" and not again:
+                    elif broke and (not began or ended[executor]):
                         queued.insert(0, (i, args, True))
                     elif failure is None or failure[0] == "skipped":
                         # The failure's own words, rather than a skipped task's.
                         failure = value
                         stop.set()
         finally:
-            for future in running:  # interrupted: what has not started does not
-                future.cancel()
+            self._take_back(running)  # interrupted: what has not begun does not
 
-            stop.clear()
+            if not keep_stop:
+                stop.clear()
 
         if failure is not None:
             kind, message = failure
@@ -2071,32 +2526,89 @@ class _RenderPool:
 
         return sorted(processes.copy())
 
+    @staticmethod
+    def _shut_down(executor, *, kill: bool) -> None:
+        """Shut ``executor`` down: its processes killed with what they run when
+        ``kill``, else let go once the tasks in it are done. loky's manager thread does
+        that and answers each task; what it leaves as it ends, nothing ever will. That
+        is the processes started for a submit that failed before a manager ran (they
+        ran no task, and would wait for one for ``RENDER_POOL_IDLE_S`` and hold this
+        process's exit, which waits for them), and the processes and tasks of an
+        executor whose manager died (``_manager_ended``) or never started (``_send``).
+        Those processes are killed here with what they started, before those tasks
+        fail, saying why: a request answered then has nothing of its own still drawing.
+        A manager thread whose start was refused is not waited for: it cannot be joined.
+        One that runs, told to kill, fails the executor's tasks, then looks up those it
+        had not handed out yet, which it no longer finds, and dies on the first
+        (``KeyError``, with a traceback in the terminal): they are taken from it before.
+        It would die too on a task taken back before it handed it out (``_take_back``),
+        which it cannot fail (``InvalidStateError``): such a task is taken out of the
+        executor with its id.
+        """
+        from joblib.externals.loky.backend.utils import kill_process_tree
+        from joblib.externals.loky.process_executor import ShutdownExecutorError
+
+        if kill:
+            items = executor._pending_work_items
+            with contextlib.suppress(queue.Empty):
+                while True:
+                    work_id = executor._work_ids.get_nowait()
+                    item = items.get(work_id)
+
+                    # Taken back (``_take_back``): loky's thread, told to kill, would
+                    # try to fail it, and die on it.
+                    if item is not None and item.future.cancelled():
+                        items.pop(work_id, None)
+
+        thread = getattr(executor, "_executor_manager_thread", None)
+        joinable = thread is None or thread.ident is not None
+        executor.shutdown(wait=joinable, kill_workers=kill)
+
+        processes, tasks = executor._processes, executor._pending_work_items
+        try:
+            while processes:
+                _, process = processes.popitem()
+
+                if process.is_alive():  # else it ended: its pid may be another's now
+                    kill_process_tree(process)
+
+                process.join()
+        finally:
+            while tasks:
+                _, task = tasks.popitem()
+                with contextlib.suppress(InvalidStateError):  # cancelled
+                    task.future.set_exception(ShutdownExecutorError(_NO_MANAGER))
+
     def stop(self) -> None:
-        """Let the render processes go once the renders under way are done; each ends
-        its virtual display as it exits. The next render starts new ones, which take on
-        the environment of that moment.
+        """Let the render processes go once the renders under way are done. The next
+        render starts new ones, which take on the environment of that moment. After a
+        failed submit, with no process left to take its task, the pool is shut down
+        without waiting for that task (``_send``).
         """
         with self._lock:
             executor, self._executor = self._executor, None
+            failed = self._submit_failed
 
         if executor is not None:
-            executor.shutdown(wait=True)
+            self._shut_down(executor, kill=failed and not executor._processes)
 
     def close(self) -> None:
         """End the render processes and refuse later renders, without waiting for a
-        render under way: while one is, they are killed with what they started (its
-        request fails; each virtual display leaves its socket file, which the next
-        ``-displayfd`` start of the same user takes over), else they are let go.
+        render under way: while one is, or once a submit failed (its task may wait for a
+        process that never starts, ``_send``), they are killed with what they started
+        (a request under way fails), else they are let go. The server's virtual display,
+        which they drew on, ends as the server exits.
         """
         with self._lock:
             executor, self._executor = self._executor, None
             self._closed = True
+            failed = self._submit_failed
 
         with self._counting:
             busy = self._under_way > 0
 
         if executor is not None:
-            executor.shutdown(wait=True, kill_workers=busy)
+            self._shut_down(executor, kill=busy or failed)
 
 
 _RENDER_POOL = _RenderPool()

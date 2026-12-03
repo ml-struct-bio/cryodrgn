@@ -35,6 +35,7 @@ from cryodrgn.dashboard import (
     tempdirs,
 )
 from cryodrgn.dashboard.app import create_app
+from cryodrgn.dashboard.chimerax_animation import RENDER_POOL_SIZE
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.decode_workers import DecodeWorkerError, DecodeWorkers
 from cryodrgn.dashboard.tempdirs import session_root
@@ -43,6 +44,7 @@ from tests.dashboard.stand_ins import (
     HOLD_DECODES,
     MARK_DECODES,
     THREAD_VARIABLES,
+    FakeChimeraX,
     StandInDashboard,
     decode_marks,
     fake_chimerax,
@@ -1195,6 +1197,30 @@ def _started(pid: int):
     return family(os.getpid()).get(pid)
 
 
+# The folders removed while a dashboard serves, and how many of its render processes
+# have drawn before: none, or each of them.
+REMOVED = {"the folder it was started in": 0, "its temporary folder": RENDER_POOL_SIZE}
+
+
+def drawn_by_each_render_process(
+    dashboard: StandInDashboard, fake: FakeChimeraX
+) -> tuple:
+    """A drawing by ``dashboard`` of as many of analyze's volumes as it has render
+    processes, their ChimeraX starts held (``fake``) until all of them are: its status,
+    and how many render processes held one.
+    """
+    ids = [f"pc1:{n}" for n in range(RENDER_POOL_SIZE)]
+    body = {"ids": ids, "chimerax_cpus": RENDER_POOL_SIZE}
+    with fake.holding(starts=RENDER_POOL_SIZE) as held:
+        drawing, out = in_a_thread(dashboard.ask, CATALOG, body)
+        until(lambda: len(held.held()) == RENDER_POOL_SIZE, unless=drawing)
+        drew = len({start["ppid"] for start in held.held()})
+        held.release()
+        drawing.join(120)
+
+    return out.get("value", (None,))[0], drew
+
+
 # ---------------------------------------------------------------------------
 # ``cryodrgn dashboard`` in a process of its own
 # ---------------------------------------------------------------------------
@@ -1297,19 +1323,19 @@ class TestTheDashboardProcess:
             "eval_vol's warnings": 2,
         }
 
-    @pytest.mark.parametrize(
-        "removed", ["the folder it was started in", "its temporary folder"]
-    )
+    @pytest.mark.parametrize("removed", REMOVED)
     def test_it_still_decodes_and_draws_once_this_folder_is_removed(
         self, dashboard_workdir, tmp_path, removed
     ):
         """The folder it was started in is removed once the dashboard answers: its
         decode worker and its render processes start after it is gone. Its temporary
-        folder is removed after a decode, as a cleaner of /tmp removes folders left
-        unused for days: its decode worker started before, and goes on. Either way,
-        analyze's text files (the points of its volumes, the k-means centres) are read
-        after the folder is gone, and the decodes follow the options analyze made its
-        volumes with, not analyze's defaults.
+        folder is removed after a decode and a drawing of which each render process drew
+        a volume (their ChimeraX starts held until all are), as a cleaner of /tmp
+        removes folders left unused for days: its decode worker started before, and goes
+        on, and each of its render processes made temporary files in that folder. Either
+        way, analyze's text files (the points of its volumes, the k-means centres) are
+        read after the folder is gone, and the decodes follow the options analyze made
+        its volumes with, not analyze's defaults.
         """
         run = run_with_landscape(dashboard_workdir, str(tmp_path / "run"))
         folder = tmp_path / "started here"
@@ -1317,16 +1343,19 @@ class TestTheDashboardProcess:
         tmp = tmp_path / "tmp"
         tmp.mkdir()
         zdim = int(load_experiment(run).z.shape[1])
-        with fake_chimerax(zdim), StandInDashboard(
+        with fake_chimerax(zdim) as fake, StandInDashboard(
             run, gpus=1, tmp_dir=str(tmp), options=["-v"], cwd=str(folder)
         ) as dashboard:
             dashboard.answering()
             replies = {}
+            drew = 0
 
             if removed == "the folder it was started in":
                 gone = [folder]
             else:
                 replies["a decode before"] = dashboard.ask(*REQUESTS["one particle"])[0]
+                drawing, drew = drawn_by_each_render_process(dashboard, fake)
+                replies["a drawing before"] = drawing
                 gone = list(tmp.glob("cryodrgn_dashboard_*"))
 
             for path in gone:
@@ -1339,11 +1368,13 @@ class TestTheDashboardProcess:
 
         assert {
             "folders removed": len(gone),
+            "render processes that drew before": drew,
             "replies": replies,
             "decodes follow analyze's volumes": "follow analyze's" in said,
             "decodes follow analyze's defaults": "has no volume of analyze's" in said,
         } == {
             "folders removed": 1,
+            "render processes that drew before": REMOVED[removed],
             "replies": dict.fromkeys(replies, 200),
             "decodes follow analyze's volumes": True,
             "decodes follow analyze's defaults": False,

@@ -43,6 +43,7 @@ from tests.dashboard.stand_ins import (
     MARK_DECODES,
     THREAD_VARIABLES,
     FakeChimeraX,
+    StandInDashboard,
     catalog_identity,
     decode_marks,
     fails_while,
@@ -1885,6 +1886,23 @@ class TestLandscapeAnimationRequests:
         assert stand_ins.chimerax.launches() == []
 
 
+# Two volumes drawn at once, on two CPUs: where, the request, and how a test sees that
+# one of them has failed (the request's stop is set by then), from ChimeraX's slots in
+# the server's process (``ChimeraxSlots``).
+TWO_AT_ONCE = {
+    "in the render processes": (
+        CATALOG,
+        {"ids": ["kmeans:0", "kmeans:1"]},
+        lambda _slots: chimerax_animation._RENDER_POOL._under_way == 1,
+    ),
+    "in the server's threads": (
+        TRAJECTORY,
+        dict(REQUESTS["path"][1], anchor_indices=PATH_ROWS[:2]),
+        lambda slots: slots.failed == 1,
+    ),
+}
+
+
 class TestStartingChimerax:
     """Which program is started, and how: with ``--offscreen`` where that can draw,
     otherwise on a virtual display (Xvfb)."""
@@ -1939,6 +1957,112 @@ class TestStartingChimerax:
         ask(machine.client, CATALOG, ids=["kmeans:0"])
         assert self.starts(machine.other) == [("--offscreen", 70), (":91", 0)]
         assert self.starts(machine.chimerax) == []
+
+    def test_offscreen_found_failing_in_a_render_process_is_not_tried_again(
+        self, machine, tmp_path
+    ):
+        """Two volumes drawn on two CPUs, three times: the render processes that find
+        that ``--offscreen`` cannot draw tell the server, and no later drawing tries it
+        again, also once the render processes were let go and new ones drew. The
+        virtual display is the stand-in's.
+        """
+        machine.env.undo()
+        machine.env.delenv("CRYODRGN_CHIMERAX_XVFB")
+        machine.env.setenv("DISPLAY", ":0")
+        body = dict(ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
+        drawn, started = [], []
+        with stand_in_xvfb(str(tmp_path)):
+            for let_go in (False, False, True):
+                if let_go:
+                    chimerax_animation.stop_render_workers()
+
+                drawn.append(len(images_of(ask(machine.client, CATALOG, **body))))
+                started.append([how for how, _ in self.starts(machine.chimerax)])
+
+        later = [how.count("--offscreen") for how in started[1:]]
+        assert {
+            "drawn": drawn,
+            "the first drawing tried --offscreen": "--offscreen" in started[0],
+            "--offscreen tried by the two after it": later,
+        } == {
+            "drawn": [2, 2, 2],
+            "the first drawing tried --offscreen": True,
+            "--offscreen tried by the two after it": [0, 0],
+        }
+
+    def test_a_drawing_tries_offscreen_only_for_the_volumes_sent_before_it_failed(
+        self, machine
+    ):
+        """Eight volumes on two CPUs, drawn by render processes that know nothing yet:
+        the first two are sent at once, and each tries ``--offscreen``. Once one of them
+        has come back saying that it cannot draw, the six sent after go straight to the
+        virtual display, in whichever of the eight processes they land.
+        """
+        machine.env.setattr(chimerax_animation, "_XVFB_FAILED_UNNEEDED", False)
+        chimerax_animation.stop_render_workers()  # new processes
+        ids = [f"pc2:{n}" for n in range(7)] + ["kmeans:0"]
+        images = images_of(ask(machine.client, CATALOG, ids=ids, chimerax_cpus=2))
+        sent_first = [os.path.join(ANALYZE, "pc2", f"vol_00{n}.mrc") for n in (1, 2)]
+        tried = [
+            next((v for v in sent_first if v in " ".join(c["commands"])), "later")
+            for c in machine.chimerax.launches()
+            if c["offscreen"]
+        ]
+        assert {
+            "images": len(images),
+            "--offscreen tried": bool(tried),
+            "--offscreen tried for a volume sent later": "later" in tried,
+        } == {
+            "images": 8,
+            "--offscreen tried": True,
+            "--offscreen tried for a volume sent later": False,
+        }
+
+    @pytest.mark.parametrize("place", TWO_AT_ONCE)
+    def test_once_its_request_failed_a_render_is_not_started_again_on_the_display(
+        self, machine, tmp_path, monkeypatch: pytest.MonkeyPatch, place
+    ):
+        """Two volumes drawn at once: the first ChimeraX start of one is held, and that
+        of the other hangs and is stopped, which fails the request. Let go, the held
+        start fails for OpenGL, and ChimeraX is not started again on the virtual
+        display. A stand-in Xvfb stands in for the machine's, should a render process
+        start one of its own.
+        """
+        url, body, has_failed = TWO_AT_ONCE[place]
+        slots = ChimeraxSlots(4)
+        monkeypatch.setattr(chimerax_animation, "_CHIMERAX_SLOT_SEM", slots)
+        fake = machine.chimerax
+        answer: dict = {}
+
+        def draw() -> None:
+            with machine.client.application.test_client() as flask_client:
+                answer["reply"] = post(flask_client, url, **body, chimerax_cpus=2)
+
+        processes = "render processes" in place
+        with stand_in_xvfb(str(tmp_path)) if processes else nullcontext():
+            with fake.hanging(cap_s=60.0), fake.holding() as held:
+                request = threading.Thread(target=draw)
+                request.start()
+                read_until(
+                    lambda: (len(hung(machine)), len(held.held())),
+                    lambda seen: seen == (1, 1),
+                    request,
+                    60,
+                )
+                (stopped,) = hung(machine)
+                for pid in [stopped["pid"], *stopped["helpers"]]:
+                    os.kill(pid, signal.SIGKILL)
+
+                read_until(lambda: has_failed(slots), bool, request, 60)
+                self.starts(fake)
+                held.release()
+                request.join(60)
+
+        status, reply = answer["reply"]
+        assert {
+            "reply": (status, reply["error"].startswith("ChimeraX exited with -9.")),
+            "starts once it failed": self.starts(fake),
+        } == {"reply": (500, True), "starts once it failed": [("--offscreen", 70)]}
 
     def test_offscreen_asked_for_by_the_user_is_not_replaced(self, machine):
         """``CRYODRGN_CHIMERAX_XVFB=0`` holds even after a failed ``--offscreen`` start
@@ -2050,83 +2174,240 @@ class TestStartingChimerax:
 
         assert [len(fake.launches()) for fake in named] == [3, 3]
 
+    def test_a_drawing_is_drawn_by_the_executable_named_as_it_began_to_the_end(
+        self, run_folder, tmp_path
+    ):
+        """A dashboard started without ``CHIMERAX_PATH`` is open in two browsers, each
+        of which named a ChimeraX of its own in the header: each request takes on the
+        path of its browser. The first draws four catalog volumes on two CPUs, the
+        first two ChimeraX starts held while the second browser asks for a decode's
+        progress: the four are drawn by the first browser's ChimeraX.
+        """
+        reply: dict = {}
+        with stand_in_gpu(run_folder) as gpu, fake_chimerax(
+            gpu.zdim
+        ), pytest.MonkeyPatch.context() as env:
+            env.delenv("CHIMERAX_PATH")
+            named = []
+            for name in ("first", "second"):
+                os.makedirs(tmp_path / name)
+                path = write_fake_chimerax(str(tmp_path / name), gpu.zdim)
+                named.append(FakeChimeraX(path))
+
+            app = create_app(workdir=run_folder)
+            # Two browsers: each keeps its cookie, and so its session, of its own.
+            first, second = app.test_client(), app.test_client()
+            for browser, fake in zip((first, second), named):
+                ask(browser, "/api/set_chimerax_path", path=fake.path)
+
+            def draw() -> None:
+                ids = ["kmeans:0", "kmeans:1", "kmeans:2", "kmeans:3"]
+                reply["drawing"] = post(first, CATALOG, ids=ids, chimerax_cpus=2)
+
+            with named[0].holding(starts=2) as held:
+                page = threading.Thread(target=draw)
+                page.start()
+                read_until(held.held, lambda h: len(h) == 2, page, 60)
+                asked = second.get("/api/trajectory_volumes_decode_progress?job_id=no")
+                held.release()
+                page.join(60)
+
+        status, drawn = reply["drawing"]
+        assert {
+            "the drawing": (status, len(drawn.get("images") or [])),
+            "the other browser's request": asked.status_code,
+            "volumes drawn by each ChimeraX": [len(f.launches()) for f in named],
+        } == {
+            "the drawing": (200, 4),
+            "the other browser's request": 200,
+            "volumes drawn by each ChimeraX": [4, 0],
+        }
+
+
+# The drawing that the server's virtual display starts for, once the renders need it:
+# two volumes in its render processes, or one in its own thread.
+STARTED_FOR = {
+    "in the render processes": {"ids": ["kmeans:0", "kmeans:1"], "chimerax_cpus": 2},
+    "in the server's thread": {"ids": ["kmeans:0"]},
+}
+
 
 class TestVirtualDisplays:
-    """Without ``--offscreen`` ChimeraX draws in a window on a virtual display: each
-    process that draws starts an Xvfb of its own (here the stand-in of
-    ``stand_in_xvfb``), which chooses a free display itself and ends with that process.
+    """Without ``--offscreen`` ChimeraX draws in a window on a virtual display: the
+    server starts one Xvfb (here the stand-in of ``stand_in_xvfb``) as it draws, or
+    before it sends renders to its render processes, which draw on it too. It takes
+    the first display of the user's own block, far above those that people ask for by
+    number, that no other X server holds, and it ends with the server.
     """
 
     @staticmethod
     def drawing(flask_client) -> list:
-        """Two catalog volumes on two CPUs, in two render processes: the images."""
+        """Two catalog volumes on two CPUs, in two processes: the images."""
         body = dict(ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
 
         return images_of(ask(flask_client, CATALOG, **body))
 
-    def test_render_processes_starting_at_once_each_draw_on_a_display_of_their_own(
+    def test_the_processes_that_draw_share_the_servers_one_display(
         self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):
-        """Their two servers take their displays at the same moment."""
         monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
-        with stand_in_xvfb(str(tmp_path), together=2) as xvfb:
+        with stand_in_xvfb(str(tmp_path)) as xvfb:
             images = self.drawing(client)
             launches = stand_ins.chimerax.launches()
 
         servers = xvfb.ready().values()
-        served = {(f":{s['display']}", s["ppid"]) for s in servers}
-        drawn = [(c["display"], c["ppid"]) for c in launches]
         assert {
             "images": len(images),
-            "displays taken": xvfb.refused(),
-            "chosen by the server": {s["displayfd"] for s in servers},
-            "served by the drawing process's own": [where in served for where in drawn],
-            "processes, displays": (
-                len({p for _, p in drawn}),
-                len({d for d, _ in drawn}),
-            ),
+            "Xvfb started by": [s["ppid"] for s in servers],
+            "drawn on": {c["display"] for c in launches},
+            "processes that drew": len({c["ppid"] for c in launches}),
         } == {
             "images": 2,
-            "displays taken": [],
-            "chosen by the server": {True},
-            "served by the drawing process's own": [True, True],
-            "processes, displays": (2, 2),
+            "Xvfb started by": [os.getpid()],
+            "drawn on": {f":{s['display']}" for s in servers},
+            "processes that drew": 2,
+        }
+
+    def test_someone_elses_xvfb_on_display_0_or_1_starts_while_the_dashboard_draws(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """People on a login node start ``Xvfb :0``, ``Xvfb :1`` and the like by number:
+        theirs start while the dashboard's virtual display runs, which is far above
+        those.
+        """
+        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
+        with stand_in_xvfb(str(tmp_path)) as xvfb:
+            images = images_of(ask(client, CATALOG, ids=["kmeans:0"]))
+            (display,) = {c["display"] for c in stand_ins.chimerax.launches()}
+            theirs = {n: xvfb.start(n) for n in (0, 1)}
+
+        assert {
+            "images": len(images),
+            "the dashboard's display": int(display.lstrip(":")) >= 1000,
+            "Xvfb :0 and :1 of someone else": theirs,
+        } == {
+            "images": 1,
+            "the dashboard's display": True,
+            "Xvfb :0 and :1 of someone else": {0: "ready", 1: "ready"},
+        }
+
+    def test_a_display_that_another_server_holds_is_passed_over(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Another dashboard of the user's, or a server of someone whose block is the
+        same, holds the first display of the block: the dashboard takes the next.
+        """
+        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
+        first = chimerax_animation.xvfb_displays()[0]
+        with stand_in_xvfb(str(tmp_path)) as xvfb:
+            theirs = xvfb.start(first)
+            images = images_of(ask(client, CATALOG, ids=["kmeans:0"]))
+            launches = stand_ins.chimerax.launches()
+
+        assert {
+            "theirs": theirs,
+            "images": len(images),
+            "drawn on": [c["display"] for c in launches],
+            "displays refused": xvfb.refused(),
+        } == {
+            "theirs": "ready",
+            "images": 1,
+            "drawn on": [f":{first + 1}"],
+            "displays refused": [first],
         }
 
     @pytest.mark.skipif(not sys.platform.startswith("linux"), reason=LINUX_ONLY)
-    def test_a_killed_render_process_takes_its_virtual_display_with_it(
+    def test_a_killed_render_process_leaves_the_display_to_the_others(
         self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):
-        """The kernel tells its server to end (SIGTERM), which then removes its socket.
-        The next drawing starts render processes anew.
+        """The render processes start no Xvfb of their own: one that is killed (and the
+        others, which loky then kills) takes nothing with it that a drawing needs, and
+        leaves no socket. The next drawing starts render processes anew.
         """
         monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
         with stand_in_xvfb(str(tmp_path)) as xvfb:
             self.drawing(client)
-            processes = {c["ppid"] for c in stand_ins.chimerax.launches()}
-            server, process, display = next(
-                (pid, s["ppid"], s["display"])
-                for pid, s in xvfb.ready().items()
-                if s["ppid"] in processes
-            )
-            os.kill(process, signal.SIGKILL)
-            ended = xvfb.ends_within(server, 10.0)
-            socket = os.path.exists(os.path.join(xvfb.root, "sockets", f"X{display}"))
+            before = {c["display"] for c in stand_ins.chimerax.launches()}
+            os.kill(chimerax_animation.render_worker_pids()[0], signal.SIGKILL)
+            stand_ins.chimerax.forget()
             again = self.drawing(client)
+            after = {c["display"] for c in stand_ins.chimerax.launches()}
+            left = xvfb.left()
 
         assert {
-            "its server ended": ended,
-            "by": xvfb.ended().get(server),
-            "its socket left": socket,
             "drawn again": len(again),
+            "displays drawn on, before and after": (len(before), after == before),
+            "servers": len(xvfb.ready()),
+            "left": left,
         } == {
-            "its server ended": True,
-            "by": signal.SIGTERM,
-            "its socket left": False,
             "drawn again": 2,
+            "displays drawn on, before and after": (1, True),
+            "servers": 1,
+            "left": {"locks": [], "sockets": []},
         }
 
-    def test_an_xvfb_that_cannot_choose_a_display_is_named_in_the_reply(
+    def test_a_virtual_display_killed_between_two_drawings_is_started_again(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Someone kills the dashboard's Xvfb (SIGKILL: its socket is left): the next
+        drawing starts another, on the display it left.
+        """
+        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
+        display = chimerax_animation.xvfb_displays()[0]
+        with stand_in_xvfb(str(tmp_path)) as xvfb:
+            first = self.drawing(client)
+            (server,) = xvfb.ready()
+            os.kill(server, signal.SIGKILL)
+            gone = xvfb.ends_within(server, 10.0)
+            stand_ins.chimerax.forget()
+            again = self.drawing(client)
+            drawn = {c["display"] for c in stand_ins.chimerax.launches()}
+            servers = [(s["display"], pid == server) for pid, s in xvfb.ready().items()]
+
+        assert {
+            "drawn": (len(first), len(again)),
+            "gone": gone,
+            "servers (display, the killed one)": servers,
+            "drawn on": drawn,
+        } == {
+            "drawn": (2, 2),
+            "gone": True,
+            "servers (display, the killed one)": [(display, True), (display, False)],
+            "drawn on": {f":{display}"},
+        }
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason=LINUX_ONLY)
+    def test_a_dashboard_killed_with_sigkill_takes_its_virtual_display_with_it(
+        self, run_folder, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The kernel tells its Xvfb to end (SIGTERM) as the dashboard dies, and Xvfb
+        removes its socket.
+        """
+        monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        with stand_in_xvfb(str(tmp_path)) as xvfb:
+            with StandInDashboard(run_folder, gpus=1, tmp_dir=str(tmp)) as dashboard:
+                dashboard.answering()
+                status, _ = dashboard.ask(CATALOG, {"ids": ["kmeans:0"]})
+                (server,) = xvfb.ready()
+                dashboard.process.kill()
+                ended = xvfb.ends_within(server, 10.0)
+                left = xvfb.left()
+
+        assert {
+            "drawn": status,
+            "its server ended": ended,
+            "by": xvfb.ended().get(server),
+            "left": left,
+        } == {
+            "drawn": 200,
+            "its server ended": True,
+            "by": signal.SIGTERM,
+            "left": {"locks": [], "sockets": []},
+        }
+
+    def test_an_xvfb_without_displayfd_is_named_in_the_reply(
         self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):
         """An Xvfb older than X.Org 1.13 (2012): the page asks for ChimeraX (HTTP 503),
@@ -2137,12 +2418,100 @@ class TestVirtualDisplays:
         with stand_in_xvfb(str(tmp_path), displayfd=False) as xvfb:
             status, reply = post(client, CATALOG, ids=["kmeans:0"])
 
-        named = "cannot choose a display of its own (-displayfd, an option of X.Org's"
+        named = "cannot say when it is ready (-displayfd, an option of X.Org's"
         assert (status, reply.get("need_chimerax")) == (503, True)
         assert named in reply["error"] and "install a newer Xvfb" in reply["error"]
         assert "CRYODRGN_CHIMERAX_XVFB=0" in reply["error"]
         assert "DISPLAY" not in reply["error"]
         assert (stand_ins.chimerax.launches(), xvfb.ready()) == ([], {})
+
+    def test_an_xvfb_that_cannot_start_where_offscreen_draws_is_tried_once(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """On a machine with a display, where ``--offscreen`` draws, the renders do not
+        need the server's virtual display yet: one that cannot start (an Xvfb older than
+        X.Org 1.13 here) fails no drawing, and is not tried again for each drawing.
+        """
+        monkeypatch.delenv("CRYODRGN_CHIMERAX_XVFB")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setattr(chimerax_animation, "_XVFB_FAILED_UNNEEDED", False)
+        start = chimerax_animation._start_xvfb
+        tried = []
+
+        def counted(xvfb_bin: str):
+            tried.append(xvfb_bin)
+
+            return start(xvfb_bin)
+
+        monkeypatch.setattr(chimerax_animation, "_start_xvfb", counted)
+        with stand_in_xvfb(str(tmp_path), displayfd=False):
+            drawn = [len(self.drawing(client)) for _ in range(2)]
+            launches = stand_ins.chimerax.launches()
+
+        assert {
+            "drawn": drawn,
+            "with --offscreen": [c["offscreen"] for c in launches],
+            "Xvfb tried": len(tried),
+        } == {"drawn": [2, 2], "with --offscreen": [True] * 4, "Xvfb tried": 1}
+
+    @pytest.mark.parametrize("started_for", STARTED_FOR)
+    def test_the_servers_display_serves_every_drawing_once_it_starts_after_failing(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch, started_for
+    ):
+        """On a machine with a display, where ``--offscreen`` draws, the server's
+        virtual display fails to start once (it was not ready in time, say), and the
+        drawing goes on without it. Then ``--offscreen`` is found failing, and the
+        virtual display starts for the next drawing. Another ChimeraX is named in the
+        header, whose ``--offscreen`` fails too: its renders draw on that display, and
+        no render process starts one of its own.
+        """
+        monkeypatch.delenv("CRYODRGN_CHIMERAX_XVFB")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setenv(chimerax_animation._OFFSCREEN_UNAVAILABLE_ENV, "")
+        monkeypatch.setattr(chimerax_animation, "_OFFSCREEN_UNAVAILABLE", set())
+        monkeypatch.setattr(chimerax_animation, "_XVFB_FAILED_UNNEEDED", False)
+        start = chimerax_animation._start_xvfb
+        tried = []
+
+        def failing_once(xvfb_bin: str):
+            tried.append(xvfb_bin)
+
+            if len(tried) == 1:
+                raise chimerax_animation.ChimeraxUnavailableError(
+                    "Could not start Xvfb for ChimeraX rendering: it was not ready "
+                    "within 10 s"
+                )
+
+            return start(xvfb_bin)
+
+        monkeypatch.setattr(chimerax_animation, "_start_xvfb", failing_once)
+        os.makedirs(tmp_path / "other")
+        zdim = stand_ins.gpu.zdim
+        other = FakeChimeraX(write_fake_chimerax(str(tmp_path / "other"), zdim))
+        other.set(opengl=False)
+        with stand_in_xvfb(str(tmp_path)) as xvfb:
+            drawn = [len(self.drawing(client))]
+            chimerax_animation._remember_offscreen_unavailable(stand_ins.chimerax.path)
+            stand_ins.chimerax.forget()
+            body = STARTED_FOR[started_for]
+            drawn.append(len(images_of(ask(client, CATALOG, **body))))
+            on = [{c["display"] for c in stand_ins.chimerax.launches()}]
+            monkeypatch.setenv("CHIMERAX_PATH", other.path)
+            drawn.append(len(self.drawing(client)))
+            on.append({c["display"] for c in other.launches() if not c["offscreen"]})
+            servers = [(s["ppid"], s["display"]) for s in xvfb.ready().values()]
+
+        display = chimerax_animation.xvfb_displays()[0]
+        assert {
+            "drawn": drawn,
+            "virtual displays (started by, display)": servers,
+            "drawn on once it started, and by the other ChimeraX": on,
+        } == {
+            "drawn": [2, len(body["ids"]), 2],
+            "virtual displays (started by, display)": [(os.getpid(), display)],
+            "drawn on once it started, and by the other ChimeraX": [{f":{display}"}]
+            * 2,
+        }
 
 
 def animations_with_a_bad_file(mode: str):
@@ -2239,10 +2608,11 @@ def hung(stand_ins) -> list:
 
 class ChimeraxSlots:
     """ChimeraX's slots in the server's process (``_CHIMERAX_SLOT_SEM``), as many as
-    ``slots``, which count the renders that wait for one. A render that took its slot
-    at once and fails in it hands the slot to one that waits, and goes on only once
-    that one has left the slot again: whether that one starts ChimeraX depends only on
-    what the failing render did before it gave the slot back.
+    ``slots``, which count the renders that wait for one (``waiting``) and those that
+    left theirs failing (``failed``: by then the request's ``stop`` is set). A render
+    that took its slot at once and fails in it hands the slot to one that waits, and
+    goes on only once that one has left the slot again: whether that one starts
+    ChimeraX depends only on what the failing render did before it gave the slot back.
     """
 
     def __init__(self, slots: int) -> None:
@@ -2251,6 +2621,7 @@ class ChimeraxSlots:
         self._waited = threading.local()
         self._left_after_waiting = 0
         self.waiting = 0
+        self.failed = 0
 
     def __enter__(self) -> None:
         with self._lock:
@@ -2266,6 +2637,7 @@ class ChimeraxSlots:
 
     def __exit__(self, failed, *exc) -> None:
         with self._lock:
+            self.failed += failed is not None
             hands_over = failed is not None and not self._waited.value
             hands_over = hands_over and self.waiting > 0
             seen = self._left_after_waiting
@@ -2706,6 +3078,685 @@ from cryodrgn.dashboard.app import run_server
 run_server(sys.argv[1], port=0, access_token=sys.argv[2])
 """
 
+# A dashboard of a few lines, in a process of its own, whose next drawing cannot start a
+# render process (the user's limit of processes reached, say), or loky's manager thread,
+# which hands them their renders (the limit counts threads too), in the case its first
+# argument names (``REFUSED_WHILE``). It draws once more, the limit still reached, then
+# it is stopped as ``cryodrgn dashboard`` stops (``close_render_workers``), or it ends
+# without that, as a program that serves ``create_app`` itself may. It prints the
+# drawing's error, the next drawing's values or error (none when it is not answered
+# within 20 s), what became of another page's render under way (two minutes long), and
+# the render processes started. Render processes that idled out are refused only once
+# loky's manager thread has dealt with their ends: it starts processes again for tasks
+# that came meanwhile. In the pool whose processes are left (or none), that thread then
+# takes up none of the renders sent until the pool is killed, as when the dashboard is
+# stopped before the thread ran.
+REFUSED_START = """
+import json
+import sys
+import threading
+import time
+
+from joblib.externals.loky import process_executor
+from joblib.externals.loky.backend.process import LokyProcess
+
+from cryodrgn.dashboard import chimerax_animation as cx
+
+case = sys.argv[1]
+start = LokyProcess._Popen
+started = []
+allowed = [None]  # how many render processes may start in all: None, any number
+manager = process_executor._ExecutorManagerThread
+handle = manager.process_result_item
+take_up = manager.add_call_item_to_queue
+start_manager = manager.start
+ended = []
+managers_refused = []
+held_back = []
+
+
+def counted(process):
+    if allowed[0] is not None and len(started) >= allowed[0]:
+        raise OSError(11, "Resource temporarily unavailable")  # EAGAIN
+
+    popen = start(process)
+    started.append(popen.pid)
+
+    return popen
+
+
+def handled(self, result_item):
+    handle(self, result_item)
+
+    if isinstance(result_item, int):  # a render process that ended
+        ended.append(result_item)
+
+
+def taken_up_once_killed(self):
+    failed_all = self.executor_flags.kill_workers and not self.pending_work_items
+
+    if held_back and not failed_all:
+        return
+
+    take_up(self)
+
+
+def refused_once(thread):
+    if not managers_refused:
+        managers_refused.append(thread)
+        raise RuntimeError("can't start new thread")
+
+    return start_manager(thread)
+
+
+def until(probe):
+    deadline = time.monotonic() + 60
+    pause = threading.Event()
+    while not probe():
+        if time.monotonic() > deadline:
+            sys.exit("the render processes did not come to the case asked for")
+
+        pause.wait(0.05)
+
+
+def another_page():
+    try:
+        cx.render_in_pool(time.sleep, [(120,)], n_jobs=1)
+        print("under way: drawn", flush=True)
+    except RuntimeError as err:
+        print("under way:", err, flush=True)
+
+
+def draw(name, value):
+    try:
+        said = json.dumps(cx.render_in_pool(abs, [(value,)], n_jobs=1))
+    except RuntimeError as err:
+        said = str(err)
+
+    print(f"{name}: {said}", flush=True)
+
+
+LokyProcess._Popen = staticmethod(counted)
+manager.process_result_item = handled
+manager.add_call_item_to_queue = taken_up_once_killed
+pages = []
+if case == "no render process left":
+    cx.RENDER_POOL_IDLE_S = 1.0
+    cx.render_in_pool(abs, [(-1,)], n_jobs=1)
+    until(lambda: len(ended) == len(started))
+    allowed[0] = len(started)
+    held_back.append(True)
+elif case == "a render under way in the last one":
+    cx.RENDER_POOL_IDLE_S = 1.0
+    pages.append(threading.Thread(target=another_page, daemon=True))
+    pages[0].start()
+    until(lambda: cx._RENDER_POOL._under_way and len(ended) == len(started) - 1)
+    allowed[0] = len(started)
+    held_back.append(True)
+elif case == "a new pool's manager thread":
+    manager.start = refused_once
+else:  # a new pool, three of whose processes start
+    allowed[0] = 3
+
+draw("refused", -2)
+following = threading.Thread(target=draw, args=("next", -3), daemon=True)
+following.start()
+following.join(20)
+print("render processes:", json.dumps(started), flush=True)
+if case != "a new pool's first processes half started, in a program that just ends":
+    cx.close_render_workers()
+
+for page in pages:
+    page.join(60)
+"""
+
+# The error of a drawing whose render process could not start.
+REFUSED = "Could not draw: [Errno 11] Resource temporarily unavailable"
+
+# What ChimeraX says of an image it cannot save with --offscreen, without OpenGL.
+OPENGL_MISSING = "Unable to save images because OpenGL rendering is not available"
+
+# The cases of ``REFUSED_START``, and what becomes of its drawing, of the next one, and
+# of another page's render under way once the dashboard is stopped (none, or it fails at
+# once). A refused process start is refused again; a manager thread's, once only.
+REFUSED_WHILE = {
+    "no render process left": (REFUSED, REFUSED, None),
+    "a render under way in the last one": (
+        REFUSED,
+        REFUSED,
+        "The render did not run (ShutdownExecutorError)",
+    ),
+    "a new pool's first processes half started": (REFUSED, REFUSED, None),
+    "a new pool's first processes half started, in a program that just ends": (
+        REFUSED,
+        REFUSED,
+        None,
+    ),
+    "a new pool's manager thread": (
+        "Could not draw: can't start new thread",
+        "[3]",
+        None,
+    ),
+}
+
+# A dashboard of a few lines, in a process of its own, where two pages draw at once as
+# its render pool starts. The first page's first render process cannot start (the
+# user's limit of processes reached for a moment) once the second page sends its volume,
+# which waits on loky's lock meanwhile: the second then starts the pool's processes and
+# its manager thread, slowly, as on a loaded machine, so that the first page's failure
+# is dealt with while it does (they start once the first page asks for that lock). It
+# prints each page's values or error, and the render processes started.
+TWO_PAGES_AS_THE_POOL_STARTS = """
+import json
+import threading
+import time
+
+from joblib.externals.loky import process_executor
+from joblib.externals.loky.backend.process import LokyProcess
+
+from cryodrgn.dashboard import chimerax_animation as cx
+
+executor = process_executor.ProcessPoolExecutor
+submit, adjust = executor.submit, executor._adjust_process_count
+start = LokyProcess._Popen
+started = []
+refused = []
+second_sends = threading.Event()
+second_starts = threading.Event()
+first_asks = threading.Event()
+
+
+class Asked:
+    # loky's lock of an executor, which tells when the first page asks for it once its
+    # start was refused.
+
+    def __init__(self, lock):
+        self.lock = lock
+
+    def __enter__(self):
+        if threading.current_thread().name == "first" and refused:
+            first_asks.set()
+
+        return self.lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self.lock.__exit__(*exc)
+
+
+def sent(self, *args, **kwargs):
+    if not isinstance(self._shutdown_lock, Asked):
+        self._shutdown_lock = self._flags.shutdown_lock = Asked(self._shutdown_lock)
+
+    if threading.current_thread().name == "second":
+        second_sends.set()
+
+    try:
+        return submit(self, *args, **kwargs)
+    except OSError:
+        second_starts.wait(20)  # the second page has taken loky's lock meanwhile
+        raise
+
+
+def adjusted(self):
+    if threading.current_thread().name == "second" and not second_starts.is_set():
+        second_starts.set()
+        first_asks.wait(20)
+
+    adjust(self)
+
+
+def counted(process):
+    if threading.current_thread().name == "first" and not refused:
+        refused.append(process)
+        second_sends.wait(20)
+        raise OSError(11, "Resource temporarily unavailable")  # EAGAIN
+
+    popen = start(process)
+    started.append(popen.pid)
+
+    return popen
+
+
+def until(probe):
+    deadline = time.monotonic() + 20
+    pause = threading.Event()
+    while not probe() and time.monotonic() < deadline:
+        pause.wait(0.01)
+
+
+def draw(value):
+    try:
+        said = json.dumps(cx.render_in_pool(abs, [(value,)], n_jobs=1))
+    except RuntimeError as err:
+        said = str(err)
+
+    print(f"{threading.current_thread().name}: {said}", flush=True)
+
+
+executor.submit, executor._adjust_process_count = sent, adjusted
+LokyProcess._Popen = staticmethod(counted)
+first = threading.Thread(target=draw, args=(-2,), name="first")
+second = threading.Thread(target=draw, args=(-3,), name="second")
+first.start()
+until(lambda: refused)
+second.start()
+first.join(30)
+second.join(30)
+print("render processes:", json.dumps(started), flush=True)
+cx.close_render_workers()
+"""
+
+# A dashboard of a few lines, in a process of its own, whose first drawing starts three
+# render processes of a new pool, and the fourth cannot start (the user's limit of
+# processes reached for a moment). A second page draws once that pool is shut down: if
+# it is before the first page's failure has taken the pool away, the first page waits
+# for the second page's drawing to go to a new pool. It prints each page's values or
+# error, then, once the dashboard is stopped, the render processes started.
+HALF_STARTED_AS_ANOTHER_PAGE_DRAWS = """
+import json
+import threading
+import time
+
+from joblib.externals.loky import process_executor
+from joblib.externals.loky.backend.process import LokyProcess
+
+from cryodrgn.dashboard import chimerax_animation as cx
+
+pool = cx._RENDER_POOL
+submit = process_executor.ProcessPoolExecutor.submit
+start = LokyProcess._Popen
+started = []
+tried = []  # the pool that the first page sent its volume to
+
+
+class Gate:
+    # The pool's lock. The first page, when it finds its pool shut down as it comes to
+    # take it, takes it only once the second page's drawing went to a new pool.
+
+    def __init__(self, lock):
+        self.lock = lock
+
+    def __enter__(self):
+        if threading.current_thread().name == "first" and shut_down():
+            until(lambda: pool._executor is not tried[0])
+
+        return self.lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self.lock.__exit__(*exc)
+
+
+def shut_down():
+    return bool(tried) and tried[0]._flags.shutdown
+
+
+def sent(self, *args, **kwargs):
+    if threading.current_thread().name == "first":
+        tried.append(self)
+
+    return submit(self, *args, **kwargs)
+
+
+def counted(process):
+    if threading.current_thread().name == "first" and len(started) >= 3:
+        raise OSError(11, "Resource temporarily unavailable")  # EAGAIN
+
+    popen = start(process)
+    started.append(popen.pid)
+
+    return popen
+
+
+def until(probe):
+    deadline = time.monotonic() + 20
+    pause = threading.Event()
+    while not probe() and time.monotonic() < deadline:
+        pause.wait(0.01)
+
+
+def draw(value):
+    try:
+        said = json.dumps(cx.render_in_pool(abs, [(value,)], n_jobs=1))
+    except RuntimeError as err:
+        said = str(err)
+
+    print(f"{threading.current_thread().name}: {said}", flush=True)
+
+
+process_executor.ProcessPoolExecutor.submit = sent
+LokyProcess._Popen = staticmethod(counted)
+pool._lock = Gate(pool._lock)
+first = threading.Thread(target=draw, args=(-2,), name="first")
+second = threading.Thread(target=draw, args=(-3,), name="second")
+first.start()
+until(shut_down)
+second.start()
+first.join(30)
+second.join(30)
+cx.close_render_workers()
+print("render processes:", json.dumps(started), flush=True)
+"""
+
+# A dashboard of a few lines, in a process of its own: four pages draw eight volumes
+# each (half a minute each) on eight CPUs, more than the render processes and loky's
+# queue for them hold (eight drawn and seventeen queued at most): the rest wait for
+# loky's manager thread to put them there. A fifth page's drawing, sent once all of
+# theirs were, is interrupted as it waits: its two volumes, which loky has not queued,
+# are taken back. Then the dashboard is stopped, as ``cryodrgn dashboard`` stops. It
+# prints what the first page is told, and the render processes of the pool.
+TAKEN_BACK_IN_A_FULL_POOL = """
+import json
+import sys
+import threading
+import time
+
+from joblib.externals import loky
+
+from cryodrgn.dashboard import chimerax_animation as cx
+
+pool = cx._RENDER_POOL
+told = {}
+
+
+def draw(name, values, n_jobs):
+    try:
+        told[name] = json.dumps(cx.render_in_pool(time.sleep, values, n_jobs=n_jobs))
+    except BaseException as err:
+        told[name] = str(err) or type(err).__name__
+
+
+def until(probe):
+    deadline = time.monotonic() + 60
+    pause = threading.Event()
+    while not probe():
+        if time.monotonic() > deadline:
+            sys.exit("the pages' volumes were not all sent")
+
+        pause.wait(0.05)
+
+
+pages = [
+    threading.Thread(target=draw, args=(f"page {n}", [(30,)] * 8, 8), daemon=True)
+    for n in range(4)
+]
+for page in pages:
+    page.start()
+
+until(lambda: pool._under_way == 32)
+wait = loky.wait
+
+
+def interrupted(*args, **kwargs):
+    if threading.current_thread().name == "interrupted":
+        raise KeyboardInterrupt
+
+    return wait(*args, **kwargs)
+
+
+loky.wait = interrupted
+fifth = threading.Thread(target=draw, args=("fifth", [(1,), (1,)], 2))
+fifth.name = "interrupted"
+fifth.start()
+fifth.join(10)
+processes = cx.render_worker_pids()
+cx.close_render_workers()
+pages[0].join(20)
+print("first page:", told.get("page 0"), flush=True)
+print("render processes:", json.dumps(processes), flush=True)
+"""
+
+# A dashboard of a few lines, in a process of its own, whose render pool loses loky's
+# manager thread while a drawing's two catalog volumes wait in it: the thread comes to a
+# render process that idled out, is held there until the volumes are sent, then starts
+# another process for them, and that start is refused (the user's limit of processes
+# reached, say). It prints whether the thread ended so, with the pool's render
+# processes of that moment, then each reply as it comes (the page's name, the status,
+# the number of images and the error); each line on its standard input is another
+# page's drawing (its name and its catalog ids). With "at once", its second argument,
+# the drawing left in the pool does not look whether the pool can still answer it
+# (``RENDER_POOL_CHECK_S``): only the next drawing can find the pool without its
+# manager.
+MANAGER_DIES = """
+import json
+import sys
+import threading
+import time
+
+from joblib.externals.loky import process_executor
+from joblib.externals.loky.backend.process import LokyProcess
+
+from cryodrgn.dashboard import chimerax_animation as cx
+from cryodrgn.dashboard.app import create_app
+
+app = create_app(workdir=sys.argv[1])
+manager = process_executor._ExecutorManagerThread
+handle = manager.process_result_item
+start = LokyProcess._Popen
+holding = []  # the manager thread, once it holds a render process's end
+let_go = threading.Event()
+refused = []
+
+
+def held(self, result_item):
+    if isinstance(result_item, int) and not holding and not self.pending_work_items:
+        holding.append(self)  # a render process idled out, nothing to draw
+        let_go.wait(120)
+
+    handle(self, result_item)
+
+
+def refused_in_manager(process):
+    if holding and not refused and isinstance(threading.current_thread(), manager):
+        refused.append(process)
+        raise OSError(11, "Resource temporarily unavailable")  # EAGAIN
+
+    return start(process)
+
+
+def draw(name, ids):
+    with app.test_client() as client:
+        reply = client.post(
+            "/api/volume_viewer/analyze_volumes_chimerax_batch",
+            json={"ids": ids, "chimerax_cpus": 2},
+        )
+
+    said = reply.get_json() or {}
+    told = [name, reply.status_code, len(said.get("images") or []), said.get("error")]
+    print(json.dumps(told), flush=True)
+
+
+def until(probe):
+    deadline = time.monotonic() + 60
+    pause = threading.Event()
+    while not probe():
+        if time.monotonic() > deadline:
+            sys.exit("the render pool did not come to the case asked for")
+
+        pause.wait(0.05)
+
+
+manager.process_result_item = held
+LokyProcess._Popen = staticmethod(refused_in_manager)
+if sys.argv[2] == "at once":
+    cx.RENDER_POOL_CHECK_S = 3600.0
+
+cx.RENDER_POOL_IDLE_S = 1.0
+cx.render_in_pool(abs, [(-1,), (-2,)], n_jobs=2)  # the render processes start
+until(lambda: holding)
+cx.RENDER_POOL_IDLE_S = 300.0  # those of the next pool stay
+first = ("first", ["pc1:0", "pc1:1"])
+threading.Thread(target=draw, args=first, daemon=True).start()
+until(lambda: cx._RENDER_POOL._under_way == 2)
+pids = cx.render_worker_pids()
+let_go.set()
+holding[0].join(60)
+ended = bool(refused) and not holding[0].is_alive()
+print("manager ended:", json.dumps([ended, pids]), flush=True)
+for line in sys.stdin:
+    threading.Thread(target=draw, args=json.loads(line), daemon=True).start()
+"""
+
+# How it prints a reply.
+REPLY_SAYING_WHY = r'^\["\w+", \d+, \d+, (null|".*")\]$'
+
+# When the next drawing comes in ``MANAGER_DIES``: at once, while the drawing left in
+# the pool does not look whether the pool can answer it, or once that drawing has found
+# the pool without its manager and was answered.
+NEXT_DRAWING = ("at once", "once the first is answered")
+
+# What the drawing left in that pool is told.
+NO_MANAGER = (
+    "The render did not run (ShutdownExecutorError): The render processes were ended, "
+    "as the thread that hands them their renders had stopped (the dashboard's terminal "
+    "says why); the next drawing starts new ones."
+)
+
+# A dashboard of a few lines, in a process of its own, that draws two volumes on two
+# CPUs. The first fails once the second has begun; the second waits to be let go, then
+# starts ChimeraX unless the drawing's failure is marked, and fails (the reply removed
+# its folder). Once the drawing has taken the first's failure, another render process
+# dies (killed by the out-of-memory killer, say), and the pool breaks: loky comes to the
+# second's process only once the drawing waits for loky's manager thread to end, or once
+# the second, let go after the reply, has gone on, as on a loaded machine. It prints
+# what the drawing was told, whether the second's process still ran then, and the files
+# that the drawing left in the server's folder once that process has ended.
+BROKEN_AFTER_A_FAILURE = """
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+from joblib.externals.loky import process_executor
+
+from cryodrgn.dashboard import chimerax_animation as cx
+from cryodrgn.dashboard.tempdirs import session_root
+
+marks = sys.argv[1]
+manager = process_executor._ExecutorManagerThread
+kill = process_executor.kill_process_tree
+outcome_of = cx._outcome_of
+failed = threading.Event()  # the drawing has taken the first volume's failure
+waits = threading.Event()  # the drawing waits for loky's manager thread to end
+loky_comes = threading.Event()  # loky may come to the second volume's process
+told = {}
+
+
+def volume(n, marks):
+    import os
+    import threading
+    import time
+
+    from cryodrgn.dashboard import chimerax_animation as cx
+
+    def until(probe):
+        deadline = time.monotonic() + 60
+        pause = threading.Event()
+        while not probe() and time.monotonic() < deadline:
+            pause.wait(0.01)
+
+    began = os.path.join(marks, f"began_{n}")
+    with open(began + ".part", "w") as fh:
+        fh.write(str(os.getpid()))
+
+    os.replace(began + ".part", began)
+
+    if n == 0:
+        until(lambda: os.path.exists(os.path.join(marks, "began_1")))
+        raise ValueError("The first volume's file is not a map.")
+
+    until(lambda: os.path.exists(os.path.join(marks, "go")))
+
+    if cx._TASK_STOP.get().is_set():  # what a ChimeraX start looks at first
+        raise cx.RenderSkipped("Another render of the request failed.")
+
+    raise RuntimeError("ChimeraX found no folder to draw into.")
+
+
+def pid_of(n):
+    with open(os.path.join(marks, f"began_{n}")) as fh:
+        return int(fh.read())
+
+
+def running(pid):
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+
+    return bool(state) and not state.startswith("Z")
+
+
+def left():
+    paths = [os.path.join(root, name) for name in os.listdir(root)]
+
+    return sorted(os.path.basename(path) for path in paths if os.path.isfile(path))
+
+
+def until(probe):
+    deadline = time.monotonic() + 60
+    pause = threading.Event()
+    while not probe() and time.monotonic() < deadline:
+        pause.wait(0.01)
+
+
+def taken(future):
+    ok, value = outcome_of(future)
+
+    if not ok and value[0] == "value":
+        failed.set()
+
+    return ok, value
+
+
+def joined(thread, timeout=None):
+    if timeout:  # not 0, a look whether it ended: the drawing waits for it to end
+        waits.set()
+
+    threading.Thread.join(thread, timeout)
+
+
+def reached_late(process):
+    if process.pid == pid_of(1):
+        until(lambda: waits.is_set() or loky_comes.is_set())
+
+    kill(process)
+
+
+def draw():
+    volumes = [(0, marks), (1, marks)]
+    try:
+        said = cx.render_in_pool(volume, volumes, n_jobs=2)
+    except Exception as err:
+        said = f"{type(err).__name__}: {err}"
+
+    told["ran as it was answered"] = running(pid_of(1))  # before loky comes to it
+    told["reply"] = said
+
+
+manager.join = joined
+process_executor.kill_process_tree = reached_late
+cx._outcome_of = taken
+root = session_root()
+page = threading.Thread(target=draw)
+page.start()
+until(failed.is_set)
+busy = (pid_of(0), pid_of(1))
+idle = [pid for pid in cx.render_worker_pids() if pid not in busy]
+os.kill(idle[0], signal.SIGKILL)  # the pool breaks
+page.join(120)
+open(os.path.join(marks, "go"), "w").close()  # the second volume is let go
+until(lambda: not running(pid_of(1)) or left())  # it ended, or went on and failed
+loky_comes.set()
+until(lambda: not running(pid_of(1)))
+ran = told.get("ran as it was answered")
+print("the drawing:", told.get("reply"), flush=True)
+print("its second volume ran as it was answered:", json.dumps(ran), flush=True)
+print("left in the server's folder:", json.dumps(left()), flush=True)
+cx.close_render_workers()
+"""
+
 
 def code_under_test() -> dict:
     """The environment of a Python process that imports the code under test."""
@@ -2740,6 +3791,24 @@ def next_line(lines: queue.Queue, seconds: float, pattern: str = "") -> str | No
 
         if line is None or re.search(pattern, line):
             return line
+
+
+def lines_until(lines: queue.Queue, seconds: float, pattern: str | None = None) -> list:
+    """The lines that come within ``seconds``, up to the first that matches ``pattern``
+    and with it; without one, all of them to the end.
+    """
+    ends = time.monotonic() + seconds
+    seen: list = []
+    while True:
+        line = next_line(lines, max(0.0, ends - time.monotonic()))
+
+        if line is None:
+            return seen
+
+        seen.append(line)
+
+        if pattern is not None and re.search(pattern, line):
+            return seen
 
 
 def running(pids) -> list:
@@ -2886,6 +3955,557 @@ class TestPagesThatDrawAtOnce:
             "failed": 1,
         }
 
+    def test_a_failed_drawing_is_answered_while_its_volumes_wait_behind_another_pages(
+        self, client, stand_ins
+    ):
+        """The first page keeps seven of the eight render processes busy, its ChimeraX
+        starts hanging. The second draws three catalog volumes on two CPUs: its first,
+        held in the eighth process, is let go once a third page's two volumes wait for a
+        process, so that its third is sent behind them; its second hangs, and is
+        stopped. The second page is answered at once, not once the other pages free a
+        process for its third volume, which starts no ChimeraX then.
+        """
+        pool = chimerax_animation._RENDER_POOL
+        busy = chimerax_animation.RENDER_POOL_SIZE - 1
+        fake = stand_ins.chimerax
+        replies: dict = {}
+        pages: dict = {}
+
+        def draw(name: str, ids: list, cpus: int) -> threading.Thread:
+            def ask_for_them() -> None:
+                with client.application.test_client() as flask_client:
+                    replies[name] = post(
+                        flask_client, CATALOG, ids=ids, chimerax_cpus=cpus
+                    )
+
+            pages[name] = threading.Thread(target=ask_for_them)
+            pages[name].start()
+
+            return pages[name]
+
+        chimerax_animation.stop_render_workers()  # eight new processes, none busy
+        with ExitStack() as starts:
+            starts.enter_context(fake.hanging(busy, cap_s=60.0))
+            first = draw("first", [f"pc2:{n}" for n in range(busy)], busy)
+            read_until(lambda: len(hung(stand_ins)), lambda n: n == busy, first, 60)
+            held = starts.enter_context(fake.holding())
+            second = draw("second", ["pc1:0", "pc1:1", "pc1:2"], 2)
+            read_until(
+                lambda: (len(held.held()), pool._under_way),
+                lambda seen: seen == (1, busy + 2),
+                second,
+                60,
+            )
+            third = draw("third", ["kmeans:0", "kmeans:1"], 2)
+            read_until(lambda: pool._under_way, lambda n: n == busy + 4, third, 60)
+            # For the second page's second volume, then the third page's first.
+            starts.enter_context(fake.hanging(2, cap_s=60.0))
+            held.release()
+            read_until(
+                lambda: (len(hung(stand_ins)), pool._under_way),
+                lambda seen: seen == (busy + 1, busy + 4),
+                second,
+                60,
+            )
+            stopped = hung(stand_ins)[-1]
+            for pid in [stopped["pid"], *stopped["helpers"]]:
+                os.kill(pid, signal.SIGKILL)
+
+            second.join(10)
+            answered = not second.is_alive()
+            # The third page's first volume took the eighth process.
+            read_until(lambda: len(hung(stand_ins)), lambda n: n == busy + 2, third, 60)
+            fake.stop_what_is_left()  # the other pages' starts end
+            for page in pages.values():
+                page.join(60)
+
+        third_volume = os.path.join(ANALYZE, "pc1", "vol_003.mrc")
+        status, reply = replies["second"]
+        assert {
+            "answered at once": answered,
+            "second": (status, reply["error"].startswith("ChimeraX exited with -9.")),
+            "its third volume's starts": [
+                c for c in fake.launches() if third_volume in " ".join(c["commands"])
+            ],
+            "a later drawing": post(
+                client, CATALOG, ids=["kmeans:2", "kmeans:3"], chimerax_cpus=2
+            )[0],
+        } == {
+            "answered at once": True,
+            "second": (500, True),
+            "its third volume's starts": [],
+            "a later drawing": 200,
+        }
+
+    def test_a_drawing_failed_by_a_process_that_could_not_start_draws_nothing_later(
+        self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The first render process to start cannot (the user's limit of processes is
+        reached, say): that drawing fails, saying why. loky queued its first volume
+        before it started its processes, in a pool whose manager thread never started:
+        the volume fails with that pool, and the next drawing gets a new one. Nothing
+        starts ChimeraX for the failed drawing, which would draw for nothing (its folder
+        is gone).
+        """
+        from joblib.externals.loky.backend.process import LokyProcess
+
+        start = LokyProcess._Popen
+        refused: list = []
+
+        def refused_once(process):
+            if not refused:
+                refused.append(process)
+                raise OSError(11, "Resource temporarily unavailable")  # EAGAIN
+
+            return start(process)
+
+        chimerax_animation.stop_render_workers()  # the next drawing starts them
+        monkeypatch.setattr(LokyProcess, "_Popen", staticmethod(refused_once))
+        failed = post(client, CATALOG, ids=["pc1:0", "pc1:1"], chimerax_cpus=2)
+        later = post(client, CATALOG, ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
+        chimerax_animation.stop_render_workers()  # once all that was sent has run
+        pc1 = os.path.join(ANALYZE, "pc1", "")
+        refusal = "Could not draw: [Errno 11] Resource temporarily unavailable"
+        assert {
+            "failed": failed,
+            "later": (later[0], len(images_of(later[1]))),
+            "starts for the failed drawing": [
+                c for c in stand_ins.chimerax.launches() if pc1 in " ".join(c["argv"])
+            ],
+        } == {
+            "failed": (500, {"error": refusal}),
+            "later": (200, 2),
+            "starts for the failed drawing": [],
+        }
+
+    def test_a_drawing_refused_a_process_is_answered_while_its_volume_under_way_runs(
+        self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Two render processes are left (the others idled out) when the next drawing
+        has to start more, and the first start fails (the user's limit of processes
+        reached, say), as loky has handed the drawing's first volume to a process left,
+        whose ``--offscreen`` start runs. The drawing is answered at once, while that
+        start runs. Let go, the start fails for OpenGL, and the volume is not started
+        again on the virtual display, into the drawing's folder, which the reply
+        removed. The drawing leaves none of its volumes' leaves to begin in the server's
+        folder.
+        """
+        from joblib.externals.loky.backend.process import LokyProcess
+
+        from cryodrgn.dashboard.tempdirs import session_root
+
+        fake = stand_ins.chimerax
+        replies: dict = {}
+
+        def draw(name: str, ids: list) -> threading.Thread:
+            def ask_for_them() -> None:
+                with client.application.test_client() as flask_client:
+                    replies[name] = post(
+                        flask_client, CATALOG, ids=ids, chimerax_cpus=2
+                    )
+
+            page = threading.Thread(target=ask_for_them)
+            page.start()
+
+            return page
+
+        # A machine with a display, as in ``TestStartingChimerax``: ChimeraX draws with
+        # --offscreen until the second drawing, else on the virtual display ":91".
+        monkeypatch.delenv("CRYODRGN_CHIMERAX_XVFB")
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.setattr(
+            chimerax_animation, "_ensure_shared_xvfb_display", lambda: ":91"
+        )
+        monkeypatch.setattr(chimerax_animation, "_XVFB_FAILED_UNNEEDED", False)
+        monkeypatch.setattr(chimerax_animation, "RENDER_POOL_IDLE_S", 6.0)
+        chimerax_animation.stop_render_workers()  # processes that idle out after 6 s
+        try:
+            with fake.holding(2) as held:
+                page = draw("first", ["kmeans:0", "kmeans:1"])
+                read_until(lambda: len(held.held()), lambda n: n == 2, page, 60)
+                pids = chimerax_animation.render_worker_pids
+                left = read_until(pids, lambda running: len(running) == 2, page, 60)
+                held.release()
+                page.join(60)
+
+            start = LokyProcess._Popen
+            first_volume = os.path.join(ANALYZE, "pc1", "vol_001.mrc")
+            refused: list = []
+
+            def first_volume_held() -> list:
+                return [
+                    h for h in fake.held() if first_volume in " ".join(h["commands"])
+                ]
+
+            def refused_once_drawing(process):
+                """The first start fails once a process left holds a ChimeraX start of
+                the drawing's first volume (five seconds at most).
+                """
+                if not refused:
+                    refused.append(soon(first_volume_held, 5.0))
+                    raise OSError(11, "Resource temporarily unavailable")  # EAGAIN
+
+                return start(process)
+
+            monkeypatch.setattr(
+                LokyProcess, "_Popen", staticmethod(refused_once_drawing)
+            )
+            fake.set(opengl=False)
+            before = set(os.listdir(session_root()))
+            # A second start would be on the virtual display: it is listed as it starts,
+            # before it fails in the drawing's folder, which the reply removed.
+            with fake.holding(starts=2) as held:
+                page = draw("second", ["pc1:0", "pc1:1"])
+                soon(lambda: refused, 60)
+                page.join(10)  # ten seconds to answer, while the start is held
+                answered_while_it_ran = not page.is_alive()
+                held.release()
+                page.join(60)
+                chimerax_animation.stop_render_workers()  # once that start has ended
+                starts = [
+                    h for h in held.held() if first_volume in " ".join(h["commands"])
+                ]
+        finally:
+            chimerax_animation.stop_render_workers()  # none keeps this environment
+            fake.set(opengl=True)
+
+        files = sorted(set(os.listdir(session_root())) - before)
+        assert {
+            "its first volume held in a process left": [
+                h["ppid"] in left for h in (refused[0] if refused else [])
+            ],
+            "answered while that start ran": answered_while_it_ran,
+            "reply": replies["second"],
+            "starts of its first volume": len(starts),
+            "how that start ended": [
+                (c["offscreen"], c["status"], c["error"])
+                for c in fake.launches()
+                if first_volume in " ".join(c["commands"])
+            ],
+            "leaves to begin left": [name for name in files if "_task_" in name],
+        } == {
+            "its first volume held in a process left": [True],
+            "answered while that start ran": True,
+            "reply": (500, {"error": REFUSED}),
+            "starts of its first volume": 1,
+            "how that start ended": [(True, 70, OPENGL_MISSING)],
+            "leaves to begin left": [],
+        }
+
+    def test_an_interrupted_drawing_leaves_none_of_its_volumes_free_to_begin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Interrupted (Ctrl-C, in a script that draws from its main thread) while the
+        volumes it sent wait for render processes: it takes their leave to begin back,
+        so that none of them draws once a process takes it, and leaves nothing in the
+        server's folder.
+        """
+        from concurrent.futures import Future
+
+        from joblib.externals import loky
+
+        from cryodrgn.dashboard.tempdirs import session_root
+
+        def interrupted(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        def never_begins(*_args) -> tuple:
+            return Future(), None  # no executor
+
+        pool = chimerax_animation._RENDER_POOL
+        monkeypatch.setattr(pool, "_submit", never_begins)
+        monkeypatch.setattr(loky, "wait", interrupted)
+        before = set(os.listdir(session_root()))
+        with pytest.raises(KeyboardInterrupt):
+            chimerax_animation.render_in_pool(abs, [(-1,), (-2,), (-3,)], n_jobs=2)
+
+        assert sorted(set(os.listdir(session_root())) - before) == []
+
+    def test_a_drawing_whose_render_processes_die_twice_leaves_no_file_behind(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A render process dies (killed, or out of memory) while a volume is in the
+        pool, and again once the volume was sent once more: the drawing fails, saying
+        so, and leaves nothing in the server's folder.
+        """
+        from concurrent.futures import Future
+
+        from joblib.externals.loky import BrokenProcessPool
+
+        from cryodrgn.dashboard.tempdirs import session_root
+
+        killed = "A render process was killed."
+
+        def broken(*_args) -> tuple:
+            future: Future = Future()
+            future.set_exception(BrokenProcessPool(killed))
+
+            return future, None  # no executor
+
+        monkeypatch.setattr(chimerax_animation._RENDER_POOL, "_submit", broken)
+        before = set(os.listdir(session_root()))
+        with pytest.raises(RuntimeError) as failed:
+            chimerax_animation.render_in_pool(abs, [(-1,)], n_jobs=1)
+
+        assert {
+            "error": str(failed.value),
+            "files left": sorted(set(os.listdir(session_root())) - before),
+        } == {
+            "error": f"A render process ended while it drew: {killed}",
+            "files left": [],
+        }
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason=LINUX_ONLY)
+    def test_a_render_process_killed_while_it_draws_takes_its_chimerax_with_it(
+        self, client, stand_ins
+    ):
+        """A render process is killed while it draws one of two catalog volumes, both
+        ChimeraX starts held: by the kernel, out of memory, or by loky as the pool
+        breaks, which lists what a process started before it kills the process. That
+        ChimeraX, in a session of its own, ends with the process: it would otherwise
+        draw into the files of the volume sent again. The other start loky kills with
+        its process. The drawing gets its images.
+        """
+        body = dict(ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
+        replies: dict = {}
+
+        def draw() -> None:
+            with client.application.test_client() as flask_client:
+                replies["drawing"] = post(flask_client, CATALOG, **body)
+
+        with stand_ins.chimerax.holding(starts=2) as held:
+            page = threading.Thread(target=draw)
+            page.start()
+            starts = read_until(held.held, lambda h: len(h) == 2, page, 60)
+            os.kill(starts[0]["ppid"], signal.SIGKILL)
+            page.join(60)  # the starts of the volumes sent again are not held
+            left = running([start["pid"] for start in starts])
+
+        status, reply = replies["drawing"]
+        assert {
+            "drawing": (status, reply.get("error"), len(reply.get("images") or [])),
+            "ChimeraX starts left running": left,
+        } == {"drawing": (200, None, 2), "ChimeraX starts left running": []}
+
+    def test_volumes_under_way_in_a_pool_that_broke_are_drawn_again_once_it_ended(
+        self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Another render process dies while two catalog volumes draw, their ChimeraX
+        starts held. loky fails the volumes at once, then kills the pool's processes
+        one after the other, with what they started: here it comes to the two that draw
+        the volumes only once those were started again, or once the drawing waits for
+        it, as on a loaded machine. They are started again only once those processes
+        have ended: two drawings of a volume at once write the same files, and one may
+        read an image as the other writes it ("cannot identify image file").
+        """
+        from joblib.externals.loky import process_executor
+
+        body = dict(ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
+        kill = process_executor.kill_process_tree
+        drawing: set = set()  # the render processes that draw the volumes first
+        started_again: list = []  # as loky came to each of those processes
+        waits = threading.Event()  # the drawing waits for loky's thread to end
+        replies: dict = {}
+
+        def draw() -> None:
+            with client.application.test_client() as flask_client:
+                replies["drawing"] = post(flask_client, CATALOG, **body)
+
+        def reached_late(process) -> None:
+            if process.pid in drawing:
+                soon(lambda: len(held.held()) > 2 or waits.is_set(), 60)
+                started_again.append(len(held.held()) - 2)
+
+            kill(process)
+
+        def joined(timeout=None) -> None:
+            """loky's thread joined: by the drawing, unless only to look whether it
+            ended (no time).
+            """
+            if timeout != 0:
+                waits.set()
+
+            threading.Thread.join(manager, timeout)
+
+        with stand_ins.chimerax.holding(starts=4) as held:
+            page = threading.Thread(target=draw)
+            page.start()
+            first = read_until(held.held, lambda h: len(h) == 2, page, 60)
+            drawing.update(start["ppid"] for start in first)
+            manager = chimerax_animation._RENDER_POOL._executor._executor_manager_thread
+            monkeypatch.setattr(manager, "join", joined)
+            monkeypatch.setattr(process_executor, "kill_process_tree", reached_late)
+            pids = chimerax_animation.render_worker_pids()
+            os.kill([pid for pid in pids if pid not in drawing][0], signal.SIGKILL)
+            read_until(lambda: started_again, lambda came: len(came) == 2, page, 60)
+            held.release()
+            page.join(60)
+
+        status, reply = replies["drawing"]
+        assert {
+            "drawing": (status, reply.get("error"), len(reply.get("images") or [])),
+            "volumes started again before loky came to each process": started_again,
+        } == {
+            "drawing": (200, None, 2),
+            "volumes started again before loky came to each process": [0, 0],
+        }
+
+    def test_a_drawing_waits_once_for_a_pool_that_broke_and_does_not_end(
+        self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Another render process dies while two catalog volumes draw, their ChimeraX
+        starts held, and loky's manager thread does not end (a process it killed hangs
+        in the file system, say). The drawing fails once ``RENDER_POOL_END_S`` has
+        passed, not once that time has passed for each of its volumes.
+        """
+        from joblib.externals.loky import process_executor
+
+        manager = process_executor._ExecutorManagerThread
+        clean_up = manager.join_executor_internals
+        let_go = threading.Event()
+        replies: dict = {}
+
+        def draw() -> None:
+            body = dict(ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
+            with client.application.test_client() as flask_client:
+                replies["drawing"] = post(flask_client, CATALOG, **body)
+
+        def slow_to_end(thread) -> None:
+            if thread.executor_flags.broken is not None:
+                let_go.wait(60)
+
+            clean_up(thread)
+
+        monkeypatch.setattr(chimerax_animation, "RENDER_POOL_END_S", 4.0)
+        monkeypatch.setattr(manager, "join_executor_internals", slow_to_end)
+        try:
+            with stand_ins.chimerax.holding(starts=2) as held:
+                page = threading.Thread(target=draw)
+                page.start()
+                first = read_until(held.held, lambda h: len(h) == 2, page, 60)
+                drawing = {start["ppid"] for start in first}
+                pids = chimerax_animation.render_worker_pids()
+                killed = time.monotonic()
+                os.kill([pid for pid in pids if pid not in drawing][0], signal.SIGKILL)
+                page.join(60)
+                took = time.monotonic() - killed
+        finally:
+            let_go.set()
+            chimerax_animation.stop_render_workers()
+
+        status, reply = replies["drawing"]
+        assert {
+            "drawing": (status, reply["error"].split(":")[0]),
+            "answered within 1.5 times RENDER_POOL_END_S": took < 6.0,
+        } == {
+            "drawing": (500, "A render process ended while it drew"),
+            "answered within 1.5 times RENDER_POOL_END_S": True,
+        }
+
+    def test_a_failed_drawing_is_answered_once_its_volume_in_a_broken_pool_has_ended(
+        self, tmp_path
+    ):
+        """Two volumes draw on two CPUs. The first fails once the second has begun, and
+        the drawing has taken that failure when another render process dies (killed by
+        the out-of-memory killer, say): the pool breaks, and loky comes to the second's
+        process late, as on a loaded machine. The drawing is answered once that process
+        has ended, not while the second can still start ChimeraX into folders that the
+        reply removes, and it leaves no mark of its failure in the server's folder.
+        """
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        marks = tmp_path / "marks"
+        marks.mkdir()
+        env = dict(code_under_test(), TMPDIR=str(tmp))
+        env.pop("CHIMERAX_PATH", None)
+        dashboard = subprocess.Popen(
+            [sys.executable, "-c", BROKEN_AFTER_A_FAILURE, str(marks)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        said = lines_of(dashboard)
+        try:
+            printed = lines_until(said, 180, "^left in the server's folder: ")
+        finally:
+            try:
+                dashboard.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(dashboard.pid, signal.SIGKILL)
+                dashboard.wait()
+
+        told: dict = {}
+        for line in printed:
+            name, _, words = line.partition(": ")
+            told.setdefault(name, words)
+
+        assert {
+            "the drawing": told.get("the drawing"),
+            "its second volume ran as it was answered": told.get(
+                "its second volume ran as it was answered"
+            ),
+            "left in the server's folder": told.get("left in the server's folder"),
+        } == {
+            "the drawing": "ValueError: The first volume's file is not a map.",
+            "its second volume ran as it was answered": "false",
+            "left in the server's folder": "[]",
+        }
+
+    def test_a_failure_coming_back_after_a_broken_pool_still_replaces_a_skipped_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Three volumes have begun when the first fails. The second comes back
+        skipped (it saw that failure), then the third, as its render process ended and
+        broke the pool, then the first, with its own failure, a ValueError. The drawing
+        raises that, which the routes answer with 400, rather than that a render process
+        ended, with 500.
+        """
+        from concurrent.futures import Future
+
+        from joblib.externals import loky
+        from joblib.externals.loky import BrokenProcessPool
+
+        words = "The volume's file is not a map."
+        skipped = ("skipped", "Another render of the request failed.")
+        wait = loky.wait
+        sent: list = []
+
+        class Ended:
+            """A pool that broke, shut down once its processes ended."""
+
+            _executor_manager_thread = None
+
+        pool = Ended()
+
+        def begun(_task, _args, _stop, token) -> tuple:
+            future: Future = Future()
+            future.set_running_or_notify_cancel()  # a render process took it
+            token.take()  # and it began there
+            sent.append(future)
+
+            return future, pool
+
+        coming_back = [
+            lambda: sent[1].set_result((False, skipped, ())),
+            lambda: sent[2].set_exception(BrokenProcessPool("A process was killed.")),
+            lambda: sent[0].set_result((False, ("value", words), ())),
+        ]
+
+        def one_at_a_time(futures, **kwargs) -> tuple:
+            """As the drawing waits, the next of its volumes comes back."""
+            coming_back.pop(0)()
+
+            return wait(futures, **kwargs)
+
+        monkeypatch.setattr(chimerax_animation._RENDER_POOL, "_submit", begun)
+        monkeypatch.setattr(loky, "wait", one_at_a_time)
+        with pytest.raises(ValueError) as failed:
+            chimerax_animation.render_in_pool(abs, [(-1,), (-2,), (-3,)], n_jobs=3)
+
+        assert str(failed.value) == words
+
     def test_two_pages_drawing_on_other_numbers_of_cpus_at_once_are_both_answered(
         self, stand_ins, run_folder, catalog
     ):
@@ -3001,6 +4621,404 @@ class TestPagesThatDrawAtOnce:
             "status": 128 + signal.SIGTERM,
             "left running": [],
             "its temporary folders": [],
+        }
+
+    @pytest.mark.parametrize("case", REFUSED_WHILE)
+    def test_a_dashboard_refused_a_start_in_its_render_pool_answers_and_ends_at_once(
+        self, tmp_path, case
+    ):
+        """Its next drawing cannot start a render process (the user's limit of
+        processes reached, say) when none is left (they idled out), while another
+        page's render runs in the last one, or as a new pool starts its first ones; or,
+        as a new pool starts, loky's manager thread, which hands them their renders (the
+        limit counts threads too). The drawing after it is answered: refused again while
+        the limit holds, drawn by a new pool where the thread's start was refused, once.
+        Stopped right after, or ending without that (a program that serves
+        ``create_app`` itself), the dashboard ends within 20 s, a render under way with
+        it (its page is told), and it leaves nothing running, nothing in its temporary
+        folder and no traceback in its terminal.
+        """
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        env = dict(code_under_test(), TMPDIR=str(tmp))
+        env.pop("CHIMERAX_PATH", None)
+        dashboard = subprocess.Popen(
+            [sys.executable, "-c", REFUSED_START, case],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        said = lines_of(dashboard)
+        try:
+            printed = lines_until(said, 120, "^render processes: ")
+            try:
+                status = dashboard.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                status = None
+        finally:
+            if dashboard.poll() is None:
+                os.killpg(dashboard.pid, signal.SIGKILL)
+                dashboard.wait()
+
+        printed += lines_until(said, 10)
+        told: dict = {}
+        for line in printed:
+            name, _, words = line.partition(": ")
+            told.setdefault(name, words)
+
+        under_way = told.get("under way", "").split(":")[0] or None
+        started = json.loads(told.get("render processes", "[]"))
+        drawing, next_drawing, render_under_way = REFUSED_WHILE[case]
+        assert {
+            "the drawing": told.get("refused"),
+            "the next drawing": told.get("next"),
+            "ended within 20 s, with": status,
+            "the render under way": under_way,
+            "tracebacks": [line for line in printed if "Traceback (most" in line],
+            "left running": running(started),
+            "its temporary folder": os.listdir(tmp),
+        } == {
+            "the drawing": drawing,
+            "the next drawing": next_drawing,
+            "ended within 20 s, with": 0,
+            "the render under way": render_under_way,
+            "tracebacks": [],
+            "left running": [],
+            "its temporary folder": [],
+        }
+
+    def test_a_start_refused_as_the_pool_starts_fails_only_the_page_it_was_for(
+        self, tmp_path
+    ):
+        """Two pages draw at once as the render pool starts. The first page's first
+        render process cannot start (the user's limit of processes reached for a
+        moment), while the second page's volume waits to be sent; the second then
+        starts the pool's processes and its manager thread, as the first page's failure
+        is dealt with. The first page is told why, and the second page's volume is
+        drawn: the pool it started is not ended for the first page's failure. Stopped
+        then, the dashboard ends within 20 s, with no traceback in its terminal, and
+        leaves nothing running.
+        """
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        env = dict(code_under_test(), TMPDIR=str(tmp))
+        env.pop("CHIMERAX_PATH", None)
+        dashboard = subprocess.Popen(
+            [sys.executable, "-c", TWO_PAGES_AS_THE_POOL_STARTS],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        said = lines_of(dashboard)
+        try:
+            printed = lines_until(said, 120, "^render processes: ")
+            try:
+                status = dashboard.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                status = None
+        finally:
+            if dashboard.poll() is None:
+                os.killpg(dashboard.pid, signal.SIGKILL)
+                dashboard.wait()
+
+        printed += lines_until(said, 10)
+        told: dict = {}
+        for line in printed:
+            name, _, words = line.partition(": ")
+            told.setdefault(name, words)
+
+        started = json.loads(told.get("render processes", "[]"))
+        assert {
+            "the first page": told.get("first"),
+            "the second page": told.get("second"),
+            "ended within 20 s, with": status,
+            "tracebacks": [line for line in printed if "Traceback (most" in line],
+            "left running": running(started),
+        } == {
+            "the first page": REFUSED,
+            "the second page": "[3]",
+            "ended within 20 s, with": 0,
+            "tracebacks": [],
+            "left running": [],
+        }
+
+    def test_a_pool_half_started_for_a_refused_page_is_ended_as_another_page_draws(
+        self, tmp_path
+    ):
+        """The first drawing of a new render pool starts three of its processes, and
+        the fourth cannot start (the user's limit of processes reached for a moment). A
+        second page draws as that failure is dealt with: it finds the pool shut down,
+        and goes to a new one. The first page is told why, the second page's volume is
+        drawn, and the three processes are ended: once the dashboard is stopped, none
+        is left running, and it ends within 20 s, with no traceback in its terminal.
+        """
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        env = dict(code_under_test(), TMPDIR=str(tmp))
+        env.pop("CHIMERAX_PATH", None)
+        dashboard = subprocess.Popen(
+            [sys.executable, "-c", HALF_STARTED_AS_ANOTHER_PAGE_DRAWS],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        said = lines_of(dashboard)
+        told: dict = {}
+        try:
+            printed = lines_until(said, 120, "^render processes: ")
+            for line in printed:
+                name, _, words = line.partition(": ")
+                told.setdefault(name, words)
+
+            left = running(json.loads(told.get("render processes", "[]")))
+            try:
+                status = dashboard.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                status = None
+        finally:
+            if dashboard.poll() is None:
+                os.killpg(dashboard.pid, signal.SIGKILL)
+                dashboard.wait()
+
+        printed += lines_until(said, 10)
+        assert {
+            "the first page": told.get("first"),
+            "the second page": told.get("second"),
+            "left running once it was stopped": left,
+            "ended within 20 s, with": status,
+            "tracebacks": [line for line in printed if "Traceback (most" in line],
+        } == {
+            "the first page": REFUSED,
+            "the second page": "[3]",
+            "left running once it was stopped": [],
+            "ended within 20 s, with": 0,
+            "tracebacks": [],
+        }
+
+    def test_a_dashboard_stopped_after_a_drawing_was_taken_back_from_a_full_pool(
+        self, tmp_path
+    ):
+        """Four pages draw eight volumes each on eight CPUs, more than the render
+        processes and loky's queue for them hold; a fifth page's drawing, interrupted,
+        takes back its two volumes, which loky has not queued yet. Stopped then, the
+        dashboard ends within 20 s, with no traceback in its terminal (loky's manager
+        thread does not die on the volumes taken back), the first page is told that its
+        drawing was ended with the render processes, and nothing is left running.
+        """
+        tmp = tmp_path / "tmp"
+        tmp.mkdir()
+        env = dict(code_under_test(), TMPDIR=str(tmp))
+        env.pop("CHIMERAX_PATH", None)
+        dashboard = subprocess.Popen(
+            [sys.executable, "-c", TAKEN_BACK_IN_A_FULL_POOL],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        said = lines_of(dashboard)
+        try:
+            printed = lines_until(said, 120, "^render processes: ")
+            try:
+                status = dashboard.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                status = None
+        finally:
+            if dashboard.poll() is None:
+                os.killpg(dashboard.pid, signal.SIGKILL)
+                dashboard.wait()
+
+        printed += lines_until(said, 10)
+        told: dict = {}
+        for line in printed:
+            name, _, words = line.partition(": ")
+            told.setdefault(name, words)
+
+        started = json.loads(told.get("render processes", "[]"))
+        assert {
+            "the first page": told.get("first page", "").split(" before ")[0],
+            "ended within 20 s, with": status,
+            "tracebacks": [line for line in printed if "Traceback (most" in line],
+            "left running": running(started),
+        } == {
+            "the first page": "The render did not run (ShutdownExecutorError): The "
+            "Executor was shutdown with `kill_workers=True`",
+            "ended within 20 s, with": 0,
+            "tracebacks": [],
+            "left running": [],
+        }
+
+    @pytest.mark.parametrize("next_drawing", NEXT_DRAWING)
+    def test_a_drawing_whose_pool_lost_its_manager_is_answered_and_the_next_draws(
+        self, stand_ins, run_folder, next_drawing
+    ):
+        """loky's manager thread of the render processes dies while a drawing's volumes
+        wait in the pool: a render process idled out, and the start of another for them
+        is refused (the user's limit of processes reached, say). loky never starts the
+        thread again. The drawing is answered all the same, saying why, the pool's
+        processes are ended, and the next drawing draws in a new pool, whether it comes
+        at once or once the first is answered.
+        """
+        later = json.dumps(["later", ["kmeans:0", "kmeans:1"]]) + "\n"
+        dashboard = subprocess.Popen(
+            [sys.executable, "-c", MANAGER_DIES, run_folder, next_drawing],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=code_under_test(),
+            start_new_session=True,
+        )
+        said = lines_of(dashboard)
+        try:
+            line = next_line(said, 120, "^manager ended: ")
+            ended, pids = json.loads(line.partition(": ")[2]) if line else (None, [])
+
+            if next_drawing == "at once":
+                dashboard.stdin.write(later)
+                dashboard.stdin.flush()
+
+            replies = [next_line(said, 30, REPLY_SAYING_WHY)]
+            left = running(pids)
+
+            if next_drawing != "at once":
+                dashboard.stdin.write(later)
+                dashboard.stdin.flush()
+
+            replies.append(next_line(said, 60, REPLY_SAYING_WHY))
+        finally:
+            dashboard.stdin.close()
+            try:
+                dashboard.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(dashboard.pid, signal.SIGKILL)
+                dashboard.wait()
+
+        answered = [json.loads(reply) for reply in replies if reply]
+        assert {
+            "its manager thread ended": ended,
+            "replies": {name: rest for name, *rest in answered},
+            "its render processes left running": left,
+        } == {
+            "its manager thread ended": True,
+            "replies": {"first": [500, 0, NO_MANAGER], "later": [200, 2, None]},
+            "its render processes left running": [],
+        }
+
+    def test_once_the_temporary_folder_is_removed_the_next_drawing_gets_its_images(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The dashboard's temporary folder is removed while it serves, as a cleaner of
+        /tmp removes folders left unused for days, once each render process has drawn a
+        volume of the first drawing (their ChimeraX starts held until all are): they
+        keep their temporary files in that folder. The next drawing gets its images all
+        the same, and the processes that drew before are ended.
+        """
+        from cryodrgn.dashboard import tempdirs
+
+        each = chimerax_animation.RENDER_POOL_SIZE
+        first: dict = {}
+
+        def draw() -> None:
+            body = dict(ids=[f"pc1:{n}" for n in range(each)], chimerax_cpus=each)
+            with client.application.test_client() as flask_client:
+                first["reply"] = post(flask_client, CATALOG, **body)
+
+        # A temporary folder of the test's own, where the render processes start next.
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        monkeypatch.setattr(tempdirs, "_root", None)
+        monkeypatch.setattr(tempdirs, "_root_pid", None)
+        chimerax_animation.stop_render_workers()
+        try:
+            with stand_ins.chimerax.holding(starts=each) as held:
+                page = threading.Thread(target=draw)
+                page.start()
+                read_until(held.held, lambda h: len(h) == each, page, 60)
+                drew = len({start["ppid"] for start in held.held()})
+                held.release()
+                page.join(60)
+
+            pids = chimerax_animation.render_worker_pids()
+            shutil.rmtree(tempdirs.session_root())
+            status, reply = post(
+                client, CATALOG, ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2
+            )
+            ended = soon(lambda: not running(pids), 10)
+        finally:
+            chimerax_animation.stop_render_workers()  # none keeps the test's folder
+
+        before_status, before = first["reply"]
+        assert {
+            "render processes that drew before": drew,
+            "before": (before_status, len(before.get("images") or [])),
+            "after": (status, reply.get("error"), len(reply.get("images") or [])),
+            "the render processes that drew before ended": ended,
+        } == {
+            "render processes that drew before": each,
+            "before": (200, each),
+            "after": (200, None, 2),
+            "the render processes that drew before ended": True,
+        }
+
+    def test_a_drawing_under_way_as_the_temporary_folder_goes_does_not_hold_the_next(
+        self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Another page draws two catalog volumes on two CPUs, both ChimeraX starts
+        held, when the dashboard's temporary folder is removed. The next drawing is
+        answered while those starts are still held, in a new pool: the old pool's
+        processes are killed with what they run, and the other page is told so.
+        """
+        from cryodrgn.dashboard import tempdirs
+
+        body = dict(ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
+        replies: dict = {}
+
+        def draw(name: str) -> threading.Thread:
+            def ask_for_them() -> None:
+                with client.application.test_client() as flask_client:
+                    replies[name] = post(flask_client, CATALOG, **body)
+
+            page = threading.Thread(target=ask_for_them)
+            page.start()
+
+            return page
+
+        # A temporary folder of the test's own, where the render processes start next.
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        monkeypatch.setattr(tempdirs, "_root", None)
+        monkeypatch.setattr(tempdirs, "_root_pid", None)
+        chimerax_animation.stop_render_workers()
+        try:
+            with stand_ins.chimerax.holding(starts=2) as held:
+                other = draw("other page")
+                read_until(held.held, lambda h: len(h) == 2, other, 60)
+                shutil.rmtree(tempdirs.session_root())
+                page = draw("next")
+                page.join(30)
+                answered_while_held = not page.is_alive()
+                held.release()
+                page.join(60)
+                other.join(60)
+        finally:
+            chimerax_animation.stop_render_workers()  # none keeps the test's folder
+
+        status, reply = replies["next"]
+        other_status, other_reply = replies["other page"]
+        assert {
+            "answered while the other page's start was held": answered_while_held,
+            "next": (status, reply.get("error"), len(reply.get("images") or [])),
+            "the other page": (other_status, other_reply["error"].split(":")[0]),
+        } == {
+            "answered while the other page's start was held": True,
+            "next": (200, None, 2),
+            "the other page": (500, "The render did not run (ShutdownExecutorError)"),
         }
 
 

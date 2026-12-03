@@ -5,9 +5,9 @@ error); CI never collects them (it collects ``test_*.py`` files only).
 
 ChimeraX is started through a wrapper that records each start (its arguments, whether
 with ``--offscreen``, its display, session and parent, how long it ran and how it
-ended, its output and the log it saved) and then runs the real program. The render
-processes are let go at the end, not killed (``stop_render_workers``): each ends the
-virtual display it started, which removes its socket.
+ended, its output and the log it saved) and then runs the real program. At the end the
+render processes are let go, not killed (``stop_render_workers``), and the server's
+virtual display, on which they drew, is ended, which removes its socket.
 
 - The explorer's grid of four, decoded on the GPUs and drawn on four CPUs with a display
   set: ``--offscreen`` is tried once, and where it cannot draw every later start, in the
@@ -20,9 +20,9 @@ virtual display it started, which removes its socket.
   hidden by its own map (3 A and 10 A), ChimeraX's log without an error, a view matrix
   of twelve numbers. The fake ChimeraX takes the same lists, and refuses what ChimeraX
   refuses.
-- The k-means volumes drawn on four CPUs on the virtual display: each render process
-  draws on a display of its own, which its own Xvfb serves; let go, they leave no lock
-  file and no socket of a server that ended.
+- The k-means volumes drawn on four CPUs on the virtual display: the server and its
+  render processes all draw on the server's one Xvfb, on a display of the user's block;
+  let go, it leaves no lock file and no socket of a server that ended.
 - A volume that shows nothing at the level asked: a white image comes back, with the
   page's warning.
 - A time limit: a start that outlives it is stopped, and nothing of it is left running.
@@ -492,51 +492,47 @@ class TestTheRealChimerax:
         return out
 
     @pytest.mark.gpu_tier("normal")
-    def test_render_processes_each_draw_on_a_display_of_their_own_and_leave_none(
+    def test_render_processes_draw_on_the_servers_display_and_leave_none(
         self, starts, run, record_property
     ):
-        """The five k-means volumes drawn on four CPUs on the virtual display: each
-        render process draws on the display that its own Xvfb serves, which chose it,
-        and no two on the same. Let go, the processes end their Xvfb, which leaves no
-        socket and no lock of a server that ended.
+        """The five k-means volumes drawn on four CPUs on the virtual display: the
+        server's one Xvfb, on a display of the user's block (none of those from :0 that
+        people ask for by number), serves every process that draws, and the render
+        processes start none. Let go, it leaves no socket and no lock.
         """
         cx.stop_render_workers()
+        cx._shutdown_shared_xvfb()
         starts.forget()
         ids = [f"kmeans:{k}" for k in range(5)]
         with dash_app.create_app(workdir=run).test_client() as client:
             reply = ask(client, CATALOG_ROUTE, ids=ids, chimerax_cpus=4)
 
-        displays: dict = {}
-        for start in starts.all():
-            displays.setdefault(start["ppid"], set()).add(start["display"])
-
-        servers = {
-            parent: [
-                (pid, display_served_by(pid))
-                for pid, name in started_by(parent)
-                if name == "Xvfb"
-            ]
-            for parent in displays
-        }
-        record_property("the real ChimeraX: each render process's Xvfb", servers)
+        drawing = {start["ppid"] for start in starts.all()}
+        xvfbs = [
+            (parent, display_served_by(pid))
+            for parent in drawing | {os.getpid()}
+            for pid, name in started_by(parent)
+            if name == "Xvfb"
+        ]
+        record_property("the real ChimeraX: the Xvfb of each process that drew", xvfbs)
+        display = cx._SHARED_XVFB_DISPLAY
         cx.stop_render_workers()
-        ours = [(pid, display) for found in servers.values() for pid, display in found]
+        cx._shutdown_shared_xvfb()
         assert {
             "drawn": [drawn(image) for image in reply["images"]],
-            "on its own server's display": {
-                parent: sorted(displays[parent]) == [d for _, d in found]
-                for parent, found in servers.items()
-            },
-            "displays": len({display for _, display in ours}),
+            "processes that drew": len(drawing) > 1,
+            "displays drawn on": {start["display"] for start in starts.all()},
+            "Xvfb (started by, display)": xvfbs,
+            "in the user's block": int(display.lstrip(":")) in cx.xvfb_displays(),
+            "left": left_of_a_server_that_ended(display),
         } == {
             "drawn": [True] * 5,
-            "on its own server's display": {parent: True for parent in displays},
-            "displays": len(displays),
+            "processes that drew": True,
+            "displays drawn on": {display},
+            "Xvfb (started by, display)": [(os.getpid(), display)],
+            "in the user's block": True,
+            "left": [],
         }
-        assert {
-            "running": [pid for pid, _ in ours if os.path.exists(f"/proc/{pid}")],
-            "left": [left_of_a_server_that_ended(display) for _, display in ours],
-        } == {"running": [], "left": [[]] * len(ours)}
 
     @pytest.mark.gpu_tier("fast")
     def test_a_volume_that_shows_nothing_comes_back_white_with_the_warning(

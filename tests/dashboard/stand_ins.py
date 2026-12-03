@@ -2031,13 +2031,16 @@ usage: Xvfb [:<display>] [-displayfd <fd>] [-screen 0 <WxHxD>] [-nolisten tcp]
 
 It acts as X.Org's Xvfb 1.20 does where the dashboard's start of it depends on it, in
 a folder of the test's own (CRYODRGN_TEST_XVFB_ROOT) that stands for the machine's
-/tmp: no real display is touched. With -displayfd it takes the first display whose
-socket is free (a lock of the kernel's, held while it lives and freed as it dies, as
-the bind of a socket is), writes the number and a newline to the file descriptor once
-it is ready, and makes no lock file. Told a display without it, it takes that display's
-lock file as X.Org does (written aside, then linked into place): when a live server
-holds it, it waits (X.Org's loop sleeps 2 s) and ends with 1, "Server is already
-active"; when a dead one does, it takes it over. SIGTERM and SIGINT end it, its socket
+/tmp: no real display is touched. The socket of a display is a lock of the kernel's,
+held while it lives and freed as it dies, as the bind of a socket is. With -displayfd
+it makes no lock file, takes the display it is told (with none, the first whose socket
+is free), and writes the number and a newline to the file descriptor once it is ready.
+Told a display without it, it takes that display's lock file as X.Org does (written
+aside, then linked into place): when a live server holds it, it ends with 1, "Server
+is already active" (after TAKEN_WAIT_S; X.Org ends at once, and sleeps 2 s only while
+another start's lock written aside is there); when a dead one does, it takes it over.
+Either way, when another server holds the socket of the display it is told, it ends
+with 1, "Cannot establish any listening sockets". SIGTERM and SIGINT end it, its socket
 file and lock removed; SIGKILL leaves them. It logs each start, readiness, refusal and
 end, and lives ten minutes at most.
 """
@@ -2054,7 +2057,6 @@ ROOT = os.environ["CRYODRGN_TEST_XVFB_ROOT"]
 LOCKS, SOCKETS = os.path.join(ROOT, "locks"), os.path.join(ROOT, "sockets")
 TAKEN_WAIT_S = float(os.environ.get("CRYODRGN_TEST_XVFB_TAKEN_WAIT_S") or "1")
 NO_DISPLAYFD = os.environ.get("CRYODRGN_TEST_XVFB_NO_DISPLAYFD") == "1"
-TOGETHER = int(os.environ.get("CRYODRGN_TEST_XVFB_TOGETHER") or "1")
 LIFE_S = 600.0
 
 
@@ -2149,18 +2151,6 @@ def take_lock(n):
         os.remove(aside)
 
 
-def together():
-    """Wait until TOGETHER servers have started (30 s at most): they then take their
-    displays at the same moment.
-    """
-    folder = os.path.join(ROOT, "together")
-    os.makedirs(folder, exist_ok=True)
-    open(os.path.join(folder, str(os.getpid())), "w").close()
-    ends = time.monotonic() + 30
-    while len(os.listdir(folder)) < TOGETHER and time.monotonic() < ends:
-        pause(0.005)
-
-
 def main(argv):
     display = displayfd = None
     i = 0
@@ -2197,7 +2187,6 @@ def main(argv):
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, end)
 
-    together()
     if displayfd is not None and display is None:
         display = next(n for n in range(1000) if hold_socket(n) is not None)
     else:
@@ -2231,14 +2220,13 @@ def write_stand_in_xvfb(folder: str) -> str:
     """Write the stand-in Xvfb into ``folder`` (``bin/Xvfb``, beside the folders that
     stand for the machine's /tmp); return the folder of the program.
 
-    It takes the options the dashboard gives Xvfb (``-displayfd``, ``-screen``,
-    ``-nolisten``) or a display (``:N``), and what the variables
-    ``CRYODRGN_TEST_XVFB_*`` tell it: its folder (``ROOT``); that it is older than X.Org
-    1.13 and refuses ``-displayfd`` as an option it does not know (``NO_DISPLAYFD``);
-    how many servers start at once and take their displays at the same moment
-    (``TOGETHER``); how long it waits before it ends when its display is taken
-    (``TAKEN_WAIT_S``, 1 s: longer than a start that waits a fixed time to see
-    whether it ends would wait).
+    It takes the options the dashboard gives Xvfb (a display, ``:N``, ``-displayfd``,
+    ``-screen``, ``-nolisten``), and what the variables ``CRYODRGN_TEST_XVFB_*`` tell
+    it: its folder (``ROOT``); that it is older than X.Org 1.13 and refuses
+    ``-displayfd`` as an option it does not know (``NO_DISPLAYFD``); how long it waits
+    before it ends when a live server holds the lock file of the display it is told
+    (``TAKEN_WAIT_S``, 1 s: longer than a start that waits a fixed time to see whether
+    it ends would wait).
     """
     for sub in ("bin", "locks", "sockets"):
         os.makedirs(os.path.join(folder, sub), exist_ok=True)
@@ -2257,6 +2245,7 @@ class StandInXvfb:
 
     def __init__(self, root: str) -> None:
         self.root = root
+        self._started: list = []
 
     def log(self) -> list:
         """Each ``start``, ``ready``, ``refused`` and ``end`` of a server, in order."""
@@ -2270,8 +2259,8 @@ class StandInXvfb:
 
     def ready(self) -> dict:
         """Each server that served a display, by its pid: its ``display`` (a number),
-        ``ppid`` (the process that started it), and ``displayfd`` (it chose the display
-        itself).
+        ``ppid`` (the process that started it), and ``displayfd`` (it was started with
+        ``-displayfd``).
         """
         return {e["pid"]: e for e in self.log() if e["event"] == "ready"}
 
@@ -2332,6 +2321,28 @@ class StandInXvfb:
 
         return False
 
+    def start(self, display: int) -> str:
+        """Start a server as people start Xvfb, on a display of their choosing
+        (``Xvfb :<display>``): "ready", or "refused" when another server holds that
+        display, as soon as it says which; "neither" when it ended without saying, or
+        has not said within ten seconds. ``stop_all`` ends it.
+        """
+        program = os.path.join(self.root, "bin", "Xvfb")
+        server = subprocess.Popen([program, f":{display}"], stderr=subprocess.DEVNULL)
+        self._started.append(server)
+        deadline = time.monotonic() + 10
+        while True:
+            ended = server.poll() is not None
+            said = [e["event"] for e in self.log() if e["pid"] == server.pid]
+
+            if said and said[-1] in ("ready", "refused"):
+                return said[-1]
+
+            if ended or time.monotonic() > deadline:
+                return "neither"
+
+            select.select([], [], [], 0.02)
+
     def stop_all(self) -> None:
         """Kill every server that was started and still runs (a test's leftovers)."""
         for e in self.log():
@@ -2341,17 +2352,19 @@ class StandInXvfb:
                 except ProcessLookupError:
                     pass
 
+        for server in self._started:
+            server.wait()
+
 
 @contextmanager
-def stand_in_xvfb(folder: str, *, displayfd: bool = True, together: int = 1):
+def stand_in_xvfb(folder: str, *, displayfd: bool = True):
     """The stand-in Xvfb first on ``PATH``, the machine's /tmp it stands for in
     ``folder`` (``write_stand_in_xvfb``); yields a ``StandInXvfb``.
 
-    With ``displayfd`` False it is older than X.Org 1.13; with ``together``, that many
-    servers take their displays at the same moment. The fake ChimeraX draws in a window
-    only on a display that one of its servers serves. The dashboard's render processes,
-    which take on ``PATH`` as they start, are ended on the way in and out, and so is the
-    virtual display of this process.
+    With ``displayfd`` False it is older than X.Org 1.13. The fake ChimeraX draws in a
+    window only on a display that one of its servers serves. The dashboard's render
+    processes, which take on ``PATH`` as they start, are ended on the way in and out,
+    and so is the virtual display of this process.
     """
     from cryodrgn.dashboard import chimerax_animation
 
@@ -2361,7 +2374,6 @@ def stand_in_xvfb(folder: str, *, displayfd: bool = True, together: int = 1):
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("PATH", programs + os.pathsep + os.environ.get("PATH", ""))
         mp.setenv("CRYODRGN_TEST_XVFB_ROOT", root)
-        mp.setenv("CRYODRGN_TEST_XVFB_TOGETHER", str(together))
 
         if not displayfd:
             mp.setenv("CRYODRGN_TEST_XVFB_NO_DISPLAYFD", "1")

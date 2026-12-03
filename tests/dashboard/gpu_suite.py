@@ -1732,7 +1732,7 @@ def real_chimerax(argv: list, folder: str) -> tuple:
     """Whether the tests of the real ChimeraX run (``CHIMERAX_TESTS``), why, and the
     arguments without ``--chimerax`` and ``--no-chimerax``: they run where ChimeraX runs
     (``CHIMERAX_PATH``; its version is kept in ``folder``) and ``Xvfb`` is on the PATH
-    and can choose a display of its own (``-displayfd``, as the dashboard starts it),
+    and can say when it is ready (``-displayfd``, as the dashboard starts it),
     unless ``--no-chimerax``; ``--chimerax`` makes a machine without them an error.
     """
     from cryodrgn.dashboard import chimerax_animation
@@ -1767,7 +1767,7 @@ def real_chimerax(argv: list, folder: str) -> tuple:
         )
 
         if "-displayfd" not in told.stdout + told.stderr:
-            why = "an Xvfb that cannot choose a display of its own (no -displayfd)"
+            why = "an Xvfb that cannot say when it is ready (no -displayfd)"
 
     return (not why), why or f"on ({program}, {named})", rest
 

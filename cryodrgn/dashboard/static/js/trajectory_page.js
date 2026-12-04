@@ -2157,7 +2157,8 @@
           && (analyzeVolumeCatalogSelectionActive()
             || (manualSelectedVolIds && manualSelectedVolIds.length >= 2)
             || directTraceCatalogCacheRenderBridgeActive()
-            || typedAnchorsNeedKmeansCatalogRender())) {
+            || typedAnchorsNeedKmeansCatalogRender()
+            || nearestSnapNeedsKmeansCatalogRender())) {
         return trajSessionRenderCatalogFetch(req);
       }
       return trajSessionRenderCacheFetch(req);
@@ -4586,7 +4587,12 @@
       if (anchorKmeansVolumeIds.length >= 2) return anchorKmeansVolumeIds.slice();
       return [];
     }
-    if (deferManualWaypointVolumeRerender() && !manualInterpolatedCatalogActive()) {
+    // A waypoint path's slots are its own points after a decode too. The selection
+    // alone (all a coordinates reply leaves in manualTrajectoryVolumeIds) lacks its
+    // Other particles and its visit order: read as the intended ids, it made the
+    // path's own ids look stale, and each slot took the selection's volume at its
+    // index, so a new particle there counted as a decoded catalog volume.
+    if (manualWaypointPathOwnsSlots()) {
       if (catalogAnchorRenderModeActive()
           && manualSelectedVolIds.length >= 2) {
         return manualSelectedVolIds.slice();
@@ -5266,21 +5272,27 @@
     return false;
   }
 
+  /**
+   * A waypoint path whose volume slots are its own points (catalog volumes, Other
+   * particles, in its visit order), decoded or not: not a densified, snapped or
+   * graph sample layer, nor a path with an end dragged off its waypoint.
+   */
+  function manualWaypointPathOwnsSlots() {
+    if (!isManualTraversalMode()) return false;
+    // Snap / graph armed: never. Check these before catalog-active so we cannot
+    // recurse through manualCatalogAnchorVolIdCount.
+    if (manualVolumeSnapActive || manualParticleSnapPathActive
+        || graphTraversalActive) {
+      return false;
+    }
+    if (manualInterpolatedCatalogActive()) return false;
+    if (manualTrajectoryHasInteriorSamples()) return false;
+    return !manualPathEndpointsDisplacedFromDefaults();
+  }
+
   function deferManualWaypointVolumeRerender() {
     if (hasGeneratedTrajectoryVolumes()) return false;
-    if (isManualTraversalMode()) {
-      // Snap / graph armed: never defer. Check these before catalog-active so
-      // we cannot recurse through manualCatalogAnchorVolIdCount.
-      if (manualVolumeSnapActive || manualParticleSnapPathActive || graphTraversalActive) {
-        return false;
-      }
-      if (manualInterpolatedCatalogActive()) return false;
-      if (manualTrajectoryHasInteriorSamples()) return false;
-      if (manualPathEndpointsDisplacedFromDefaults()) {
-        return false;
-      }
-      return true;
-    }
+    if (isManualTraversalMode()) return manualWaypointPathOwnsSlots();
     if (hasAnchorIndices()
         && (anchorKmeansVolumeIds.length >= 2 || manualSelectedVolIds.length >= 2)) {
       if (directTraceMixedWaypointPathActive()) {
@@ -5590,6 +5602,17 @@
       if (!kmeansVolumeIdForPlotRow(anchorRowAtDirectPathSlot(i))) continue;
       var img = i < imgs.length ? imgs[i] : null;
       if (!normalizeChimeraxImageB64(img)) return true;
+    }
+    return false;
+  }
+
+  function nearestSnapNeedsKmeansCatalogRender() {
+    if (isManualTraversalMode() || String(trajectoryMode || "") !== "nearest") return false;
+    if (!trajPlotRows || trajPlotRows.length < 2) return false;
+    // A decoded image of the particle is not the k-means file. Ask for the file
+    // whenever a snapped point is a centre, and the batch replaces that slot.
+    for (var i = 0; i < trajPlotRows.length; i++) {
+      if (kmeansVolumeIdForPlotRow(trajPlotRows[i])) return true;
     }
     return false;
   }
@@ -7226,6 +7249,20 @@
     // use custom:*/null ids and are filled by Generate + cache, never this batch.
     var densifiedPath = snapshotExpected > Math.max(manualSelectedVolIds.length, 1);
     for (var ri = 0; ri < snapshotExpected; ri++) {
+      // A nearest snap that lands on a k-means centre is that file. Decode has
+      // already written the particle; replace it, and do not treat that image
+      // as the centre's frame.
+      var nearestKm = nearestSnapKmeansVolumeId(ri);
+      if (nearestKm) {
+        var alreadyCentre = String(snapshotIds[ri] || "") === nearestKm
+          && !!normalizeChimeraxImageB64(snapshotImages[ri]);
+        snapshotIds[ri] = nearestKm;
+        if (!alreadyCentre) {
+          snapshotImages[ri] = null;
+          addRenderId(nearestKm);
+        }
+        continue;
+      }
       if (normalizeChimeraxImageB64(snapshotImages[ri])) continue;
       // Freely dragged / stale path slots must come from the MRC cache after
       // Decode — never re-fetch the old catalog particle frame onto that tick.
@@ -7388,16 +7425,26 @@
       if (hasExplicitNullSlots) {
         var overlayLimit = Math.min(denseNewImages.length, expectedCount);
         for (var oi = 0; oi < overlayLimit; oi++) {
+          if (keepCatalogKmeansFrame(oi)) continue;
           var nb = normalizeChimeraxImageB64(denseNewImages[oi]);
           if (nb) out[oi] = nb;
         }
         return out;
       }
     }
+    // A nearest-snap k-means centre keeps the catalog frame. The cache holds the
+    // decoded particle, and a full-path reply would paint that over the file.
+    function keepCatalogKmeansFrame(index) {
+      if (!slotIds || index < 0 || index >= slotIds.length) return false;
+      var id = slotIds[index];
+      if (!id || String(id).indexOf("kmeans:") !== 0) return false;
+      return !!normalizeChimeraxImageB64(out[index]);
+    }
     // Full-path dense cache rerender (4 PNGs for a 4-slot trajectory): map by
     // index. Never squeeze dense[0..1] into interior-only targetSlotIndices [1,2].
     if (denseNewImages.length === expectedCount && expectedCount > 0) {
       for (var fi = 0; fi < expectedCount; fi++) {
+        if (keepCatalogKmeansFrame(fi)) continue;
         var fullB = normalizeChimeraxImageB64(denseNewImages[fi]);
         if (fullB) out[fi] = fullB;
       }
@@ -7410,7 +7457,8 @@
       for (var pi = 0; pi < denseNewImages.length; pi++) {
         var slotIdx = Math.floor(Number(targetSlotIndices[pi]));
         var pairB = normalizeChimeraxImageB64(denseNewImages[pi]);
-        if (Number.isFinite(slotIdx) && slotIdx >= 0 && slotIdx < expectedCount && pairB) {
+        if (Number.isFinite(slotIdx) && slotIdx >= 0 && slotIdx < expectedCount && pairB
+            && !keepCatalogKmeansFrame(slotIdx)) {
           out[slotIdx] = pairB;
         }
       }
@@ -7434,7 +7482,7 @@
     var di = 0;
     for (var ri = 0; ri < readyIndices.length && di < denseNewImages.length; ri++) {
       var b = normalizeChimeraxImageB64(denseNewImages[di++]);
-      if (b) out[readyIndices[ri]] = b;
+      if (b && !keepCatalogKmeansFrame(readyIndices[ri])) out[readyIndices[ri]] = b;
     }
     return out;
   }
@@ -9951,7 +9999,8 @@
     // analyzeVolumeCatalogSelectionActive() flips off after Generate.
     if (!analyzeVolumeCatalogSelectionActive()
         && !directTraceCatalogCacheRenderBridgeActive()
-        && !typedAnchorsNeedKmeansCatalogRender()) {
+        && !typedAnchorsNeedKmeansCatalogRender()
+        && !nearestSnapNeedsKmeansCatalogRender()) {
       return false;
     }
     var includeCacheRerender = !!(opts.includeCacheRerender && lastTrajectoryVolumeCacheId);
@@ -10303,7 +10352,7 @@
             merged.images,
             denseImgs,
             merged.expectedVolumeCount,
-            null,
+            merged.ids,
             null,
             cacheSlots
           );
@@ -12093,6 +12142,8 @@
   function trajectorySlotCatalogVolumeId(index) {
     index = Math.floor(Number(index));
     if (index < 0) return null;
+    var snappedKmeans = nearestSnapKmeansVolumeId(index);
+    if (snappedKmeans) return snappedKmeans;
     if (directEndpointPathConfigured() || directTraceEndpointCatalogDeferActive()
         || (directTraceCatalogCacheRenderBridgeActive())) {
       var endpointTotal = Math.max(
@@ -12176,6 +12227,20 @@
   }
 
   /**
+   * A nearest-snapped direct path has no chosen catalog set. A point that lands
+   * on a k-means centre is that volume, already on disk; the others are particles
+   * to decode.
+   */
+  function nearestSnapKmeansVolumeId(index) {
+    if (isManualTraversalMode()) return null;
+    if (String(trajectoryMode || "") !== "nearest") return null;
+    if (!trajPlotRows || trajPlotRows.length < 2) return null;
+    index = Math.floor(Number(index));
+    if (!Number.isFinite(index) || index < 0 || index >= trajPlotRows.length) return null;
+    return kmeansVolumeIdForPlotRow(trajPlotRows[index]);
+  }
+
+  /**
    * A typed direct-tab anchor is this catalog volume only when the volume is
    * that particle. A PC sample's nearest particle is a display hint, and a
    * catalog id left over from the previous path is not this anchor.
@@ -12190,6 +12255,7 @@
   }
 
   function trajectorySlotCatalogVtkAvailable(index) {
+    if (nearestSnapKmeansVolumeId(index)) return true;
     var typedAnchors = hasAnchorIndices() && !isManualTraversalMode()
       && !(manualSelectedVolIds && manualSelectedVolIds.length);
     if (typedAnchors) {
@@ -13285,9 +13351,12 @@
       if (!rebuiltXY || rebuiltXY.length !== plotRows.length) return false;
       trajXY = rebuiltXY;
     }
-    // Collapse consecutive duplicate snaps so slot ids stay unique, matching
-    // how Add-random never repeats the same waypoint index twice.
-    var deduped = dedupeConsecutiveSnapPath(plotRows, trajXY);
+    // A point added at the particle of a point beside it is not a position of its
+    // own. Every waypoint is, PC samples that share a nearest particle too: each
+    // is its own volume, with its own slot id.
+    var deduped = dedupeConsecutiveSnapPath(
+      plotRows, trajXY, manualSnapAnchorRowsInOrder() || [], readManualSnapNPoints()
+    );
     plotRows = deduped.plotRows;
     trajXY = deduped.trajXY;
     if (plotRows.length < 2) return false;
@@ -15677,14 +15746,66 @@
     return slots;
   }
 
-  function dedupeConsecutiveSnapPath(plotRows, trajXY) {
+  /**
+   * Which points of a densified path (``plotRows``) are its waypoints
+   * (``waypointRows``, in path order): those at the slots of ``nInterp`` points
+   * between each two when the path has that layout and they hold the waypoints'
+   * particles, else each waypoint at its first point not yet taken, in order. None
+   * when the waypoints cannot all be found in order.
+   */
+  function waypointPointsAlongPath(plotRows, waypointRows, nInterp) {
+    var none = plotRows.map(function() { return false; });
+    waypointRows = (waypointRows || []).map(Number);
+    if (waypointRows.length < 2) return none;
+    nInterp = Math.max(0, Math.floor(Number(nInterp) || 0));
+    var slots = directPathAnchorSlotMap(waypointRows.length, nInterp, plotRows.length);
+    var keys = Object.keys(slots);
+    var marks = none.slice();
+    var fits = keys.length === waypointRows.length;
+    keys.forEach(function(key) {
+      var at = Number(key);
+      if (plotRows[at] !== waypointRows[slots[key]]) fits = false;
+      marks[at] = true;
+    });
+    if (fits) return marks;
+    marks = none.slice();
+    var w = 0;
+    for (var i = 0; i < plotRows.length && w < waypointRows.length; i++) {
+      if (plotRows[i] !== waypointRows[w]) continue;
+      marks[i] = true;
+      w++;
+    }
+    return w === waypointRows.length ? marks : none;
+  }
+
+  /**
+   * Collapse each run of consecutive points of a densified path at one particle to
+   * the waypoints in it (PC samples that share a nearest particle are waypoints of
+   * their own), or to its first point when it holds none: an added point at the
+   * particle of a point beside it is dropped. Waypoints not found along the path
+   * (see waypointPointsAlongPath) leave one point per run.
+   */
+  function dedupeConsecutiveSnapPath(plotRows, trajXY, waypointRows, nInterp) {
     if (!plotRows.length) return { plotRows: [], trajXY: [] };
-    var rows = [plotRows[0]];
-    var xy = [trajXY[0].slice()];
-    for (var i = 1; i < plotRows.length; i++) {
-      if (plotRows[i] === rows[rows.length - 1]) continue;
-      rows.push(plotRows[i]);
-      xy.push(trajXY[i].slice());
+    var isWaypoint = waypointPointsAlongPath(plotRows, waypointRows, nInterp);
+    var rows = [];
+    var xy = [];
+    var i = 0;
+    while (i < plotRows.length) {
+      var end = i;
+      while (end + 1 < plotRows.length && plotRows[end + 1] === plotRows[i]) end++;
+      var kept = 0;
+      for (var k = i; k <= end; k++) {
+        if (!isWaypoint[k]) continue;
+        rows.push(plotRows[k]);
+        xy.push(trajXY[k].slice());
+        kept++;
+      }
+      if (!kept) {
+        rows.push(plotRows[i]);
+        xy.push(trajXY[i].slice());
+      }
+      i = end + 1;
     }
     return { plotRows: rows, trajXY: xy };
   }
@@ -20170,6 +20291,17 @@
     if (!snap || !snap.displayPayload || !snap.pathXY || snap.pathXY.length < 2) return false;
     var newXY = liveTrajectoryPathXY();
     if (!newXY || newXY.length < 2) return false;
+    // Original order can split one particle into two slots. The list keeps a run
+    // of that particle as one position, and so does the slider.
+    var packedXY = [];
+    for (var packI = 0; packI < newXY.length; packI++) {
+      if (packedXY.length
+          && xyWithinLatentTolerance(packedXY[packedXY.length - 1], newXY[packI])) {
+        continue;
+      }
+      packedXY.push(newXY[packI]);
+    }
+    newXY = packedXY;
     var oldXY = snap.pathXY;
     var oldVols = snap.displayPayload.volumes || [];
     var oldImgs = snap.displayPayload.images || [];

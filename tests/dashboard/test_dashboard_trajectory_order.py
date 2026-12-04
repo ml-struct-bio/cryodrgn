@@ -1165,15 +1165,13 @@ class TestWaypointVolumesFollowTheVisitOrder:
         traj.rotate_view("x")
         self.agree(traj, plot_xy, catalog)
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="rendered and reversed, then points added along the line: the path is "
-        "rebuilt with the typed particles first, three of the new points count as "
-        "decoded, so the decode leaves them out and each later press renders the decode "
-        "again; 'Render 3 volumes' stays owed and their ticks never become ready.",
-    )
     def test_points_added_along_the_line_after_a_reverse_are_all_decoded(self, traj):
+        """Six typed particles decoded and rendered, the path reversed, then points
+        added along the line and Decode pressed until it owes nothing: every position
+        is ready. (Three of the new points counted as decoded, so the decode left them
+        out and each later press rendered the decode again: "Render 3 volumes" stayed
+        owed and their ticks never became ready.)
+        """
         traj.type_anchors(SIX)
         traj.decode_all()
         traj.reverse()

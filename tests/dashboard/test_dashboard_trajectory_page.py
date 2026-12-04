@@ -815,6 +815,68 @@ class TestTrajectoryCreatorJourneys:
             "shown": [hashes[n] if n in hashes else int(n[1:]) for n in listed],
         }
 
+    @staticmethod
+    def along_the_path(traj, catalog) -> dict:
+        """The list, the slider labels and the volumes shown along the path (each
+        position clicked), with what each should be: a PC2 sample's own label and
+        volume, a k-means centre's catalog volume, any other particle's decoded one.
+        """
+        hashes = {c["label"]: c["hash"] for c in catalog}
+        centres = {c["plot_row"]: c["label"] for c in catalog if c["label"][0] == "K"}
+        state = traj.state("list_ids", "positions")
+        listed = state["list_ids"]
+
+        def label(j: int, name: str) -> str:
+            if name in hashes:
+                return name.replace("·", " vol")
+
+            row = int(name[1:])
+
+            return (
+                f"Kmeans vol{centres[row][1:]}"
+                if row in centres
+                else f"traj vol{j + 1}"
+            )
+
+        def volume(name: str):
+            if name in hashes:
+                return hashes[name]
+
+            row = int(name[1:])
+
+            return hashes[centres[row]] if row in centres else row
+
+        return {
+            "listed": listed,
+            "labels": state["positions"],
+            "shown": named(traj.clicked_volumes()),
+            "expected labels": [label(j, name) for j, name in enumerate(listed)],
+            "expected shown": [volume(name) for name in listed],
+        }
+
+    @staticmethod
+    def waypoints_kept(listed, catalog, typed) -> dict:
+        """Each PC2 sample listed once and each typed particle listed; points added;
+        and two neighbouring positions at one particle only where both are PC2 samples.
+        """
+        particle = {c["label"]: c["plot_row"] for c in catalog}
+        pc2 = [name for name in listed if name.startswith("PC2·")]
+        at = [particle[name] if name in particle else int(name[1:]) for name in listed]
+        added = [n for n in listed if n[0] == "#" and int(n[1:]) not in typed]
+
+        return {
+            "PC2 samples": sorted(pc2, key=lambda name: int(name.split("·")[1])),
+            "typed": [f"#{row}" in listed for row in typed],
+            "points added": bool(added),
+            "an added point beside its particle": [
+                (left, right)
+                for (left, right), (a, b) in zip(
+                    zip(listed, listed[1:]), zip(at, at[1:])
+                )
+                if a == b and not (left in pc2 and right in pc2)
+            ],
+        }
+
     @pytest.mark.parametrize(
         "original", [False, True], ids=["reversed", "Original order again"]
     )
@@ -822,16 +884,19 @@ class TestTrajectoryCreatorJourneys:
         self, traj, catalog, plot_xy, original
     ):
         """PC2 beside two typed particles, Inexact and Reverse (and Original order),
-        then one point added along the direct line between each two waypoints: the
-        path has as many points as PC2 has samples, the typed and added particles among
-        them. After Decode, the list, the slider labels and the volumes shown agree at
-        each position. (Every position took a PC2 sample's id: the labels read PC2 vol1
-        to PC2 vol10, and the PC2 positions showed other samples' volumes, in Original
-        order the particles' positions too.)
+        then one point added along the direct line between each two waypoints: every
+        waypoint keeps a position of its own, PC2 samples that share a nearest particle
+        too, and a point added at the particle of a point beside it is not one. After
+        Decode, the list, the slider labels and the volumes shown agree at each
+        position. (Samples that shared a particle with the waypoint before them were
+        left out, and where a point added there came first, the particle stood in for
+        them. Before that, every position took a PC2 sample's id: the labels read PC2
+        vol1 to PC2 vol10, and the PC2 positions showed other samples' volumes, in
+        Original order the particles' positions too.)
         """
-        hashes = {c["label"]: c["hash"] for c in catalog}
+        typed = plain_particles([50, 60], catalog, len(plot_xy))
         traj.toggle_particle_set("pc2")
-        traj.type_anchors(plain_particles([50, 60], catalog, len(plot_xy)))
+        traj.type_anchors(typed)
         traj.choose_visit_order("heuristic")
         traj.reverse()
 
@@ -840,16 +905,87 @@ class TestTrajectoryCreatorJourneys:
 
         traj.add_points("line", 1)
         traj.decode_all()
-        state = traj.state("list_ids", "positions")
-        listed = state["list_ids"]
-        assert len(listed) == 10, listed  # as many points as PC2 has samples
+        seen = self.along_the_path(traj, catalog)
+        assert self.waypoints_kept(seen["listed"], catalog, typed) == {
+            "PC2 samples": [f"PC2·{i}" for i in range(1, 11)],
+            "typed": [True, True],
+            "points added": True,
+            "an added point beside its particle": [],
+        }
+        assert {"labels": seen["labels"], "shown": seen["shown"]} == {
+            "labels": seen["expected labels"],
+            "shown": seen["expected shown"],
+        }
 
-        def label(j: int, name: str) -> str:
-            return name.replace("·", " vol") if name in hashes else f"traj vol{j + 1}"
+    @pytest.mark.parametrize(
+        "typed", [[50, 60], []], ids=["two typed particles", "PC2 alone"]
+    )
+    def test_points_added_along_a_line_after_a_decode_are_decoded(
+        self, traj, catalog, plot_xy, typed
+    ):
+        """PC2 (beside two typed particles) decoded, then one point added along the
+        direct line between each two waypoints, and Decode pressed until it owes
+        nothing: every position is ready, every waypoint kept, and the list, the slider
+        labels and the volumes shown agree. (A particle added at a position a PC2
+        sample had held counted as that sample's catalog volume, decoded: Decode left
+        it out, Render could not draw it, and the button stayed at "Render 3 volumes".
+        With PC2 alone the slider kept positions past the end of the path, and the
+        samples showed the volumes of those that had held their positions.)
+        """
+        typed = plain_particles(typed, catalog, len(plot_xy)) if typed else []
+        traj.toggle_particle_set("pc2")
 
-        assert {"labels": state["positions"], "shown": named(traj.shown_volumes())} == {
-            "labels": [label(j, name) for j, name in enumerate(listed)],
-            "shown": [hashes[n] if n in hashes else int(n[1:]) for n in listed],
+        if typed:
+            traj.type_anchors(typed)
+
+        traj.decode_all()
+        traj.add_points("line", 1)
+        traj.decode_all()
+        owed = traj.state("decode", "ready", "path_points")
+        seen = self.along_the_path(traj, catalog)
+        assert owed == {
+            "decode": "Decode and render volumes",
+            "ready": [True] * len(seen["listed"]),
+            "path_points": len(seen["listed"]),
+        }
+        assert self.waypoints_kept(seen["listed"], catalog, typed) == {
+            "PC2 samples": [f"PC2·{i}" for i in range(1, 11)],
+            "typed": [True] * len(typed),
+            "points added": True,
+            "an added point beside its particle": [],
+        }
+        assert {"labels": seen["labels"], "shown": seen["shown"]} == {
+            "labels": seen["expected labels"],
+            "shown": seen["expected shown"],
+        }
+
+    def test_particles_typed_after_a_decode_and_reversed_to_the_front_are_decoded(
+        self, traj, catalog, plot_xy
+    ):
+        """PC2 beside two typed particles decoded, then two more typed and the path
+        reversed, which puts them first, and Decode pressed until it owes nothing:
+        every position is ready, and the list, the slider labels and the volumes shown
+        agree. (The new particles counted as the catalog volumes of the PC2 samples that
+        had held their positions, decoded: Decode left them out, Render could not draw
+        them, and the button stayed at "Render 2 volumes".)
+        """
+        typed = plain_particles([50, 60, 70, 80], catalog, len(plot_xy))
+        traj.toggle_particle_set("pc2")
+        traj.type_anchors(typed[:2])
+        traj.decode_all()
+        traj.type_anchors(typed)
+        traj.reverse()
+        traj.decode_all()
+        owed = traj.state("decode", "ready")
+        seen = self.along_the_path(traj, catalog)
+        assert seen["listed"][:2] == [f"#{row}" for row in typed[:1:-1]]
+        assert owed == {
+            "decode": "Decode and render volumes",
+            "ready": [True] * len(seen["listed"]),
+        }
+        assert {"labels": seen["labels"], "shown": seen["shown"]} == {
+            "labels": seen["expected labels"],
+            "shown": seen["expected shown"],
         }
 
     def test_a_pc_sample_beside_the_particle_nearest_it_is_drawn_at_its_sample(

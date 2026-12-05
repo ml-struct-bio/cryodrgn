@@ -5,10 +5,12 @@
  * geometry and per-slot decode/render status stay aligned.
  *
  * Decode/Render button debts (by construction, not post-hoc clamps):
- *   - ``renderDebtCount()`` === inactive volume-slider ticks (display hook or
- *     VolumeState).
- *   - ``decodeDebtIndices()`` ⊆ those inactive ticks (intersected with slots
- *     that still need decode), so ``decodeDebtCount() ≤ renderDebtCount()``.
+ *   - ``renderDebtCount()`` === inactive volume-slider ticks. A display hook
+ *     wins, so the button cannot disagree with the slider.
+ *   - With no hook, both counts come from VolumeState for ``volumeBackend()``
+ *     (ChimeraX unless the page names another viewer).
+ *   - ``decodeDebtIndices()`` ⊆ those inactive ticks, so
+ *     ``decodeDebtCount() ≤ renderDebtCount()``.
  * Prefer ``decodeRenderDebts()`` for the button label — one joint read.
  *
  * ChimeraX view/iso for an in-flight render batch is frozen via
@@ -78,8 +80,23 @@
   };
 
   /**
+   * Viewer whose accepted-slot readiness the button and navigation share.
+   * ChimeraX is the default, so a session with no hook keeps its old debts.
+   */
+  TrajectorySession.prototype.volumeBackend = function () {
+    if (typeof this.hooks.volumeBackend === "function") {
+      try {
+        var backend = this.hooks.volumeBackend();
+        if (backend) return String(backend).toLowerCase();
+      } catch (errBackend) { /* fall through */ }
+    }
+    return "chimerax";
+  };
+
+  /**
    * Inactive volume-slider tick indices (render-debt set).
-   * Prefer the live display hook so chrome and button stay aligned.
+   * A display hook wins so the button and the slider stay one count.
+   * With no hook, the count is the accepted slots of ``volumeBackend()``.
    */
   TrajectorySession.prototype.inactiveVolumeTickIndices = function () {
     if (typeof this.hooks.inactiveTickIndices === "function") {
@@ -93,7 +110,7 @@
     }
     var vols = this._volumes;
     if (vols && typeof vols.inactiveTickIndices === "function") {
-      return vols.inactiveTickIndices("chimerax");
+      return vols.inactiveTickIndices(this.volumeBackend());
     }
     var n = this.renderDebtCount();
     var fallback = [];
@@ -103,7 +120,7 @@
 
   /**
    * Whether slot ``i`` already has decode material for the button / pipeline.
-   * Prefer the page VTK/catalog hook when present.
+   * The page hook wins. Otherwise the accepted slot is read for this viewer.
    */
   TrajectorySession.prototype.isSlotDecoded = function (i) {
     i = Math.floor(Number(i));
@@ -114,13 +131,16 @@
       } catch (errDec) { /* fall through */ }
     }
     var vols = this._volumes;
+    if (vols && typeof vols.slotDecodedForDebt === "function") {
+      return vols.slotDecodedForDebt(i, this.volumeBackend());
+    }
     return !!(vols && typeof vols.isDecoded === "function" && vols.isDecoded(i));
   };
 
   /**
    * Render debt for the Decode/Render button.
    * Equals inactive volume-slider ticks when a display is hooked; otherwise
-   * Session VolumeState inactive ChimeraX ticks.
+   * the accepted slots of ``volumeBackend()``.
    */
   TrajectorySession.prototype.renderDebtCount = function () {
     if (typeof this.hooks.renderDebtCount === "function") {
@@ -143,11 +163,8 @@
     }
     if (Array.isArray(indices)) return indices.length;
     var vols = this._volumes;
-    if (vols && typeof vols.renderDebtCount === "function") {
-      return vols.renderDebtCount();
-    }
     if (vols && typeof vols.inactiveTickCount === "function") {
-      return vols.inactiveTickCount("chimerax");
+      return vols.inactiveTickCount(this.volumeBackend());
     }
     return 0;
   };
@@ -453,7 +470,7 @@
     opts = opts || {};
     if (!opts.forceAll) {
       var batch = Array.isArray(opts.indices) ? opts.indices.slice() : null;
-      if (!batch || !batch.length) {
+      if (!batch) {
         batch = this.inactiveVolumeTickIndices();
       }
       opts = Object.assign({}, opts, { indices: batch });
@@ -481,6 +498,98 @@
     if (!this._volumes) return this;
     this._volumes.loadSnapshot(snap || {});
     return this;
+  };
+
+  /**
+   * Accept catalog bytes in the supplied path layout. Keep frames only when
+   * this is the same ordered set; a changed set restores frames through the
+   * separate rendering-heap lookup.
+   */
+  TrajectorySession.prototype.acceptCatalogSlots = function (ids, slots, opts) {
+    opts = opts || {};
+    var snap = this._volumes.snapshot();
+    var sameIds = ids.length === snap.ids.length && ids.every(function (id, i) {
+      return id === snap.ids[i];
+    });
+    snap.ids = ids.slice();
+    snap.volumes = ids.map(function (_id, i) { return slots[i] || null; });
+    snap.images = sameIds ? snap.images : ids.map(function () { return null; });
+    // The catalog replacement did not establish geometry for the new layout.
+    snap.xy = null;
+    snap.meta = null;
+    snap.match = null;
+    snap.stale = Object.assign({}, snap.stale, opts.stale);
+    this._volumes.loadSnapshot(snap);
+    return this._volumes.snapshot();
+  };
+
+  /**
+   * Restore an existing decode only when its source ordinals still identify
+   * the corresponding live slots. Attaching a cache does not load bytes or
+   * make any frame visible.
+   */
+  TrajectorySession.prototype.restoreParkedDecode = function (cacheId, sourceIds, savedSlots) {
+    var volumes = this._volumes;
+    if (!volumes || !cacheId || !Array.isArray(sourceIds) || !sourceIds.length) return null;
+    var liveIds = volumes.ids();
+    var candidates = [savedSlots];
+    if (sourceIds.length === liveIds.length) {
+      candidates.push(liveIds.map(function (_id, i) { return i; }));
+    }
+    var slots = candidates.find(function (indices) {
+      return Array.isArray(indices) && indices.length === sourceIds.length
+        && new Set(indices).size === indices.length
+        && indices.every(function (slot, ordinal) {
+          return Number.isInteger(slot) && slot >= 0 && slot < liveIds.length
+            && sourceIds[ordinal] != null && liveIds[slot] === sourceIds[ordinal];
+        });
+    });
+    if (!slots) return null;
+    volumes.attachDecodeCache(cacheId, slots);
+    return slots.slice();
+  };
+
+  /**
+   * Resolve a dense cache reply by its source ordinals. A known identity must
+   * agree with the live slot, or resolve to a single live slot elsewhere.
+   * Anonymous samples keep the mapping supplied by the cache/path adapter.
+   */
+  TrajectorySession.prototype.cachedVolumeSlots = function (sourceIds, destinations) {
+    var liveIds = this._volumes ? this._volumes.ids() : [];
+    var used = new Set();
+    function sourceIdentity(ordinal) {
+      var id = sourceIds && sourceIds[ordinal];
+      return id != null && !String(id).startsWith("path:") ? id : null;
+    }
+    function take(slot) {
+      if (!Number.isInteger(slot) || slot < 0 || slot >= liveIds.length || used.has(slot)) {
+        return null;
+      }
+      used.add(slot);
+      return slot;
+    }
+    // Reserve identity-backed matches before considering anonymous ordinals.
+    var mapped = destinations.map(function (slot, ordinal) {
+      var id = sourceIdentity(ordinal);
+      if (id == null) return null;
+      if (liveIds[slot] !== id) {
+        slot = liveIds.indexOf(id);
+        if (slot !== liveIds.lastIndexOf(id)) return null;
+      }
+      return take(slot);
+    });
+    return mapped.map(function (slot, ordinal) {
+      return sourceIdentity(ordinal) == null ? take(destinations[ordinal]) : slot;
+    });
+  };
+
+  /** Hydrate the already-resolved cache slots without treating them as a new decode. */
+  TrajectorySession.prototype.acceptCachedVolumes = function (reply) {
+    this._volumes.applyDecodeResult({
+      volume_cache_id: reply.volume_cache_id,
+      slot_indices: reply.slot_indices,
+      volumes: reply.volumes
+    });
   };
 
   global.CryoTrajectorySession = TrajectorySession;

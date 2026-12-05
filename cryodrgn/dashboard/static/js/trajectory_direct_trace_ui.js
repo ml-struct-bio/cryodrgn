@@ -161,11 +161,14 @@
   /**
    * Remap stale / detached / drag flags through a reverse permutation of length n.
    */
-  DirectTraceUiState.prototype.reverseInvalidationMaps = function (n) {
+  DirectTraceUiState.prototype.reverseInvalidationMaps = function (n, opts) {
     n = Math.max(0, finiteInt(n, 0));
     if (n < 2) return this;
     var perm = reversePermutation(n);
-    this._staleAt = remapIndexFlags(this._staleAt, perm);
+    // Session already reversed the stale slots before publishing them.
+    if (!(opts && opts.staleAlreadyReversed)) {
+      this._staleAt = remapIndexFlags(this._staleAt, perm);
+    }
     this._detachedAt = remapIndexFlags(this._detachedAt, perm);
     this._dragInvalidated = remapIndexFlags(this._dragInvalidated, perm);
     return this;

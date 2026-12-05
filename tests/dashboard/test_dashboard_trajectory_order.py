@@ -936,14 +936,6 @@ class TestWaypointVolumesFollowTheVisitOrder:
         traj.decode_all()
         self.agree(traj, plot_xy, catalog)
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="the k-means set chosen once PC1 and the typed particles were decoded: "
-        "after its render the decode is rendered again at the typed particles' old "
-        "positions, and the slider grows to 15 positions for the 11 points of the "
-        "path.",
-    )
     def test_another_particle_set_after_the_decode_shows_its_own_volumes(
         self, traj, plot_xy, catalog
     ):

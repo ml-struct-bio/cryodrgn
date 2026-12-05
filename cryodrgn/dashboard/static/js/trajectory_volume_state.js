@@ -8,11 +8,13 @@
  * scatter polyline and slider tick under Trajectory-controls length changes —
  * never bare slot index alone.
  *
- * Invariants (ChimeraX / Decode/Render button):
- *   - ``renderDebtCount()`` === ``inactiveTickCount("chimerax")`` (alias).
- *   - ``decodeDebtIndices()`` ⊆ ``inactiveTickIndices("chimerax")``, so
- *     ``decodeDebtCount()`` ≤ ``inactiveTickCount("chimerax")`` by set inclusion
- *     (decode debt is never larger than inactive slider ticks).
+ * Invariants (Decode/Render button):
+ *   - ``renderDebtCount(backend)`` === ``inactiveTickCount(backend)``.
+ *     The default backend is ``chimerax``.
+ *   - ``decodeDebtIndices(backend)`` ⊆ ``inactiveTickIndices(backend)``, so
+ *     decode debt is never larger than the inactive ticks of that viewer.
+ *   - ChimeraX counts a server-side decode marker as decoded. VTK and slice
+ *     ticks need ``volume_b64``. A stale or unmatched slot still owes a decode.
  */
 (function (global) {
   "use strict";
@@ -878,10 +880,27 @@
   };
 
   /**
-   * Render debt for Decode/Render: inactive ChimeraX ticks on this path.
+   * Render debt for Decode/Render: inactive ticks of ``backend`` on this path.
+   * Defaults to ChimeraX so existing callers keep the historical count.
    */
-  TrajectoryVolumeState.prototype.renderDebtCount = function () {
-    return this.inactiveTickCount("chimerax");
+  TrajectoryVolumeState.prototype.renderDebtCount = function (backend) {
+    return this.inactiveTickCount(backend || "chimerax");
+  };
+
+  /**
+   * Whether slot ``i`` already satisfies decode for ``backend``.
+   * ChimeraX accepts a server-side marker. VTK and slice need ``volume_b64``.
+   * Stale and unmatched slots owe a new decode even when old bytes remain.
+   */
+  TrajectoryVolumeState.prototype.slotDecodedForDebt = function (i, backend) {
+    i = Math.floor(Number(i));
+    if (!Number.isFinite(i) || i < 0) return false;
+    if (this.isStale(i)) return false;
+    var match = this.matchAt(i);
+    if (match && match.matched === false) return false;
+    backend = String(backend || "chimerax").toLowerCase();
+    if (backend === "chimerax") return this.isDecoded(i);
+    return this.isVtkHydrated(i);
   };
 
   TrajectoryVolumeState.prototype.isStale = function (i) {
@@ -913,34 +932,36 @@
   };
 
   /**
-   * Decode debt: inactive ChimeraX ticks that still need decode.
-   * Defined as a subset of ``inactiveTickIndices("chimerax")``, so
-   * ``decodeDebtCount() ≤ inactiveTickCount("chimerax")`` by construction.
+   * Decode debt: inactive ticks of ``backend`` that still need a decode.
+   * A subset of ``inactiveTickIndices(backend)``, so the decode count cannot
+   * exceed that viewer's inactive ticks. The default backend is ChimeraX.
    */
-  TrajectoryVolumeState.prototype.decodeDebtIndices = function () {
-    var inactive = this.inactiveTickIndices("chimerax");
+  TrajectoryVolumeState.prototype.decodeDebtIndices = function (backend) {
+    backend = String(backend || "chimerax").toLowerCase();
+    var inactive = this.inactiveTickIndices(backend);
     var out = [];
     for (var i = 0; i < inactive.length; i++) {
       var idx = inactive[i];
-      if (!this.isDecoded(idx)) out.push(idx);
+      if (!this.slotDecodedForDebt(idx, backend)) out.push(idx);
     }
     return out;
   };
 
-  TrajectoryVolumeState.prototype.decodeDebtCount = function () {
-    return this.decodeDebtIndices().length;
+  TrajectoryVolumeState.prototype.decodeDebtCount = function (backend) {
+    return this.decodeDebtIndices(backend).length;
   };
 
   /**
    * Decode/Render debts from this path alone.
    * ``decode ≤ render`` holds because decode indices ⊆ inactive indices.
    */
-  TrajectoryVolumeState.prototype.decodeRenderDebts = function () {
-    var renderIndices = this.inactiveTickIndices("chimerax");
+  TrajectoryVolumeState.prototype.decodeRenderDebts = function (backend) {
+    backend = String(backend || "chimerax").toLowerCase();
+    var renderIndices = this.inactiveTickIndices(backend);
     var decodeIndices = [];
     for (var i = 0; i < renderIndices.length; i++) {
       var idx = renderIndices[i];
-      if (!this.isDecoded(idx)) decodeIndices.push(idx);
+      if (!this.slotDecodedForDebt(idx, backend)) decodeIndices.push(idx);
     }
     return {
       decode: decodeIndices.length,
@@ -972,6 +993,13 @@
 
   TrajectoryVolumeState.prototype.cacheId = function () {
     return this._cacheId || "";
+  };
+
+  TrajectoryVolumeState.prototype.attachDecodeCache = function (cacheId, slots) {
+    this._generated = true;
+    this._cacheId = cacheId;
+    this._subsetSlotIndices = slots.slice();
+    this._emit("attach-cache");
   };
 
   TrajectoryVolumeState.prototype.subsetSlotIndices = function () {

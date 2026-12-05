@@ -158,7 +158,7 @@ checks.push(
   })
 );
 
-// An empty index list is treated as "no preference", not as "render nothing".
+// Omitted is the default batch; an explicitly empty batch asks for no work.
 let renderEmptyAsked = null;
 checks.push(
   pipelineWith({
@@ -166,9 +166,9 @@ checks.push(
       renderEmptyAsked = req;
       return Promise.resolve({ images: [] });
     }
-  }).render({ indices: [] }).then(function () {
-    assert(renderEmptyAsked.indices.join(",") === "1,2",
-      "an empty index list falls back to the inactive ticks");
+  }).render({ indices: [] }).then(function (res) {
+    assert(renderEmptyAsked === null && res.ok,
+      "an empty batch is a successful no-op");
   })
 );
 
@@ -190,6 +190,51 @@ checks.push(
     assert(!busyPipeline.isBusy(), "the busy flag clears once the job settles");
   })
 );
+
+checks.push(
+  pipelineWith({
+    fetchDecode: function () { throw new Error("empty decode launched a request"); }
+  }).decode({ indices: [] }).then(function (res) {
+    assert(res.ok && res.reason === "empty-batch", "an empty decode is a no-op");
+  })
+);
+
+// Holding the first reply across cancellation must prevent even the
+// preparation step: it is allowed to install geometry for an accepted decode.
+let releaseCancelled, cancelledRequest;
+let accepted = 0, committed = 0, completed = 0;
+const guarded = pipelineWith({
+  fetchDecode: function (req) {
+    if (!cancelledRequest) {
+      cancelledRequest = req;
+      return new Promise(function (resolve) { releaseCancelled = resolve; });
+    }
+    return Promise.resolve({
+      ok: true,
+      accept: function () {
+        accepted++;
+        return {ok: true, cacheId: "current"};
+      }
+    });
+  },
+  commitDecode: function (res) {
+    assert(res.cacheId === "current", "only the accepted reply is committed");
+    committed++;
+  },
+  onDecodeComplete: function () { completed++; }
+});
+const cancelled = guarded.decode({ indices: [1] });
+guarded.cancel();
+assert(!cancelledRequest.isCurrent(), "the old adapter loses ownership synchronously");
+const current = guarded.decode({ indices: [2] });
+releaseCancelled({ok: true, accept: function () {
+  throw new Error("a cancelled reply installed geometry");
+}});
+checks.push(Promise.all([cancelled, current]).then(function (results) {
+  assert(results[0].reason === "stale" && results[1].ok, "only the new reply wins");
+  assert(accepted === 1 && committed === 1 && completed === 1,
+    "preparation, commit and notification each run once");
+}));
 
 module.exports = Promise.all(checks).then(function () {
   console.log("volume_pipeline: ok");

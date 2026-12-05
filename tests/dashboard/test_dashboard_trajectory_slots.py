@@ -279,6 +279,45 @@ class TestVolumeSlotBookkeeping:
             },
         )
 
+    def test_a_vtk_session_counts_debt_from_accepted_slots(self):
+        """The button for the slice and 3-D viewers follows accepted slots.
+
+        A server-side decode marker is decoded for ChimeraX and still owes a
+        volume to VTK. A frame kept only beside the slots does not clear either
+        debt: the rendering heap is not a second copy of the path.
+        """
+        got = self.js.evaluate(
+            """
+            () => {
+              var st = new window.CryoTrajectoryVolumeState();
+              st.replaceSlots(
+                ["a", "b", "c", "d"],
+                [{volume_b64: "V"}, {decoded: true}, null, {volume_b64: "V"}],
+                ["f", null, null, null]
+              );
+              var vtk = new window.CryoTrajectorySession({
+                volumes: st,
+                hooks: { volumeBackend: function () { return "vtk"; } }
+              });
+              var chimera = new window.CryoTrajectorySession({ volumes: st });
+              return {
+                vtkRender: vtk.renderDebtCount(),
+                vtkDecode: vtk.decodeDebtIndices(),
+                vtkTicks: st.inactiveTickIndices("vtk"),
+                chimeraRender: chimera.renderDebtCount(),
+                chimeraDecode: chimera.decodeDebtIndices(),
+                stateRender: st.renderDebtCount(),
+                stateDecode: st.decodeDebtIndices()
+              };
+            }
+            """
+        )
+        assert got["vtkTicks"] == [1, 2]
+        assert got["vtkRender"] == 2
+        assert got["vtkDecode"] == [1, 2]
+        assert got["chimeraRender"] == got["stateRender"] == 3
+        assert got["chimeraDecode"] == got["stateDecode"] == [2]
+
     @pytest.mark.parametrize(
         "kind, chimerax, vtk",
         [
@@ -844,6 +883,62 @@ class TestTrajectorySessionAndPipeline:
     """``trajectory_session.js`` and ``trajectory_volume_pipeline.js`` pass on what the
     volume state reports; a hook of the page that throws must not stop them."""
 
+    def test_a_cache_reply_follows_volume_identity_without_compacting_ordinals(
+        self, dashboard_js
+    ):
+        js = dashboard_js.load(*TRAJECTORY_JS_MODULES)
+        got = js.evaluate(
+            """() => {
+              const session = new window.CryoTrajectorySession();
+              session.volumes().replaceSlots(["pc1:1", "pc1:0", null, "custom:4"]);
+              const slots = session.cachedVolumeSlots(
+                ["path:0", "pc1:0", "kmeans:4", "pc1:1", null], [1, 0, 3, 1, 2]
+              );
+              return slots;
+            }"""
+        )
+        assert got == [None, 1, None, 0, 2]
+
+    def test_a_parked_subset_attaches_only_to_its_original_volume_identities(
+        self, dashboard_js
+    ):
+        js = dashboard_js.load(*TRAJECTORY_JS_MODULES)
+        got = js.evaluate(
+            """() => {
+              const session = new window.CryoTrajectorySession();
+              const state = session.volumes();
+              state.replaceSlots(["pc1:1", "custom:4", "pc1:0"]);
+              const wrong = session.restoreParkedDecode("wrong", ["kmeans:1"], [0]);
+              const right = session.restoreParkedDecode("kept", ["pc1:0", "pc1:1"], [2, 0]);
+              return {
+                wrong, right, cache: state.cacheId(),
+                slots: state.subsetSlotIndices(), ready: state.snapshot().ready
+              };
+            }"""
+        )
+        assert got == {
+            "wrong": None,
+            "right": [2, 0],
+            "cache": "kept",
+            "slots": [2, 0],
+            "ready": False,
+        }
+
+    def test_catalogue_loads_keep_frames_only_for_the_same_ordered_set(
+        self, dashboard_js
+    ):
+        js = dashboard_js.load(*TRAJECTORY_JS_MODULES)
+        got = js.evaluate(
+            """() => {
+              const session = new window.CryoTrajectorySession();
+              session.volumes().replaceSlots(["pc1:0", "pc1:1"], [], ["left", "right"]);
+              const same = session.acceptCatalogSlots(["pc1:0", "pc1:1"], []);
+              const next = session.acceptCatalogSlots(["pc1:1", "pc1:0"], []);
+              return {same: same.images, next: next.images};
+            }"""
+        )
+        assert got == {"same": ["left", "right"], "next": [None, None]}
+
     def test_the_session_forwards_the_changes_of_its_volume_state(self, dashboard_js):
         js = dashboard_js.load(*TRAJECTORY_JS_MODULES)
         seen = js.evaluate(
@@ -943,12 +1038,17 @@ class TestDirectTraceFlags:
         )
         assert got == after
 
-    def test_a_reversed_trace_keeps_each_kind_of_flag_apart(self):
+    @pytest.mark.parametrize(
+        "projected, stale",
+        [(False, 1), (True, 3)],
+        ids=["UI reverses", "Session reversed"],
+    )
+    def test_a_reversed_trace_keeps_each_kind_of_flag_apart(self, projected, stale):
         got = self.js.evaluate(
-            """() => {
+            """([projected, stale]) => {
               var ui = new window.CryoDirectTraceUiState();
-              ui.markStale(1).markDetached(0).markDragInvalidated(3);
-              ui.reverseInvalidationMaps(5);
+              ui.markStale(stale).markDetached(0).markDragInvalidated(3);
+              ui.reverseInvalidationMaps(5, {staleAlreadyReversed: projected});
               var at = function (fn) {
                 return [0, 1, 2, 3, 4].filter(function (i) { return ui[fn](i); });
               };
@@ -957,7 +1057,8 @@ class TestDirectTraceFlags:
                 detached: at("isDetached"),
                 dragged: at("isDragInvalidated")
               };
-            }"""
+            }""",
+            [projected, stale],
         )
         assert got == {"stale": [3], "detached": [4], "dragged": [1]}
 

@@ -128,6 +128,15 @@ def client(flask_client_volumes_eligible):
 
 
 @pytest.fixture
+def centres(dashboard_workdir, dashboard_experiment) -> list:
+    """The fixture run's k-means centres (``centers_ind.txt``)."""
+    exp = dashboard_experiment
+    folder = Path(f"analyze.{exp.epoch}", f"kmeans{exp.kmeans_folder_id}")
+    path = Path(dashboard_workdir, folder, "centers_ind.txt")
+    return [int(v) for v in np.loadtxt(path)]
+
+
+@pytest.fixture
 def no_gpu_client(flask_client, monkeypatch):
     _monkeypatch_explorer_volumes_eligible(monkeypatch, eligible=False)
     return flask_client
@@ -995,13 +1004,6 @@ class TestAnchorsFromKmeansCentres:
     """A client asking for the path through the run's k-means centres. (No page script
     asks this route any more; it answers all the same.)"""
 
-    @pytest.fixture
-    def centres(self, dashboard_workdir, dashboard_experiment) -> list:
-        exp = dashboard_experiment
-        folder = Path(f"analyze.{exp.epoch}", f"kmeans{exp.kmeans_folder_id}")
-        path = Path(dashboard_workdir, folder, "centers_ind.txt")
-        return [int(v) for v in np.loadtxt(path)]
-
     def test_the_path_visits_the_centres_in_the_order_of_their_volumes(
         self, client, centres
     ):
@@ -1097,10 +1099,22 @@ class TestRandomWaypoints:
             "exclusions outside the run",
         ],
     )
-    def test_distinct_particles_that_are_not_excluded(self, client, asked, n):
+    def test_distinct_particles_that_are_not_excluded(self, client, centres, asked, n):
+        """``n`` drawn, or as many as there are besides the excluded particles and the
+        k-means centres."""
         drawn = self.drawn(client, **asked)
-        allowed = set(range(100)) - set(asked.get("exclude_indices", []))
+        allowed = set(range(100)) - set(asked.get("exclude_indices", [])) - set(centres)
+        n = min(n, len(allowed))
         assert (len(drawn), len(set(drawn)), set(drawn) <= allowed) == (n, n, True)
+
+    def test_the_kmeans_centres_are_never_drawn(self, client, centres):
+        """The centres have volumes of their own (the k-means files): a draw of all the
+        particles there are leaves them out, and with only the centres left there is
+        none to draw."""
+        others = sorted(set(range(100)) - set(centres))
+        assert sorted(self.drawn(client, count=1000)) == others
+        message = refused(client, "trajectory_random_indices", exclude_indices=others)
+        assert message == "No unused particle indices available to sample"
 
     def test_a_large_run_is_sampled_too(self, serve_run, dashboard_experiment):
         """Runs above a thousand particles are sampled by drawing and rejecting, without

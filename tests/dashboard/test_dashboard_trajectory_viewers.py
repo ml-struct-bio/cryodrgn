@@ -460,9 +460,12 @@ class TestTheInteractiveViewers:
             "Image contrast",
             "Reset view",
         ]
-        # The slices grow brighter along PC1; Reverse turns the cards with the path.
+        # Reverse turns the cards with the path. How bright each slice is depends on the
+        # trained model (on one fixture they grow brighter along PC1, on another not);
+        # the cards must only differ enough for a turn to be seen.
         brightness = traj.slice_brightness()[:10]
-        assert brightness == sorted(brightness)
+        assert None not in brightness
+        assert brightness != pytest.approx(brightness[::-1], abs=0.2), brightness
         traj.reverse()
         assert traj.slice_brightness()[:10] == pytest.approx(brightness[::-1], abs=0.2)
         traj.reverse()

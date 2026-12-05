@@ -1297,8 +1297,12 @@ class TestTheIsoLevelIsTheFirstVolumes:
         if drawing == "a turn on the direct tab":
             traj.rotate_view()
         else:
+            # A reversed path is its Original order turned: K1, first in that order,
+            # comes at the end.
+            listed = traj.state("list_ids")["list_ids"]
             traj.show_individual_volumes()
-            traj.toggle_volume("PC2·1")
+            traj.toggle_volume("K1")
+            assert traj.state("list_ids")["list_ids"][:-1] == listed
             traj.decode()
 
         sent = {body.get("iso_level") for body in drawings[before:]}

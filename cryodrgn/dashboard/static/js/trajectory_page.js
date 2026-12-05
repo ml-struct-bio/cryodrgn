@@ -198,6 +198,10 @@
   var trajAnchorPathExactRadio = document.getElementById("traj-anchor-path-exact");
   var anchorPathOrderActive = "preserve";
   var pendingAnchorPathOrder = null;
+  // The waypoints of a reversed waypoint path (Reverse pressed an odd number of
+  // times since a visit order was chosen), by manualWaypointKeys; null when it is
+  // not reversed. A change of its waypoints keeps it reversed while any of them stay.
+  var manualPathReversed = null;
   var pendingOriginalCatalogIndexReorder = false;
   var trajFileBrowserPanel = document.getElementById("traj-file-browser-panel");
   var fbList = document.getElementById("fb-list");
@@ -1770,7 +1774,11 @@
 
   function syncPathOwnedVolumeSlots(opts) {
     opts = opts || {};
-    var rows = opts.rows && opts.rows.length
+    // Rows given are the path's, also none: a path left without its points has no
+    // slots to name. Its rows before would name them after the volumes at their
+    // particles (a PC sample's, a k-means centre there), and the images shown, still
+    // the old path's, were then kept under those names.
+    var rows = Array.isArray(opts.rows)
       ? opts.rows.map(Number).filter(function(row) { return isFinite(row); })
       : manualPathRowsForCurrentVolumeSlots();
     var ids = opts.ids && opts.ids.length
@@ -4993,11 +5001,20 @@
       return id && byIdImg[String(id)] ? byIdImg[String(id)] : null;
     });
     // Appended direct-trace points keep the volumes and renders they already
-    // had. Those slots often change id, so an id lookup misses them.
-    if (opts.priorSnapshot && opts.priorSnapshot.preservePrefix
-        && ids.length > priorIds.length && priorIds.length >= 2) {
+    // had. Those slots often change id, so an id lookup misses them. Only where a
+    // point was that particle already: a Direct line's points were decoded at their
+    // places on the line, and as particles now they are owed (a volume the particle
+    // has, a k-means file or an earlier decode, is found by its id).
+    var keepsPrefix = !!(opts.priorSnapshot && opts.priorSnapshot.preservePrefix
+      && ids.length > priorIds.length && priorIds.length >= 2);
+    if (keepsPrefix) {
       var prefixN = priorIds.length;
+      var priorRows = opts.priorSnapshot.rows || [];
       for (var px = 0; px < prefixN && px < vols.length; px++) {
+        if (!trajPlotRows || px >= priorRows.length
+            || Number(priorRows[px]) !== Number(trajPlotRows[px])) {
+          continue;
+        }
         var keptVol = priorVols[px];
         var keptImg = priorImgs[px];
         if (!vols[px] && keptVol && (keptVol.volume_b64 || keptVol.decoded === true)) {
@@ -13265,7 +13282,10 @@
       if (manualCatalogSelectedPlotRows().indexOf(row) >= 0) {
         return;
       }
-      if (isCatalogAnchorPlotRow(row)) {
+      // On the direct tab a point at a k-means centre stays a particle of the path:
+      // it shows the centre's volume but does not join the selection (which would
+      // make the path a particle set's).
+      if (isCatalogAnchorPlotRow(row) && !directTraceTraversalMode()) {
         var marker = manualMarkersByPlotRow && manualMarkersByPlotRow[row];
         if (marker && marker.vol_id != null) {
           var vid = String(marker.vol_id);
@@ -15104,6 +15124,7 @@
     manualTrajectoryVolumeIds = [];
     anchorKmeansVolumeIds = [];
     plotRowXYOverride = {};
+    manualPathReversed = null;
     resetAnchorPathOrderToDefault();
     setNPointsDisabled("path", false);
     setTrajectoryModesLockedForAnchors(false);
@@ -16423,10 +16444,19 @@
     buildManualPickerRows();
   }
 
+  /** The waypoints of a selection, as keys: its volume ids and its Other particles. */
+  function manualWaypointKeys(volIds, customRows) {
+    var keys = {};
+    (volIds || []).forEach(function(id) { keys["vol:" + id] = true; });
+    (customRows || []).forEach(function(row) { keys["row:" + Number(row)] = true; });
+    return keys;
+  }
+
   /**
    * Original order: within each PC1 / PC2 / kmeans subset on the current path,
    * place volumes in native index order. Other / random slots keep their path
-   * positions and are ignored when ordering those subsets.
+   * positions and are ignored when ordering those subsets. On a reversed path,
+   * that order turned.
    */
   function reorderManualPathToOriginalCatalogIndexOrder() {
     var PathApi = CryoTrajectoryPath;
@@ -16435,7 +16465,10 @@
       manualCatalogById
     );
     var rows = visitOrderAnchorPlotRows();
-    if (rows.length < 2 && manualSelectedVolIds.length < 2) return null;
+    if (rows.length < 2 && manualSelectedVolIds.length < 2) {
+      manualPathReversed = null;
+      return null;
+    }
 
     var selectedSet = {};
     manualSelectedVolIds.forEach(function(id) {
@@ -16577,6 +16610,21 @@
       else return;
       orderedIds.push(String(slot.volId));
     });
+    // A reversed path stays reversed: its waypoints in Original order, turned. One
+    // that keeps none of its waypoints is a new path, and goes forwards.
+    var keys = manualWaypointKeys(rewritten.volIds, rewritten.customRows);
+    var stays = !!manualPathReversed && Object.keys(keys).some(function(key) {
+      return manualPathReversed[key];
+    });
+    if (orderedRows.length < 2 || !stays) {
+      manualPathReversed = null;
+    } else {
+      orderedRows.reverse();
+      orderedIds.reverse();
+      rewritten.volIds.reverse();
+      rewritten.customRows.reverse();
+      manualPathReversed = keys;
+    }
 
     manualSelectedVolIds = rewritten.volIds.slice();
     manualActiveCustomPlotRows = rewritten.customRows.concat(customAtVolumes);
@@ -16854,8 +16902,8 @@
 
   function retryFailedGraphTraversal() {
     var rows = anchorIndicesActive || [];
-    // On the waypoints as they are now (reversed, a particle set taken off): a press
-    // would undo the Reverse. Nothing to run it on: the failure is taken off.
+    // On the waypoints as they are now (reversed, a particle set taken off), as a
+    // press runs it. Nothing to run it on: the failure is taken off.
     if (!graphTraversalFailureShown() || !isManualTraversalMode() || rows.length < 2
         || currentAnchorPathOrderRequest() !== "preserve") {
       forgetFailedGraphTraversal();
@@ -16863,7 +16911,7 @@
     }
     // Kept while it runs: failing again replaces it, its reply drops it, and other
     // axes chosen meanwhile give it back with the path, the failure still shown.
-    setManualInterpolationMode("graph", { keepOrder: true });
+    setManualInterpolationMode("graph");
     return true;
   }
 
@@ -17631,10 +17679,14 @@
     }
   }
 
-  function setManualInterpolationMode(mode, opts) {
+  /**
+   * Add points between the waypoints (mode "volume": along the direct line;
+   * "graph": by graph traversal). The waypoints keep their order: a Reverse,
+   * Inexact or Exact stays.
+   */
+  function setManualInterpolationMode(mode) {
     if (!isManualTraversalMode()) return;
     if (trajectoryAddPointsBusy()) return;
-    if (!(opts && opts.keepOrder)) resetAnchorPathOrderToDefault();
     var path = activeTrajectoryPath();
     if (path && path.kind === "waypoint" && typeof path.armInterpolation === "function") {
       path.armInterpolation(mode);
@@ -17650,6 +17702,7 @@
     updateGenerateVolumesButtonLabel();
     if (hasAnchorIndices() || manualSelectedVolIds.length >= 2) {
       syncManualSelectionToAnchors({
+        preserveOrder: true,
         forceInterp: true,
         // Linear densify along the current path — not particle snap.
         snapVolume: false,
@@ -17676,8 +17729,9 @@
     forgetRetypedListNotice();
     syncAnchorPathOrderUI();
     // Selection / deselection always returns to Original visit order and must
-    // immediately apply native PC1 / PC2 / kmeans index order (do not wait for
-    // a later sync — many deselection paths return early).
+    // immediately apply native PC1 / PC2 / kmeans index order, turned on a
+    // reversed path (do not wait for a later sync — many deselection paths
+    // return early).
     pendingOriginalCatalogIndexReorder = false;
     applyOriginalCatalogIndexPathOrderNow();
   }
@@ -17814,6 +17868,7 @@
     if (!anchorPathOrderEnabled()) return;
     if (anchorPathOrderActive === "exact" && !pendingAnchorPathOrder) return;
     beginAnchorPathOrderVolumePreserve();
+    manualPathReversed = null;
     pendingAnchorPathOrder = "exact";
     syncAnchorPathOrderUI();
     setTrajStatus("Computing exact anchor path order…", false);
@@ -17847,6 +17902,7 @@
     if (!anchorPathOrderEnabled()) return;
     if (anchorPathOrderActive === "heuristic" && !pendingAnchorPathOrder) return;
     beginAnchorPathOrderVolumePreserve();
+    manualPathReversed = null;
     pendingAnchorPathOrder = "heuristic";
     syncAnchorPathOrderUI();
     setTrajStatus("Computing anchor path order…", false);
@@ -17888,6 +17944,7 @@
     // Always re-apply native PC / kmeans index order, even when already on
     // Original order (e.g. after Exact/Inexact or Reverse left a tour).
     beginAnchorPathOrderVolumePreserve();
+    manualPathReversed = null;
     pendingAnchorPathOrder = "preserve";
     syncAnchorPathOrderUI();
     // Direct-tab typed anchors: Inexact and Exact replace the active list.
@@ -19097,6 +19154,9 @@
     manualBootstrapDone = false;
     manualBootstrapPending = false;
     buildManualPickerRows();
+    // Nothing chosen now: the "Points" menu that a particle set's path in the direct
+    // tab hid (the k-means set chosen there) is there again.
+    syncTraversalSettingsText();
     updateGenerateVolumesButtonLabel();
     closeFileBrowser();
   }
@@ -19708,7 +19768,9 @@
         // new indices after them. Slot ids change (catalog / empty interiors
         // become particle ids), so the later rematch must copy media by
         // position for that prefix, not only by id.
-        preservePrefix: directTraceTraversalMode() && !isManualTraversalMode()
+        preservePrefix: directTraceTraversalMode() && !isManualTraversalMode(),
+        // The particles the points were (none for a Direct line's own points).
+        rows: trajPlotRows ? trajPlotRows.map(Number) : null
       };
     }
 
@@ -20583,6 +20645,9 @@
       // is refused and the next alignment packs the slots back in set order.
       var reverseSelection = manualCompactCatalogSelectionActive();
       session.reverse();
+      manualPathReversed = manualPathReversed ? null : manualWaypointKeys(
+        manualSelectedVolIds, manualActiveCustomPlotRows
+      );
       if (reverseSelection) manualSelectedVolIds = manualSelectedVolIds.slice().reverse();
       holdTrajectoryZPanel = true;
       try {
@@ -25453,11 +25518,17 @@
     updateGenerateVolumesButtonLabel();
     removeTrajectorySampleMarkersOnly();
     if (!isManualTraversalMode() || !hasAnchorIndices() || !manualInterpolationArmed()) return;
-    resetAnchorPathOrderToDefault();
+    // Only the points between the waypoints change: the waypoints keep their order.
     if (which === "snap" && manualVolumeSnapActive) {
-      syncManualSelectionToAnchors({ forceInterp: true, directLine: true, snapVolume: false });
+      syncManualSelectionToAnchors({
+        preserveOrder: true,
+        forceInterp: true,
+        directLine: true,
+        snapVolume: false
+      });
     } else if (which === "graph" && graphTraversalActive) {
       syncManualSelectionToAnchors({
+        preserveOrder: true,
         forceInterp: true,
         directLine: false,
         snapVolume: false

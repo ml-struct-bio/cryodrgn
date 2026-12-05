@@ -66,18 +66,20 @@ def linked_run(src: str, dst, epoch: int, *, pc1_volumes: bool = True) -> str:
     return run
 
 
-def run_with_pc1_particles_as_kmeans_centres(src: str, dst) -> str:
-    """The run ``src`` as links at ``dst`` (see ``linked_run``) in which the particles
-    nearest PC1·2 and PC1·5 are k-means centres, as a run trained on a GPU can have
-    them: two particles are then both PC1 markers and k-means centres. Each that is
-    not a centre yet becomes that of the last cluster whose centre is neither, in a
-    ``centers_ind.txt`` of the run's own.
+def run_with_pc1_particles_as_kmeans_centres(
+    src: str, dst, *, pc1_volumes: bool = True
+) -> str:
+    """The run ``src`` as links at ``dst`` (see ``linked_run``, and its ``pc1_volumes``)
+    in which the particles nearest PC1·2 and PC1·5 are k-means centres, as a run
+    trained on a GPU can have them: two particles are then both PC1 markers and k-means
+    centres. Each that is not a centre yet becomes that of the last cluster whose
+    centre is neither, in a ``centers_ind.txt`` of the run's own.
     """
     exp = load_experiment(src)
     markers = discover_analyze_volume_markers(exp)
     pc1 = [int(m["plot_row"]) for m in markers if m["vol_id"].startswith("pc1:")]
     shared = [pc1[1], pc1[4]]
-    run = linked_run(src, dst, exp.epoch)
+    run = linked_run(src, dst, exp.epoch, pc1_volumes=pc1_volumes)
     kmeans = os.path.join(f"analyze.{exp.epoch}", f"kmeans{exp.kmeans_folder_id}")
     there, here = os.path.join(src, kmeans), os.path.join(run, kmeans)
     os.unlink(here)
@@ -162,6 +164,17 @@ def a_set_chosen_while_the_decode_loads(traj: TrajectoryPage, name: str) -> dict
         **traj.state("decode", "ready", "error_line"),
         "shown": named(traj.shown_volumes()),
     }
+
+
+def decoded_rows(bodies) -> list:
+    """The particles that the page's requests for trajectory volumes (their JSON bodies,
+    from ``requests_to``) asked to decode."""
+    rows = []
+    for body in bodies:
+        anchors = body.get("anchor_indices") or []
+        rows += [anchors[i] for i in body.get("decode_indices", range(len(anchors)))]
+
+    return rows
 
 
 def plain_particles(rows, catalog, n_particles: int) -> list:

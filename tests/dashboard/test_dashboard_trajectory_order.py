@@ -712,25 +712,34 @@ class TestDecodedVolumesFollowTheVisitOrder:
         own_z = [float(v) for v in dashboard_experiment.z[pc_row]]
         assert max(abs(a - b) for a, b in zip(listed["list_z"][0], own_z)) < 2e-3
 
-    def test_random_indices_and_inexact_keep_what_is_decoded(self, traj):
-        """The path the tab opens with, decoded; random indices added; then Inexact: the
-        points that were decoded and rendered stay that way, and only the new indices are
-        outstanding. The same from a path of two points snapped to particles, where the
-        visit order used to stay pending."""
+    def test_random_indices_and_inexact_keep_what_is_decoded(self, traj, catalog):
+        """The path the tab opens with, a Direct line, decoded; random indices added;
+        then Inexact. The line's points are particles now, and the volumes decoded at
+        their places on the line are not those particles': no position at a particle
+        without a volume of its own (a k-means centre has its k-means volume) is ready.
+        From a path of two points snapped to particles, decoded there, the two stay
+        decoded, and the visit order, which used to stay pending, is applied."""
 
         def ready(now) -> int:
             return sum(now["ready"])
 
+        def ready_at(now) -> set:
+            return {
+                int(i.lstrip("#")) for i, r in zip(now["list_ids"], now["ready"]) if r
+            }
+
+        centres = {c["plot_row"] for c in catalog if c["label"].startswith("K")}
         traj.choose_tab("direct")
         traj.decode_all()
         before = traj.state("ready")
         assert len(before["ready"]) >= 2 and all(before["ready"]), before
         traj.add_random_indices()
-        added = traj.state("ready")
+        added = traj.state("ready", "list_ids")
         assert len(added["ready"]) == len(before["ready"]) + 10, (before, added)
-        assert ready(added) >= ready(before), (before, added)
+        assert ready_at(added) <= centres, added
         traj.choose_visit_order("heuristic")
-        assert ready(traj.state("ready")) >= ready(before)
+        ordered = traj.state("ready", "list_ids")
+        assert ready_at(ordered) <= centres, ordered
 
         traj.reset()
         traj.choose_points(2)
@@ -743,6 +752,32 @@ class TestDecodedVolumesFollowTheVisitOrder:
         after = traj.state("ready", "visit_order", "busy")
         assert ready(after) >= 2, after
         assert (after["visit_order"], after["busy"]) == ("heuristic", [])
+
+    @pytest.mark.parametrize("first", ["random indices", "visit order"])
+    @ORDERS
+    def test_random_indices_on_the_kmeans_set_in_the_direct_tab_keep_its_volumes(
+        self, traj, plot_xy, catalog, order, first
+    ):
+        """The k-means set chosen in the direct tab and rendered; random indices added
+        and a visit order chosen (one or the other first), then Decode: each position
+        shows the volume of its point, a k-means volume or a random particle's decode.
+        """
+        traj.choose_tab("direct")
+        traj.toggle_particle_set("kmeans")
+        traj.decode_all()
+
+        if first == "visit order":
+            traj.choose_visit_order(order)
+            traj.add_random_indices()
+        else:
+            traj.add_random_indices()
+            traj.choose_visit_order(order)
+
+        traj.decode_all()
+        listed = traj.state("list_ids")["list_ids"]
+        drawn = [int(i.lstrip("#")) for i in listed if i.startswith("#")]
+        problems = waypoint_disagreements(traj, plot_xy, drawn, catalog)
+        assert not problems, "\n".join(problems)
 
 
 class TestWaypointVolumesFollowTheVisitOrder:
@@ -1183,18 +1218,13 @@ class TestWaypointVolumesFollowTheVisitOrder:
             "decode": "Decode and render volumes",
         }
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="after a Reverse, a volume added from the unfolded Particle sets row, or "
-        "points added along the line, put the waypoints back in selection order, "
-        "PC1·1 first.",
-    )
     @pytest.mark.parametrize("added", ["PC2·1", "points along the line"])
     def test_an_addition_after_a_reverse_keeps_it(self, traj, added):
         """The PC1 set alone, reversed, then one volume more or points between the
         waypoints: the PC1 volumes stay in the reversed order, as they do through a
-        graph traversal run again.
+        graph traversal run again, and a volume more takes its place in the Original
+        order turned, first. (Both put the waypoints back in Original order, PC1·1
+        first.)
         """
         traj.reverse()
         assert traj.state("list_ids")["list_ids"] == PC1[::-1]
@@ -1202,11 +1232,61 @@ class TestWaypointVolumesFollowTheVisitOrder:
         if added == "PC2·1":
             traj.show_individual_volumes()
             traj.toggle_volume("PC2·1")
+            assert traj.state("list_ids")["list_ids"] == ["PC2·1", *PC1[::-1]]
         else:
             traj.add_points("line", 1)
+            listed = traj.state("list_ids")["list_ids"]
+            assert [name for name in listed if name in PC1] == PC1[::-1], listed
 
-        listed = traj.state("list_ids")["list_ids"]
-        assert [name for name in listed if name in PC1] == PC1[::-1], listed
+    @pytest.mark.parametrize(
+        "change", ["PC2·1 picked", "a particle typed", "PC1·3 taken off"]
+    )
+    def test_a_change_after_a_reverse_is_the_original_order_turned(
+        self, traj, catalog, plot_xy, change
+    ):
+        """Two typed particles beside the PC1 set, reversed, then a volume picked, a
+        particle typed or a volume taken off: the waypoints are in the order the same
+        change gives without the Reverse, turned, the typed particles in their places.
+        """
+        typed = plain_particles([50, 60, 70], catalog, len(plot_xy))
+
+        def changed(reversed_first: bool) -> list:
+            traj.type_anchors(typed[:2])
+            if reversed_first:
+                traj.reverse()
+            if change == "a particle typed":
+                traj.type_anchors(typed)
+            else:
+                if not traj.state("picker")["picker"]:
+                    traj.show_individual_volumes()
+                traj.toggle_volume(change.split()[0])
+            return traj.state("list_ids")["list_ids"]
+
+        turned = changed(True)
+        traj.reset()
+        assert changed(False)[::-1] == turned
+
+    def test_points_added_keep_an_inexact_order(self, traj, catalog, plot_xy):
+        """Typed particles beside the PC1 set in Inexact order, then a point added along
+        the line between each two waypoints, then two: the waypoints stay in the Inexact
+        order, Inexact ticked. (Add points, and a new count of points, put them back in
+        Original order.)
+        """
+        typed = plain_particles([50, 60, 70], catalog, len(plot_xy))
+        traj.type_anchors(typed)
+        traj.choose_visit_order("heuristic")
+        toured = traj.state("list_ids")["list_ids"]
+        assert toured != [*PC1, *[f"#{row}" for row in typed]]
+
+        def kept() -> tuple:
+            now = traj.state("list_ids", "visit_order")
+            rest = iter(now["list_ids"])
+            return all(name in rest for name in toured), now["visit_order"]
+
+        traj.add_points("line", 1)
+        assert kept() == (True, "heuristic")
+        traj.choose("manual-snap-n-points", "2")
+        assert kept() == (True, "heuristic")
 
 
 class TestExactOrderOfManyWaypoints:

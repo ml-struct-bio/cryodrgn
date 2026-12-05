@@ -16,6 +16,7 @@ in ``test_dashboard_trajectory_viewers.py``, the visit order in
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,7 @@ from tests.dashboard.trajectory_page_support import (
     linked_run,
     named,
     requests_to,
+    run_with_pc1_particles_as_kmeans_centres,
 )
 
 pytestmark = pytest.mark.dashboard
@@ -919,3 +921,65 @@ class TestARunWithoutItsPc1Volumes:
             "decode": "Decode and render volumes",
             "decoded at": [[k] for k in range(1, 11)],
         }
+
+
+class TestAKmeansCentreAtAPc1ParticleOnARunWithoutItsPc1Volumes:
+    """The run without its PC1 volume files, in which the particles nearest PC1·2 and
+    PC1·5 are k-means centres, as a run trained on a GPU can have them (see
+    ``run_with_pc1_particles_as_kmeans_centres``)."""
+
+    @pytest.fixture(scope="class")
+    def server(self, dashboard_workdir, tmp_path_factory):
+        run = run_with_pc1_particles_as_kmeans_centres(
+            dashboard_workdir,
+            tmp_path_factory.mktemp("no_pc1_volumes_shared") / "run",
+            pc1_volumes=False,
+        )
+        with stand_in_dashboard(run) as server:
+            yield server
+
+    @pytest.fixture
+    def traj(self, browser_page, server) -> TrajectoryPage:
+        return TrajectoryPage(browser_page, server["url"], zdim=server["zdim"]).open()
+
+    def test_its_kmeans_volume_picked_after_the_pc1_set_was_decoded_shows_its_own(
+        self, traj, server, dashboard_experiment
+    ):
+        """PC1 decoded, the set taken off, then the k-means volume made from the
+        particle nearest PC1·2 picked with PC1·1: the k-means volume shows its own, and
+        PC1·1 is decoded at its listed vector. (Taking the set off named each of its
+        positions after the volume at its particle, and kept the image there under that
+        name: the k-means volume showed the volume decoded for PC1·2.)
+        """
+        pc1 = [
+            int(marker["plot_row"])
+            for marker in discover_analyze_volume_markers(dashboard_experiment)
+            if marker["vol_id"].startswith("pc1:")
+        ]
+        kmeans = os.path.join(
+            server["workdir"],
+            f"analyze.{dashboard_experiment.epoch}",
+            f"kmeans{dashboard_experiment.kmeans_folder_id}",
+        )
+        centres = [
+            int(row) for row in np.loadtxt(os.path.join(kmeans, "centers_ind.txt"))
+        ]
+        k = centres.index(pc1[1])
+        paths = {
+            entry["id"]: entry["path"]
+            for entry in discover_analyze_volume_catalog(dashboard_experiment)
+        }
+        traj.decode()
+        traj.toggle_particle_set("pc1")
+        traj.show_individual_volumes()
+        traj.toggle_volume(f"K{k + 1}")
+        traj.toggle_volume("PC1·1")
+        traj.decode_all()
+        state = traj.state("positions", "list_z", "ready")
+        shown = dict(zip(state["positions"], traj.clicked_volumes()))
+        assert {"ready": state["ready"], "centre": shown[f"Kmeans vol{k + 1}"]} == {
+            "ready": [True, True],
+            "centre": {"catalog": catalog_identity(paths[f"kmeans:{k}"])},
+        }
+        listed = state["list_z"][state["positions"].index("PC1 vol1")]
+        np.testing.assert_allclose(shown["PC1 vol1"]["z"], listed, atol=2e-3)

@@ -30,6 +30,8 @@ bookkeeping of which slider slot holds which volume in ``test_dashboard_trajecto
 from __future__ import annotations
 
 
+import re
+
 import numpy as np
 import pytest
 
@@ -51,8 +53,10 @@ from tests.dashboard.trajectory_page_support import (
     _body,
     _first,
     controls,
+    decoded_rows,
     named,
     plain_particles,
+    requests_to,
     run_with_pc1_particles_as_kmeans_centres,
 )
 
@@ -1117,6 +1121,88 @@ class TestTrajectoryCreatorJourneys:
             "path_points": 10,
         }
 
+    @pytest.mark.parametrize("stand_in_server", RUNS[1:], indirect=True)
+    @pytest.mark.parametrize("interpolation", ["direct", "nearest"])
+    def test_random_indices_on_a_decoded_line_through_centres_decode_what_is_owed(
+        self, traj, catalog, as_shown, interpolation
+    ):
+        """The direct tab's line, which passes the particles nearest PC1·2 and PC1·5
+        (k-means centres on this run), decoded; random indices added, Inexact, and
+        decoded again. The line's points are particles now, the centres too: each
+        position shows its particle's volume (a centre's, its k-means volume), and only
+        particles without one are decoded, at the particles: the random ones, and on a
+        Direct line its own points, which were decoded at their places on the line. The
+        centres join no selection, and the "Points" menu stays. (The centres joined the
+        selection with the random indices, which made the path a particle set's, and
+        each centre took the image of another point.)
+        """
+        centres = {c["plot_row"] for c in catalog if c["kind"] == "kmeans"}
+        traj.choose_tab("direct")
+        traj.choose_interpolation(interpolation)
+        traj.decode_all()
+        line = len(traj.state("ready")["ready"])
+        traj.add_random_indices()
+        added = rows_of(traj.state("list_ids")["list_ids"])
+        asked = requests_to(traj, "/api/trajectory_volumes")
+        traj.choose_visit_order("heuristic")
+        traj.decode_all()
+        state = traj.state("list_ids", "list_z", "ready", "enabled")
+        rows = rows_of(state["list_ids"])
+        shown = traj.clicked_volumes()
+        owed = added[line:] if interpolation == "nearest" else added
+        assert {
+            "ready": state["ready"],
+            "points menu": state["enabled"]["points"],
+            "shown": named(shown),
+            "decoded": sorted(decoded_rows(asked)),
+        } == {
+            "ready": [True] * len(rows),
+            "points menu": True,
+            "shown": as_shown(rows),
+            "decoded": sorted(row for row in owed if row not in centres),
+        }
+        for row, volume, z in zip(rows, shown, state["list_z"]):
+            if "z" in volume:
+                np.testing.assert_allclose(volume["z"], z, atol=2e-3, err_msg=f"#{row}")
+
+    @pytest.mark.parametrize("stand_in_server", RUNS[1:], indirect=True)
+    def test_reset_after_random_indices_on_a_line_through_centres_gives_points_back(
+        self, traj
+    ):
+        """The direct tab, whose line passes the particles nearest PC1·2 and PC1·5
+        (k-means centres on this run); random indices added and Inexact chosen: the
+        centres stay particles of the path, and its "Points" menu stays there. Then
+        Reset: the tab is as it opened. (The centres joined the selection with the
+        random indices, which hid the menu as on a particle set's path, and Reset left
+        it hidden.)
+        """
+        traj.choose_tab("direct")
+        shown = ("tab", "points_menu", "interpolation", "visit_order", "path_points")
+        opened = {**traj.state(*shown), **traj.state("enabled")}
+        traj.add_random_indices()
+        traj.choose_visit_order("heuristic")
+        assert traj.state("enabled")["enabled"]["points"]
+        traj.reset()
+        assert {**traj.state(*shown), **traj.state("enabled")} == opened
+        traj.choose_points(2)
+        assert traj.state("path_points") == {"path_points": 2}
+
+    def test_reset_after_the_kmeans_set_chosen_in_the_direct_tab_gives_points_back(
+        self, traj
+    ):
+        """The k-means set chosen in the direct tab makes the path the set's, without a
+        "Points" menu; Reset gives the tab as it opened, the menu there to use. (Reset
+        emptied the selection and left the menu hidden.)
+        """
+        traj.choose_tab("direct")
+        shown = ("tab", "points_menu", "interpolation", "visit_order", "path_points")
+        opened = {**traj.state(*shown), **traj.state("enabled")}
+        traj.toggle_particle_set("kmeans")
+        traj.reset()
+        assert {**traj.state(*shown), **traj.state("enabled")} == opened
+        traj.choose_points(2)
+        assert traj.state("path_points") == {"path_points": 2}
+
     def test_a_kmeans_volume_picked_stays_chosen_after_random_indices_in_the_direct_tab(
         self, traj, catalog, plot_xy
     ):
@@ -1401,16 +1487,23 @@ class TestTrajectoryCreatorJourneys:
         traj.decode()
         assert named(traj.shown_volumes()) == as_shown(rows)
 
-    def test_points_added_between_the_waypoints(self, traj, browser_problems):
+    def test_points_added_between_the_waypoints(self, traj, browser_problems, catalog):
         """ "Add points using graph traversal" walks the neighbour graph between the
-        waypoints. With too few neighbours it cannot join them, and says so; with enough,
-        the particles on the way join the path, and their volumes are decoded."""
+        waypoints. With too few neighbours it cannot join them, and says so, naming the
+        particles of two waypoints next to each other (which two depends on the trained
+        model); with enough, the particles on the way join the path, and their volumes
+        are decoded."""
         browser_problems.allow(r"HTTP 400 POST /api/trajectory_coords")
         traj.add_points("graph", 2)
-        assert traj.state("error_line", "path_points") == {
-            "error_line": "Could not find graph path between anchors 49 and 53.",
-            "path_points": 10,
-        }
+        state = traj.state("error_line", "path_points")
+        failed = re.fullmatch(
+            r"Could not find graph path between anchors (\d+) and (\d+)\.",
+            state["error_line"],
+        )
+        assert failed and state["path_points"] == 10, state
+        row = {c["label"]: c["plot_row"] for c in catalog}
+        path = [row[name] for name in PC1]
+        assert tuple(map(int, failed.groups())) in zip(path, path[1:]), (state, path)
 
         traj.choose_neighbours(20, 20)
         traj.add_points("graph", 2)

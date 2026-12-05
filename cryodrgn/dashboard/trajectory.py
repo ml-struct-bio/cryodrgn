@@ -1585,6 +1585,15 @@ def load_kmeans_center_indices(e: DashboardExperiment) -> list[int]:
     return arr.tolist()
 
 
+def kmeans_center_rows(e: DashboardExperiment) -> list[int]:
+    """The run's k-means centres (``centers_ind.txt``); none without that file."""
+    path = kmeans_centers_ind_path(e)
+    if not os.path.isfile(path):
+        return []
+
+    return np.atleast_1d(np.loadtxt(path)).astype(int).ravel().tolist()
+
+
 def random_dataset_indices(
     e: DashboardExperiment,
     k: int = 10,
@@ -1593,7 +1602,8 @@ def random_dataset_indices(
     """Up to ``k`` distinct random row indices into ``z``.
 
     When ``exclude`` is provided, those indices are omitted so callers can
-    append unused particles to an existing trajectory.
+    append unused particles to an existing trajectory. The run's k-means centres
+    are never drawn: they have volumes of their own (the k-means files).
 
     Sampling avoids materializing an ``O(n)`` candidate list for typical
     large stacks (rejection sampling). A dense fallback is used only when
@@ -1603,6 +1613,7 @@ def random_dataset_indices(
     if n < 2:
         raise ValueError("Dataset has fewer than 2 particles")
     exclude_set = {int(i) for i in (exclude or []) if 0 <= int(i) < n}
+    exclude_set |= {i for i in kmeans_center_rows(e) if 0 <= i < n}
     available = n - len(exclude_set)
     if available < 1:
         raise ValueError("No unused particle indices available to sample")

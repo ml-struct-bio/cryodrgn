@@ -819,6 +819,127 @@ class TestTrajectoryCreatorJourneys:
             "shown": [hashes[n] if n in hashes else int(n[1:]) for n in listed],
         }
 
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="Inexact can reverse direction through PC samples at a shared particle.",
+    )
+    def test_inexact_does_not_double_back_through_pc_samples_at_one_particle(
+        self, traj, catalog, plot_xy
+    ):
+        typed = plain_particles([50, 60], catalog, len(plot_xy))
+        markers = {entry["label"]: entry for entry in catalog}
+        shared = [markers[f"PC2·{i}"]["plot_row"] for i in range(3, 9)]
+        if shared != [45, 45, 45, 45, 72, 72]:
+            pytest.skip(
+                "This reproduction needs the original PC2 shared-particle layout."
+            )
+        traj.toggle_particle_set("pc2")
+        traj.type_anchors(typed)
+        traj.choose_visit_order("heuristic")
+        listed = traj.state("list_ids")["list_ids"]
+        rows = [
+            markers[name]["plot_row"] if name in markers else int(name[1:])
+            for name in listed
+        ]
+        points = np.asarray(traj.path_xy())
+        assert len(points) == len(rows)
+
+        def distance(xy):
+            return np.linalg.norm(np.diff(xy, axis=0), axis=1).sum()
+
+        shorter = []
+        start = 0
+        while start < len(rows):
+            stop = start + 1
+            while stop < len(rows) and rows[stop] == rows[start]:
+                stop += 1
+            if stop - start > 1:
+                # Compare the same neighbours and the same samples; only the
+                # direction through this group changes.
+                left, right = max(0, start - 1), min(len(rows), stop + 1)
+                current = points[left:right]
+                reversed_group = current.copy()
+                reversed_group[start - left : stop - left] = points[start:stop][::-1]
+                if distance(current) > distance(reversed_group) + 1e-3:
+                    shorter.append(listed[start:stop])
+            start = stop
+        assert not shorter, shorter
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="A restored Other particle has a slider position but no latent list entry.",
+    )
+    def test_an_other_particle_put_back_is_listed_at_its_restored_position(
+        self, traj, catalog, plot_xy
+    ):
+        nearest = next(
+            entry["plot_row"] for entry in catalog if entry["label"] == "PC1·1"
+        )
+        other = plain_particles([50], catalog, len(plot_xy))[0]
+        traj.type_anchors([nearest, other])
+        traj.decode_all()
+        before = traj.state("positions", "list_ids")
+        assert before["list_ids"].count(f"#{nearest}") == 1
+        traj.show_individual_volumes()
+        traj.toggle_volume(f"p{nearest}")
+        traj.toggle_volume(f"p{nearest}")
+        assert traj.state("positions") == {"positions": before["positions"]}
+        assert traj.state("list_ids")["list_ids"].count(f"#{nearest}") == 1
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="Two failed latent-list replies leave the previous path's list on screen.",
+    )
+    def test_a_latent_list_that_cannot_be_refreshed_does_not_show_removed_points(
+        self, traj, browser_problems
+    ):
+        browser_problems.allow(r"HTTP 500 POST /api/trajectory_coords")
+        traj.type_anchors(SIX)
+        traj.show_individual_volumes()
+        name = f"#{SIX[0]}"
+        assert name in traj.state("list_ids")["list_ids"]
+
+        def lists_latents(req):
+            return bool(_body(req).get("traj_xy"))
+
+        with HeldReplies(traj.page, _PATH, lists_latents) as held:
+            with traj.overlapping():
+                traj.toggle_volume(f"p{SIX[0]}")
+                held.wait_for(1)
+            held.fail(0)
+            held.wait_for(2)
+            held.fail(1)
+        traj.settle()
+        assert name not in traj.state("list_ids")["list_ids"]
+
+    @pytest.mark.parametrize("decoded", [False, True], ids=["owed", "decoded first"])
+    def test_original_order_keeps_waypoint_slots_when_points_are_added(
+        self, traj, catalog, plot_xy, decoded
+    ):
+        typed = plain_particles([50, 60], catalog, len(plot_xy))
+        traj.toggle_particle_set("pc2")
+        traj.type_anchors(typed)
+        if decoded:
+            traj.decode_all()
+        traj.choose_visit_order("heuristic")
+        traj.reverse()
+        traj.choose_visit_order("preserve")
+        traj.add_points("line", 1)
+        seen = self.along_the_path(traj, catalog)
+        assert seen["labels"] == seen["expected labels"]
+        assert len(seen["shown"]) == len(seen["expected shown"])
+        misplaced = [
+            (name, shown, expected)
+            for name, shown, expected in zip(
+                seen["listed"], seen["shown"], seen["expected shown"]
+            )
+            if shown != "nothing" and shown != expected
+        ]
+        assert not misplaced, misplaced
+
     @staticmethod
     def along_the_path(traj, catalog) -> dict:
         """The list, the slider labels and the volumes shown along the path (each
@@ -1164,6 +1285,26 @@ class TestTrajectoryCreatorJourneys:
         for row, volume, z in zip(rows, shown, state["list_z"]):
             if "z" in volume:
                 np.testing.assert_allclose(volume["z"], z, atol=2e-3, err_msg=f"#{row}")
+
+    @pytest.mark.parametrize("stand_in_server", RUNS[1:], indirect=True)
+    def test_the_first_decode_accepts_typed_and_random_points_on_a_line_through_centres(
+        self, traj, catalog, as_shown
+    ):
+        traj.choose_tab("direct")
+        traj.add_random_indices()
+        existing = rows_of(traj.state("list_ids")["list_ids"])
+        centres = {entry["plot_row"] for entry in catalog if entry["kind"] == "kmeans"}
+        typed = [
+            row for row in range(100) if row not in existing and row not in centres
+        ][:2]
+        traj.type_anchors(typed)
+        traj.decode_all()
+        state = traj.state("list_ids", "ready", "enabled")
+        rows = rows_of(state["list_ids"])
+        assert set(typed) <= set(rows)
+        assert state["enabled"]["points"]
+        assert state["ready"] == [True] * len(rows)
+        assert named(traj.clicked_volumes()) == as_shown(rows)
 
     @pytest.mark.parametrize("stand_in_server", RUNS[1:], indirect=True)
     def test_reset_after_random_indices_on_a_line_through_centres_gives_points_back(
@@ -1828,15 +1969,6 @@ class TestTrajectoryCreatorJourneys:
         traj.settle()
         assert (traj.state(*shown), shown_in(traj, viewer)) == before
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="volumes drawn again while points are added along the line: until the "
-        "reply the volumes follow the line's 39 points, so a ChimeraX render (Rotate X) "
-        "or the ChimeraX viewer chosen meanwhile lays them onto those points, and once "
-        "the add fails PC1 positions show other points' volumes (after Rotate X the "
-        "slider can also keep 39 stops, 19 of them owed).",
-    )
     @pytest.mark.parametrize(
         "change", ["rotate", "viewer"], ids=["Rotate X", "ChimeraX chosen"]
     )
@@ -1855,11 +1987,13 @@ class TestTrajectoryCreatorJourneys:
         if change == "viewer":
             traj.choose_viewer("slice")
 
-        listed = traj.state("list_ids")["list_ids"]
+        accepted = traj.state("path_points", "ticks", "list_ids")
+        listed = accepted["list_ids"]
         with HeldReplies(traj.page, _PATH, _first(_adds_points)) as held:
             with traj.overlapping():
                 traj.add_points("line", 1)
                 held.wait_for(1)
+                assert traj.state(*accepted) == accepted
                 if change == "rotate":
                     # The decoded particles' images are rendered again last.
                     with traj.page.expect_response(_VOLUMES):

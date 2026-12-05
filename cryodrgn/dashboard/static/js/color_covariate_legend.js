@@ -66,6 +66,7 @@
   }
 
   function CryoColorCovariateLegend(opts) {
+    this._latestRequest = window.CryoDashboardRequests.createLatest();
     this.legendContextUrl = opts.legendContextUrl;
     this.getLegendContextData = opts.getLegendContextData || null;
     this.legendContextBodyExtra = opts.legendContextBodyExtra || null;
@@ -553,6 +554,10 @@
     var afterLayout = ex.afterLayout;
     var self = this;
     var col = this.getColorColumn();
+    var isCurrent = this._latestRequest("legend");
+    function stillSelected() {
+      return isCurrent() && self.getColorColumn() === col;
+    }
     if (!col || col === "none") {
       if (this.hideLegendPanelWhenNoCovariate) {
         this.hide();
@@ -572,26 +577,12 @@
       ? Promise.resolve().then(function () {
           return { ok: true, j: self.getLegendContextData(col) || {} };
         })
-      : fetch(this.legendContextUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(
-            (function () {
-              var body = { column: col };
-              var bodyExtra = self.legendContextBodyExtra;
-              if (bodyExtra && typeof bodyExtra === "object") {
-                Object.keys(bodyExtra).forEach(function (k) {
-                  body[k] = bodyExtra[k];
-                });
-              }
-              return body;
-            })()
-          )
-        }).then(function (r) {
-          return r.json().then(function (j) { return { ok: r.ok, j: j }; });
-        });
+      : window.CryoDashboardRequests.postJson(
+          this.legendContextUrl, Object.assign({column: col}, this.legendContextBodyExtra)
+        );
     return contextPromise
       .then(function (res) {
+        if (!stillSelected()) return;
         if (!res.ok) {
           self.hide();
           self.onModeChange(null);
@@ -682,6 +673,7 @@
         return res;
 
         function finishLegendLayout() {
+          if (!stillSelected()) return;
           self._updateRegionHeading();
           self.onModeChange(self._mode);
           if (typeof afterLayout === "function") {
@@ -693,6 +685,7 @@
         }
       })
       .catch(function () {
+        if (!stillSelected()) return;
         self.hide();
         self.onModeChange(null);
       });

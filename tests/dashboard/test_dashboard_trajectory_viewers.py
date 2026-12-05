@@ -799,22 +799,7 @@ class TestThePanelShowsTheChosenViewer:
         self.at_rest(traj)
         assert traj.state("viewer") == {"viewer": viewer}
 
-    @pytest.mark.parametrize(
-        "late",
-        [
-            "load_from_the_cache",
-            pytest.param(
-                "decode",
-                marks=pytest.mark.xfail(
-                    strict=True,
-                    raises=AssertionError,
-                    reason="a decode still running at Reset is applied to the PC1 path "
-                    "when its reply comes: 2 of the 10 positions look ready, 8 are "
-                    "offered.",
-                ),
-            ),
-        ],
-    )
+    @pytest.mark.parametrize("late", ["load_from_the_cache", "decode"])
     def test_a_slice_viewer_kept_through_a_reset_before_the_volumes_came(
         self, traj, late
     ):
@@ -1082,26 +1067,15 @@ class TestThePanelShowsTheChosenViewer:
         "tab, positions",
         [
             pytest.param("waypoint", 16, id="waypoint"),
-            pytest.param(
-                "direct",
-                6,
-                id="direct",
-                marks=pytest.mark.xfail(
-                    strict=True,
-                    raises=AssertionError,
-                    reason="each viewer chosen during the decode starts another decode "
-                    "of the path; the first one's reply, coming first, loses the render "
-                    "(no images, 'Render 6 volumes').",
-                ),
-            ),
+            pytest.param("direct", 6, id="direct"),
         ],
     )
     def test_chimerax_chosen_again_during_decode_and_render_shows_the_images(
         self, traj, tab, positions
     ):
         """Decode and render, the slice viewer chosen during the decode, then ChimeraX
-        again: the page ends with every image, nothing left to render. The replies come
-        in the order asked. Meanwhile the button names the render only while ChimeraX is
+        again: the same decode serves both viewers and the page ends with every image.
+        Meanwhile the button names the render only while ChimeraX is
         chosen. (It named the render while the slice viewer was chosen too, and the page
         could end with the ChimeraX button selected over another viewer's panel.)
         """
@@ -1127,6 +1101,7 @@ class TestThePanelShowsTheChosenViewer:
 
         traj.settle()
         self.at_rest(traj)
+        assert len(held.requests) == 1
         assert {
             "labels": labels,
             **traj.state("viewer", "showing", "ready", "decode"),

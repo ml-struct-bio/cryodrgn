@@ -1209,6 +1209,7 @@
   var colorThresholdLevel = null;
   var colorThresholdRange = null;
   var colorThresholdColorCol = null;
+  var latestFilterRequest = window.CryoDashboardRequests.createLatest();
   var explorerColorLegend = null;
   var explorerDiscreteLabelColors = {};
   var explorerCcLegendPrevMode = null;
@@ -2761,17 +2762,18 @@
       return;
     }
     syncColorHistModeCheckboxCaption();
-    fetch(pageCfg.urls.apiCovariateThresholdRows, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(body)
-    })
-      .then(jsonReply)
+    var isCurrent = latestFilterRequest("threshold");
+    function stillSelected() {
+      return isCurrent() && sc.value === body.column && colorThresholdColorCol === body.column;
+    }
+    window.CryoDashboardRequests.postJson(pageCfg.urls.apiCovariateThresholdRows, body)
       .then(function(res) {
+        if (!stillSelected()) return;
         var rows = (res.ok && res.j && Array.isArray(res.j.rows)) ? res.j.rows : fallbackRows();
         applyRowsSelection(rows, "Color threshold");
       })
       .catch(function() {
+        if (!stillSelected()) return;
         applyRowsSelection(fallbackRows(), "Color threshold");
       });
   }

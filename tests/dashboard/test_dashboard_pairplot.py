@@ -331,12 +331,6 @@ class TestPairPlotRepliesOutOfOrder:
         assert (state["upper"], state["diagonal"]) == ("hex", "pc")
         assert state["image"] == pair.server_image(state)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="the legend takes whichever reply comes last: k-means labels, then znorm "
-        "before the labels' legend has arrived, leaves the labels' switches beside a grid "
-        "coloured by znorm (the trajectory creator drops such a reply)",
-    )
     def test_a_late_legend_for_the_previous_colour_is_not_shown(self, pair):
         pair.choose_colour("UMAP1")
         with HeldReplies(

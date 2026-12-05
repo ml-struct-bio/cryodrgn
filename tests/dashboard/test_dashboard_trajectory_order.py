@@ -628,13 +628,6 @@ class TestDecodedVolumesFollowTheVisitOrder:
             "shown": named(traj.shown_volumes()),
         } == {"decodes": False, "inner ready": [False] * 8, "shown": pc1_volumes}
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="the waypoint tab chosen before the line's decode, or its render, was "
-        "answered: the late reply puts the line's volumes on the PC1 set, its points "
-        "at PC1·2 to PC1·9.",
-    )
     @pytest.mark.parametrize("answered_late", ["decode", "render"])
     def test_the_waypoint_tab_chosen_during_the_lines_decode_shows_its_own_volumes(
         self, traj, pc1_volumes, answered_late
@@ -814,18 +807,6 @@ class TestWaypointVolumesFollowTheVisitOrder:
         traj.choose_viewer("slice")
         assert traj.state("positions")["positions"] == positions
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="Reverse while the volumes of a path with a point between each two "
-        "waypoints are drawn (the first Render, or Rotate X after it): the drawing's "
-        "reply puts the slider back in the order from before the Reverse, under the "
-        "reversed list, and positions show other points' volumes. After Rotate X "
-        "nothing is owed, so they stay; after the first Render 'Decode 2 volumes and "
-        "render 3 volumes' is owed, and once it is drawn one position still shows "
-        "another point's volume, and two PC1 positions show their points decoded (#-1) "
-        "instead of their files. With the k-means set the reply does the same.",
-    )
     @pytest.mark.parametrize("drawing", ["render", "turn"], ids=["Render", "Rotate X"])
     def test_a_reverse_while_the_volumes_are_drawn_shows_each_points_volume(
         self, traj, catalog, as_shown, drawing

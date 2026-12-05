@@ -19,9 +19,9 @@
   var TRAJ_GIF_ASSEMBLE_URL = pageCfg.urls.apiLatent3dPlotGifFromPngFrames;
 
   /** A fetch reply as ``{ ok, j }``: whether it succeeded, and its JSON body. */
-  function jsonReply(r) {
-    return r.json().then(function(j) { return { ok: r.ok, j: j }; });
-  }
+  var requests = window.CryoDashboardRequests;
+  var jsonReply = requests.jsonReply;
+  var latestTrajectoryRequest = requests.createLatest();
 
   var trajectoryMode = "manual";
   var graphTraversalActive = false;
@@ -53,7 +53,6 @@
   var trajScatterPlotWatchdog = null;
   var TRAJ_SCATTER_PLOT_TIMEOUT_MS = 90000;
   var volumeGeneration = 0;
-  var volumeCacheFetchGen = 0;
   var trajectoryVolumeFetchInFlight = false;
   var trajectoryChimeraxViewRerenderInFlight = false;
   var activeVolumeJobId = null;
@@ -249,8 +248,6 @@
   var trajGifLiveLayoutBaseline = null;
   var lastZPathTxt = null;
   var holdTrajectoryZPanel = false;
-  var coordsRequestId = 0;
-  var zPanelRequestId = 0;
   var coordsDragTimer = 0;
   var lastTrajectoryVolumeCacheId = "";
   var generatedTrajectoryVolumeCount = 0;
@@ -1966,7 +1963,9 @@
    */
   function trajSessionDecodeFetch(req) {
     req = req || {};
-    var ctx = trajDecodeFetchContext || {};
+    var pendingContext = trajDecodeFetchContext;
+    var ctx = pendingContext || {};
+    var isCurrentDecode = latestTrajectoryRequest("volume decode");
     var indices = Array.isArray(req.indices) ? req.indices.slice() : [];
     var decodeJobId = ctx.decodeJobId || newDecodeJobId();
     var decodeCount = ctx.decodeCount != null ? ctx.decodeCount : indices.length;
@@ -1998,13 +1997,9 @@
     syncGenerateVolumesButtonVisibility();
     redrawTrajectoryOverlay();
 
-    return fetch(pageCfg.urls.apiTrajectoryVolumes, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    })
-      .then(jsonReply)
+    return requests.postJson(pageCfg.urls.apiTrajectoryVolumes, payload)
       .then(function(res) {
+        if (!isCurrentDecode()) return {ok: false, reason: "stale"};
         finishTrajectoryVolumeJob(decodeJobId);
         // Keep trajectoryVolumeFetchInFlight true on success so Decode/Render
         // stays on "Decoding…" until onDecodeComplete starts VTK/slice cache
@@ -2107,6 +2102,7 @@
         };
       })
       .catch(function(err) {
+        if (!isCurrentDecode()) return {ok: false, reason: "stale"};
         finishTrajectoryVolumeJob(decodeJobId);
         trajectoryVolumeFetchInFlight = false;
         syncTrajectoryUiBusy();
@@ -2121,7 +2117,7 @@
         return { ok: false, error: "Request failed." };
       })
       .finally(function() {
-        trajDecodeFetchContext = null;
+        if (trajDecodeFetchContext === pendingContext) trajDecodeFetchContext = null;
       });
   }
 
@@ -2180,6 +2176,8 @@
 
   function trajSessionRenderCacheFetch(req) {
     req = req || {};
+    var pendingContext = trajRenderFetchContext;
+    var isCurrentRender = latestTrajectoryRequest("volume cache render");
     var renderJobId = newDecodeJobId();
     var pathN = Math.max(
       trajectoryDebtPathLength(),
@@ -2219,6 +2217,7 @@
       forceAll: !!req.forceAll,
       viewSnapshot: viewSnap
     }).then(function(res) {
+      if (!isCurrentRender()) return {ok: false, reason: "stale"};
       if (!res.ok || !res.j || !res.j.ok) {
         var errText = (res.j && res.j.error) || "ChimeraX rendering failed.";
         if (res.j && res.j.need_chimerax) {
@@ -2297,16 +2296,20 @@
         displayPayload: displayPayload
       };
     }).catch(function(err) {
+      if (!isCurrentRender()) return {ok: false, reason: "stale"};
       console.error(err);
       setTrajStatus("ChimeraX rendering request failed.", false);
       return { ok: false, error: "ChimeraX rendering request failed." };
     }).finally(function() {
-      trajRenderFetchContext = null;
+      if (isCurrentRender() && trajRenderFetchContext === pendingContext) {
+        trajRenderFetchContext = null;
+      }
     });
   }
 
   function trajSessionRenderCatalogFetch(req) {
     req = req || {};
+    var pendingContext = trajRenderFetchContext;
     return new Promise(function(resolve) {
       var finished = false;
       var pollTimer = null;
@@ -2321,7 +2324,9 @@
         if (finished) return;
         finished = true;
         clearPoll();
-        trajRenderFetchContext = null;
+        if (trajRenderFetchContext === pendingContext) {
+          trajRenderFetchContext = null;
+        }
         // Do NOT clear chimeraxRendering here: an aborted older fetch must not
         // tear down a newer in-flight catalog/cache job's chrome. Pipeline
         // onRenderComplete / onRenderError / sync finally own that flag.
@@ -6111,7 +6116,7 @@
     if (!lastTrajectoryVolumeCacheId) return false;
     backend = String(backend || currentVolumeRenderBackend()).toLowerCase();
     if (backend !== "vtk" && backend !== "slice") return false;
-    var myCacheFetch = ++volumeCacheFetchGen;
+    var isCurrentCacheFetch = latestTrajectoryRequest("volume cache");
     volumeCacheFetchInFlight = true;
     // Hold Decode/Render on "Decoding…" while MRC blobs hydrate — otherwise
     // residual inactive ticks flash as "Decode and render N volumes".
@@ -6128,7 +6133,7 @@
       true
     );
     function finishCacheFetchBusy() {
-      if (myCacheFetch !== volumeCacheFetchGen) return;
+      if (!isCurrentCacheFetch()) return;
       volumeCacheFetchInFlight = false;
       trajectoryVolumeFetchInFlight = false;
       syncTrajectoryUiBusy();
@@ -6145,14 +6150,9 @@
         render_backend: backend
       };
       if (first > 0) body.first = first;
-      return fetch(pageCfg.urls.apiTrajectoryVolumes, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      })
-        .then(jsonReply)
+      return requests.postJson(pageCfg.urls.apiTrajectoryVolumes, body)
         .then(function(res) {
-          if (myCacheFetch !== volumeCacheFetchGen) return res;
+          if (!isCurrentCacheFetch()) return res;
           if (!res.ok || !res.j || !res.j.ok) return res;
           var volumes = got.volumes.concat(res.j.volumes || []);
           var slots = (got.slots && Array.isArray(res.j.slot_indices))
@@ -6177,7 +6177,7 @@
     }
     cachedVolumesFrom(0, { volumes: [], slots: [] })
       .then(function(res) {
-        if (myCacheFetch !== volumeCacheFetchGen) return;
+        if (!isCurrentCacheFetch()) return;
         // Shown in the viewer selected now: the slice and 3-D viewers show the same
         // volumes, ChimeraX none of them.
         backend = currentVolumeRenderBackend();
@@ -6239,7 +6239,7 @@
         }
       })
       .catch(function(err) {
-        if (myCacheFetch !== volumeCacheFetchGen) return;
+        if (!isCurrentCacheFetch()) return;
         console.error("[cryodrgn] cached volume request failed", err);
         setTrajStatus("Cached volume request failed.", false);
         finishCacheFetchBusy();
@@ -6253,7 +6253,7 @@
    * and "Loading volumes from cache…" end now instead of at the reply. */
   function cancelTrajectoryVolumeCacheFetch() {
     if (!volumeCacheFetchInFlight) return false;
-    volumeCacheFetchGen++;
+    latestTrajectoryRequest("volume cache");
     volumeCacheFetchInFlight = false;
     trajectoryVolumeFetchInFlight = false;
     clearVolumeViewerJobStatus();
@@ -7986,12 +7986,7 @@
     appendTrajVolumeColorPayloadFields(payload, {
       slotIndices: (opts && opts.slotIndices) || null
     });
-    return fetch(pageCfg.urls.apiTrajectoryVolumes, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    })
-      .then(jsonReply)
+    return requests.postJson(pageCfg.urls.apiTrajectoryVolumes, payload)
       .then(function(res) {
         if (opts.trackJob !== false) {
           finishTrajectoryVolumeJob(renderJobId);
@@ -8168,7 +8163,8 @@
    * (Reset and Remove indices: the default line's reply makes it stale; new axes):
    * nothing of it is shown, and the page lets go of it. A redraw that a newer redraw of
    * the cache replaced does not come here: its reply leaves the page to the newer one
-   * (cacheRedrawSeq). A decode raises volumeGeneration too; this does not look for one
+   * (the named latest-request guard). A decode also raises volumeGeneration;
+   * this check does not look for one
    * in flight. When the viewer still says it renders, no catalog render began since
    * (``catalogGen``: a catalog render's generation when the redraw began) and the
    * session's pipeline renders nothing, it ends as a failed redraw does, without a
@@ -8189,7 +8185,6 @@
   }
 
   // The redraws of the cache asked for: only the newest one's reply ends the redraw state.
-  var cacheRedrawSeq = 0;
   // The view from before the redraws in flight (a press's viewBefore). A redraw asked
   // while another is out and with no view of its own (a viewer chosen again, the level)
   // takes it over, to end with it if it fails or goes stale: the press's hold keeps it
@@ -8201,7 +8196,7 @@
     if (!viewBefore && trajectoryChimeraxViewRerenderInFlight) viewBefore = cacheRedrawViewBefore;
     cacheRedrawViewBefore = viewBefore;
     var myGen = ++volumeGeneration;
-    var myRedraw = ++cacheRedrawSeq;
+    var isCurrentRedraw = latestTrajectoryRequest("cache redraw");
     var catalogGen = manualChimeraxLoadGeneration;
     trajectoryChimeraxViewRerenderInFlight = true;
     trajVolDisplay.setChimeraxRendering(true, { rerender: true });
@@ -8226,7 +8221,7 @@
     })
       .then(function(res) {
         // A newer redraw was asked for: the flag, the job and the viewer are its to end.
-        if (myRedraw !== cacheRedrawSeq) return;
+        if (!isCurrentRedraw()) return;
         trajectoryChimeraxViewRerenderInFlight = false;
         endActiveVolumeJob();
         if (myGen !== volumeGeneration) {
@@ -8258,7 +8253,7 @@
         refreshChimeraxWarning();
       })
       .catch(function(err) {
-        if (myRedraw !== cacheRedrawSeq) return;
+        if (!isCurrentRedraw()) return;
         trajectoryChimeraxViewRerenderInFlight = false;
         endActiveVolumeJob();
         if (myGen !== volumeGeneration) {
@@ -9071,12 +9066,10 @@
     // A reply carries the volumes that fit one string of the browser's: the ids it
     // leaves ("next" on) are asked for again, and the replies put together.
     function batchOf(ids, got) {
-      return fetch(pageCfg.urls.apiVolumeViewerAnalyzeVolumesBatch, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: ids, target_d: VTK_TRANSFER_TARGET_D })
-      })
-        .then(jsonReply)
+      return requests.postJson(
+        pageCfg.urls.apiVolumeViewerAnalyzeVolumesBatch,
+        {ids: ids, target_d: VTK_TRANSFER_TARGET_D}
+      )
         .then(function(res) {
           if (!res.ok || !res.j || !res.j.ok) return res;
           Object.assign(got, res.j.volumes || {});
@@ -10471,12 +10464,7 @@
       appendChimeraxViewPayloadFields(body, viewSnap);
       // Colour fields only — server maps analyze volume ids to covariate colours.
       Object.assign(body, trajColorPayloadFields());
-      fetch(pageCfg.urls.apiVolumeViewerAnalyzeVolumesChimeraxBatch, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      })
-        .then(jsonReply)
+      requests.postJson(pageCfg.urls.apiVolumeViewerAnalyzeVolumesChimeraxBatch, body)
         .then(function(res) {
           if (cxGen !== manualChimeraxLoadGeneration) {
             notifyPipelineComplete({
@@ -10498,6 +10486,24 @@
               || (res.j && /No volume file/.test(String(res.j.error || "")));
             abortChimeraxPipeline(missingVolumeFile ? null : errText);
             return;
+          }
+          // A Reverse can change both the destination slots and which volume
+          // supplies the automatic level. Restart from the reversed snapshot
+          // before accepting any frames for the superseded order.
+          var liveIds = chimeraxCatalogRerenderSnapshot().ids;
+          if (liveIds[0] != null && liveIds[0] !== snapshot.ids[0]
+              && liveIds.length === snapshot.ids.length
+              && liveIds.every(function(id, i) {
+                return id === snapshot.ids[snapshot.ids.length - 1 - i];
+              })) {
+            var reversedOpts = pipelineRenderIndices
+              ? Object.assign({}, opts, {
+                  renderIndices: pipelineRenderIndices.map(function(i) {
+                    return liveIds.length - 1 - i;
+                  })
+                })
+              : opts;
+            if (syncManualChimeraxDisplay(reversedOpts)) return;
           }
           accumulateChimeraxChunk(offset, res.j.images || [], res);
           loadChunk(offset + chunkIds.length);
@@ -10892,6 +10898,17 @@
     if ((backend === "vtk" || backend === "chimerax") && !canUseVtkOrChimeraxBackend()) {
       ensureSliceBackendWhenVolumesMissing();
       syncTrajVolBackendChrome();
+      return;
+    }
+    var pipeline = _trajectorySessionPipeline();
+    var loadsCatalogVolumes = backend !== "chimerax" && analyzeVolumeCatalogSelectionActive();
+    if (pipeline && pipeline.isDecoding() && !loadsCatalogVolumes) {
+      // Changing the viewer does not require another decode. Slice and VTK
+      // can still load existing catalog volumes while that decode runs.
+      trajVolDisplay.setBackend(backend);
+      syncTrajVolBackendChrome();
+      syncGenerateVolumesButtonVisibility();
+      updateGenerateVolumesButtonLabel();
       return;
     }
     if (backend === "chimerax") {
@@ -15156,7 +15173,7 @@
   }
 
   function leaveManualForScatterMode(mode) {
-    coordsRequestId++;
+    latestTrajectoryRequest("path coordinates");
     manualVolumeLoadGeneration++;
     manualVolumePrefetchGeneration++;
     manualChimeraxLoadGeneration++;
@@ -16811,25 +16828,20 @@
     }
     // Keep live anchors aligned with the full catalog + Other set before Exact.
     anchorIndicesActive = waypointRows.slice();
-    var myId = ++coordsRequestId;
+    var isCurrentCoords = latestTrajectoryRequest("path coordinates");
     beginTrajectoryCoordsFetch();
     setTrajStatus("Computing exact anchor path order…", false);
-    fetch(pageCfg.urls.apiTrajectoryCoords, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Object.assign({
-        anchor_indices: waypointRows.slice(),
-        mode: "direct",
-        n_points: 0,
-        max_neighbors: currentMaxNeighbors(),
-        avg_neighbors: currentAvgNeighbors(),
-        x: sx.value,
-        y: sy.value
-      }, trajColorPayloadFields(), { anchor_path_order: "exact" }))
-    })
-      .then(jsonReply)
+    requests.postJson(pageCfg.urls.apiTrajectoryCoords, Object.assign({
+      anchor_indices: waypointRows.slice(),
+      mode: "direct",
+      n_points: 0,
+      max_neighbors: currentMaxNeighbors(),
+      avg_neighbors: currentAvgNeighbors(),
+      x: sx.value,
+      y: sy.value
+    }, trajColorPayloadFields(), { anchor_path_order: "exact" }))
       .then(function(res) {
-        if (myId !== coordsRequestId) {
+        if (!isCurrentCoords()) {
           // Superseded: drop this request's path-order busy state if still ours.
           if (pendingAnchorPathOrder === "exact") cancelAnchorPathOrderRequest();
           return;
@@ -16861,7 +16873,7 @@
         setTrajStatus("Exact shortest path order applied.", false);
       })
       .catch(function(err) {
-        if (myId !== coordsRequestId) {
+        if (!isCurrentCoords()) {
           if (pendingAnchorPathOrder === "exact") cancelAnchorPathOrderRequest();
           return;
         }
@@ -17095,6 +17107,7 @@
   function syncManualSelectionToAnchors(opts) {
     opts = opts || {};
     if (!isManualTraversalMode()) return;
+    var pendingLine = !!opts.addLine;
     if (!opts.forceInterp && !manualInterpolationArmed()) {
       syncManualAnchorsPreview();
       return;
@@ -17103,7 +17116,7 @@
       reorderManualPathPointsForDirectPath();
     }
     var session = activeTrajectorySession();
-    if (session) {
+    if (session && !pendingLine) {
       session.rebuildFromSelection({ force: true });
     }
     // Prefer path-backed selection so catalog marker.xy (true PC coords) stays
@@ -17154,6 +17167,7 @@
     // the Other set can change while the request runs. ``failure``: the message
     // shown next.
     function givePathBack(failure) {
+      if (pendingLine) return; // No tentative path was published.
       // Nothing was added, so nothing stays armed: armed, the line's points would
       // be drawn again, and Decode would count the path as being interpolated.
       manualVolumeSnapActive = false;
@@ -17182,31 +17196,35 @@
       givePathBack();
       graphTraversalFailedOn = failedBefore;
     }
-    anchorIndicesActive = rows.slice();
-    editableTrajXY = null;
-    manualTrajectoryVolumeIds = [];
-    var traversalMode = currentAnchorTraversalMode();
+    var traversalMode = pendingLine ? "direct" : currentAnchorTraversalMode();
     var wantParticleSnap = !!(
-      opts.snapVolume
-      || manualParticleSnapPathActive
+      !pendingLine && (opts.snapVolume || manualParticleSnapPathActive)
     );
     var wantDirectLine = !!(
-      opts.directLine
+      pendingLine || opts.directLine
       || (manualVolumeSnapActive && !wantParticleSnap && traversalMode === "direct")
     );
     // Direct-line densify: expand along the *current* waypoint polyline so PC /
     // catalog paths keep their displayed geometry. Do not clear first.
-    if (wantDirectLine && waypointXY && waypointXY.length >= 2) {
-      var nInterpDirect = readManualSnapNPoints();
-      var linearXY = buildLinearInterpolatedPathXY(waypointXY, nInterpDirect);
-      if (linearXY && linearXY.length >= 2) {
-        applyManualInterpolatedScatterPath(null, linearXY);
+    var nInterpDirect = wantDirectLine ? readManualSnapNPoints() : 0;
+    var linearXY = wantDirectLine && waypointXY && waypointXY.length >= 2
+      ? buildLinearInterpolatedPathXY(waypointXY, nInterpDirect)
+      : null;
+    function publishRequestedPath() {
+      anchorIndicesActive = rows.slice();
+      editableTrajXY = null;
+      manualTrajectoryVolumeIds = [];
+      if (wantDirectLine && waypointXY && waypointXY.length >= 2) {
+        if (linearXY && linearXY.length >= 2) {
+          applyManualInterpolatedScatterPath(null, linearXY);
+        } else {
+          anchorTrajXY = waypointXY;
+        }
       } else {
-        anchorTrajXY = waypointXY;
+        anchorTrajXY = null;
       }
-    } else {
-      anchorTrajXY = null;
     }
+    if (!pendingLine) publishRequestedPath();
     manualInterpScatterTrajectorySyncGen++;
     if (manualInterpScatterVisualSyncRaf) {
       cancelAnimationFrame(manualInterpScatterVisualSyncRaf);
@@ -17217,9 +17235,9 @@
     var flightGen = ++manualCoordsFlightGen;
     manualCoordsInFlight = true;
     syncTrajectoryUiBusy();
-    var myId = ++coordsRequestId;
+    var isCurrentCoords = latestTrajectoryRequest("path coordinates");
     var coordsBody = {
-      anchor_indices: anchorIndicesActive,
+      anchor_indices: rows.slice(),
       mode: traversalMode,
       max_neighbors: currentMaxNeighbors(),
       avg_neighbors: currentAvgNeighbors(),
@@ -17232,23 +17250,18 @@
     } else if (wantDirectLine) {
       // Continuous latent interpolation between anchors; display XY is owned by
       // the client linear path above so PC trajectories are not relocated.
-      coordsBody.n_points = readManualSnapNPoints();
+      coordsBody.n_points = nInterpDirect;
     } else {
       coordsBody.n_points = requestedAnchorNPoints(traversalMode);
       Object.assign(coordsBody, manualTrajectorySnapFields());
     }
-    fetch(pageCfg.urls.apiTrajectoryCoords, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Object.assign(
-        coordsBody,
-        trajColorPayloadFields(),
-        trajAnchorPathOrderFields()
-      ))
-    })
-      .then(jsonReply)
+    requests.postJson(pageCfg.urls.apiTrajectoryCoords, Object.assign(
+      coordsBody,
+      trajColorPayloadFields(),
+      trajAnchorPathOrderFields()
+    ))
       .then(function(res) {
-        if (myId !== coordsRequestId) {
+        if (!isCurrentCoords()) {
           giveOvertakenPathBack();
           return;
         }
@@ -17273,6 +17286,10 @@
         }
         // Points added: no failure is left for the neighbour counts to retry.
         forgetFailedGraphTraversal();
+        if (pendingLine) {
+          armManualInterpolation("volume");
+          publishRequestedPath();
+        }
         onTrajectoryIndicesLoaded(res.j, {
           preserveDirectLineXY: wantDirectLine
         });
@@ -17284,7 +17301,7 @@
         }
       })
       .catch(function(err) {
-        if (myId !== coordsRequestId) {
+        if (!isCurrentCoords()) {
           giveOvertakenPathBack();
           return;
         }
@@ -17298,7 +17315,7 @@
         setTrajStatus(failure, false);
       })
       .finally(function() {
-        // Clear busy even if a non-manual coords fetch bumped coordsRequestId.
+        // Clear busy even if a non-manual request superseded these coordinates.
         if (flightGen === manualCoordsFlightGen) {
           manualCoordsInFlight = false;
           syncTrajectoryUiBusy();
@@ -17679,14 +17696,7 @@
     }
   }
 
-  /**
-   * Add points between the waypoints (mode "volume": along the direct line;
-   * "graph": by graph traversal). The waypoints keep their order: a Reverse,
-   * Inexact or Exact stays.
-   */
-  function setManualInterpolationMode(mode) {
-    if (!isManualTraversalMode()) return;
-    if (trajectoryAddPointsBusy()) return;
+  function armManualInterpolation(mode) {
     var path = activeTrajectoryPath();
     if (path && path.kind === "waypoint" && typeof path.armInterpolation === "function") {
       path.armInterpolation(mode);
@@ -17700,13 +17710,24 @@
     syncTraversalAltButtons();
     syncTraversalSettingsText();
     updateGenerateVolumesButtonLabel();
+  }
+
+  /**
+   * Add points between the waypoints (mode "volume": along the direct line;
+   * "graph": by graph traversal). The waypoints keep their order: a Reverse,
+   * Inexact or Exact stays.
+   */
+  function setManualInterpolationMode(mode) {
+    if (!isManualTraversalMode() || trajectoryAddPointsBusy()) return;
+    var pendingLine = mode === "volume";
+    // A render started while the line request is pending must still see the
+    // accepted path and its volume slots, not the proposed interpolation.
+    if (!pendingLine) armManualInterpolation(mode);
     if (hasAnchorIndices() || manualSelectedVolIds.length >= 2) {
       syncManualSelectionToAnchors({
         preserveOrder: true,
         forceInterp: true,
-        // Linear densify along the current path — not particle snap.
-        snapVolume: false,
-        directLine: mode === "volume"
+        addLine: pendingLine
       });
     }
   }
@@ -18303,7 +18324,7 @@
   }
 
   function clearTrajectoryZPanel() {
-    zPanelRequestId++;
+    latestTrajectoryRequest("latent list");
     lastZPathTxt = null;
     trajZNums.textContent = "";
     trajZPre.textContent = "";
@@ -18630,7 +18651,7 @@
     if (holdTrajectoryZPanel) return;
     var catalogPayload = buildCatalogTrajectoryZPayload();
     if (catalogPayload) {
-      zPanelRequestId++;
+      latestTrajectoryRequest("latent list");
       revealTrajectoryZPanelChrome();
       applyTrajectoryZPanelFromPayload(catalogPayload);
       return;
@@ -18638,7 +18659,7 @@
     var asked = trajectoryZPanelPath();
     var rows = asked.rows;
     var pathXY = asked.xy;
-    var myId = ++zPanelRequestId;
+    var isCurrentZPanel = latestTrajectoryRequest("latent list");
     var body = null;
     if (rows && rows.length >= 2) {
       revealTrajectoryZPanelChrome();
@@ -18674,14 +18695,9 @@
       clearTrajectoryZPanel();
       return;
     }
-    fetch(pageCfg.urls.apiTrajectoryCoords, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    })
-      .then(jsonReply)
+    requests.postJson(pageCfg.urls.apiTrajectoryCoords, body)
       .then(function(res) {
-        if (myId !== zPanelRequestId) return;
+        if (!isCurrentZPanel()) return;
         if (!res.ok || !res.j) {
           if (!retried) refreshTrajectoryZPanel(true);
           return;
@@ -18695,7 +18711,7 @@
         applyTrajectoryZPanelFromPayload(res.j);
       })
       .catch(function(err) {
-        if (myId !== zPanelRequestId) return;
+        if (!isCurrentZPanel()) return;
         console.error("[cryodrgn] latent z request for the trajectory panel failed", err);
         if (!retried) refreshTrajectoryZPanel(true);
       });
@@ -18704,7 +18720,7 @@
   function clearVolumeMontage() {
     volumeGeneration++;
     stopDecodeProgressPoll();
-    coordsRequestId++;
+    latestTrajectoryRequest("path coordinates");
     trajVolColumn.innerHTML = "";
     setGeneratedVolumesState("", 0);
     editableTrajXY = null;
@@ -19028,6 +19044,28 @@
     btnAnchorRemove.setAttribute("aria-hidden", on ? "false" : "true");
   }
 
+  // Invalidate both the pipeline result and the page-side fetch adapters.
+  function cancelVolumePipelineOfReplacedPath() {
+    var pipeline = _trajectorySessionPipeline();
+    if (!pipeline || (!pipeline.isDecoding() && !pipeline.isRendering())) return;
+    var wasRendering = pipeline.isRendering();
+    latestTrajectoryRequest("volume decode");
+    latestTrajectoryRequest("volume cache render");
+    if (wasRendering) manualChimeraxLoadGeneration++;
+    pipeline.cancel();
+    finishTrajectoryVolumeJob(activeVolumeJobId);
+    trajectoryVolumeFetchInFlight = false;
+    trajDecodeFetchContext = null;
+    trajRenderFetchContext = null;
+    clearPendingCombinedRenderAfterDecode();
+    if (wasRendering) {
+      endActiveVolumeJob();
+      trajVolDisplay.setChimeraxRendering(false);
+    }
+    syncTrajectoryUiBusy();
+    clearVolumeViewerJobStatus();
+  }
+
   /**
    * A path replaced by another: the volumes decoded for it go with it. Their cache
    * slots are the old path's positions; kept, the new path read them as its own,
@@ -19039,6 +19077,7 @@
    * on its way stops here: its reply put them back under the new path as that path's.
    */
   function forgetDecodedVolumesOfReplacedPath(opts) {
+    cancelVolumePipelineOfReplacedPath();
     cancelTrajectoryVolumeCacheFetch();
     lastTrajectoryVolumeCacheId = "";
     generatedTrajectoryVolumeCount = 0;
@@ -19668,12 +19707,7 @@
   });
   btnSaveZpathWorkdir.addEventListener("click", function() {
     if (!lastZPathTxt) return;
-    fetch(pageCfg.urls.apiTrajectorySaveZpath, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ z_path_txt: lastZPathTxt })
-    })
-      .then(jsonReply)
+    requests.postJson(pageCfg.urls.apiTrajectorySaveZpath, {z_path_txt: lastZPathTxt})
       .then(function(res) {
         if (!res.ok) {
           setTrajFailure(res.j.error || "Could not save z-path.txt.");
@@ -19870,12 +19904,7 @@
     };
     if (sx && sx.value) body.x = sx.value;
     if (sy && sy.value) body.y = sy.value;
-    fetch(pageCfg.urls.apiTrajectoryRandomIndices, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    })
-      .then(jsonReply)
+    requests.postJson(pageCfg.urls.apiTrajectoryRandomIndices, body)
       .then(function(res) {
         if (!res.ok) {
           setTrajFailure((res.j && res.j.error) || "Random indices failed.");
@@ -21586,15 +21615,10 @@
 
   function assembleTrajectoryGifB64(frames, fps) {
     var durationMs = Math.max(1, Math.round(1000.0 / fps));
-    return fetch(TRAJ_GIF_ASSEMBLE_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        frames: frames,
-        durations_ms: durationMs
-      })
+    return requests.postJson(TRAJ_GIF_ASSEMBLE_URL, {
+      frames: frames,
+      durations_ms: durationMs
     })
-      .then(jsonReply)
       .then(function(res) {
         if (!res.ok) {
           throw new Error((res.j && res.j.error) ? res.j.error : "Could not assemble GIF preview.");
@@ -21761,12 +21785,7 @@
     var renderVm = chimeraxViewMatrixForRender();
     if (renderVm) rerenderPayload.view_matrix = renderVm;
     else if (renderTurns.length) rerenderPayload.view_turns = renderTurns;
-    return fetch(pageCfg.urls.apiTrajectoryVolumes, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(rerenderPayload)
-    })
-      .then(jsonReply)
+    return requests.postJson(pageCfg.urls.apiTrajectoryVolumes, rerenderPayload)
       .then(function(res) {
         if (!res.ok) {
           var msg = (res.j && res.j.error) ? res.j.error : "ChimeraX render failed.";
@@ -21803,15 +21822,11 @@
     setTrajStatus("Saving trajectory GIF…", false);
     collectTrajectoryGifFramesForExport()
       .then(function(images) {
-        return fetch(pageCfg.urls.apiTrajectorySaveGif, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            images: images,
-            fps: fps,
-            out_path: outPath
-          })
-        }).then(jsonReply);
+        return requests.postJson(pageCfg.urls.apiTrajectorySaveGif, {
+          images: images,
+          fps: fps,
+          out_path: outPath
+        });
       })
       .then(function(res) {
         if (!res.ok) {
@@ -21875,15 +21890,10 @@
     }
     var outPath = fbCurrentDir + "/" + fname;
     setTrajStatus("Saving latent z path…", false);
-    fetch(pageCfg.urls.apiTrajectorySaveZpath, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        z_path_txt: lastZPathTxt,
-        out_path: outPath
-      })
+    requests.postJson(pageCfg.urls.apiTrajectorySaveZpath, {
+      z_path_txt: lastZPathTxt,
+      out_path: outPath
     })
-      .then(jsonReply)
       .then(function(res) {
         if (!res.ok) {
           setTrajFailure(res.j.error || "Could not save z-path.txt.");
@@ -21956,20 +21966,15 @@
     if (isManualTraversalMode()) manualCustomPlotRowsRegisterPending = true;
     var anchorMode = currentAnchorTraversalMode();
     var nPointsReq = requestedAnchorNPoints(anchorMode);
-    fetch(pageCfg.urls.apiTrajectoryImportAnchors, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Object.assign({
-        server_path: serverPath,
-        x: sx.value,
-        y: sy.value,
-        mode: anchorMode,
-        n_points: nPointsReq,
-        max_neighbors: currentMaxNeighbors(),
-        avg_neighbors: currentAvgNeighbors()
-      }, trajAnchorPathOrderFields()))
-    })
-      .then(jsonReply)
+    requests.postJson(pageCfg.urls.apiTrajectoryImportAnchors, Object.assign({
+      server_path: serverPath,
+      x: sx.value,
+      y: sy.value,
+      mode: anchorMode,
+      n_points: nPointsReq,
+      max_neighbors: currentMaxNeighbors(),
+      avg_neighbors: currentAvgNeighbors()
+    }, trajAnchorPathOrderFields()))
       .then(function(res) {
         if (!res.ok) {
           manualCustomPlotRowsRegisterPending = false;
@@ -22075,7 +22080,7 @@
       volumeGeneration++;
       stopDecodeProgressPoll();
     }
-    coordsRequestId++;
+    latestTrajectoryRequest("path coordinates");
     dragEndpoint = null;
     dragPointIndex = -1;
     clearTrajGlyphOverlay();
@@ -22143,6 +22148,7 @@
 
   function resetTrajectory() {
     var wasManual = isManualTraversalMode();
+    cancelVolumePipelineOfReplacedPath();
     resetDisplayedVolumeFocusIndex();
     clearAnchorMode();
     if (wasManual) {
@@ -24277,7 +24283,7 @@
       setGeneratedVolumesState("", 0);
     }
     if (hasAnchorIndices()) {
-      var myIdA = ++coordsRequestId;
+      var isCurrentAnchorCoords = latestTrajectoryRequest("path coordinates");
       beginTrajectoryCoordsFetch();
       var anchorBody;
       if (colorsOnly) {
@@ -24310,14 +24316,9 @@
           y: sy.value
         }, trajColorPayloadFields(), trajAnchorPathOrderFields(), manualTrajectorySnapFields());
       }
-      fetch(pageCfg.urls.apiTrajectoryCoords, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(anchorBody)
-      })
-        .then(jsonReply)
+      requests.postJson(pageCfg.urls.apiTrajectoryCoords, anchorBody)
         .then(function(res) {
-          if (myIdA !== coordsRequestId) return;
+          if (!isCurrentAnchorCoords()) return;
           if (!res.ok) {
             trajectoryVolumeDisplayReorderPending = false;
             anchorPathOrderVolumeSnapshot = null;
@@ -24338,7 +24339,7 @@
           if (opts.afterReply) opts.afterReply();
         })
         .catch(function(err) {
-          if (myIdA !== coordsRequestId) return;
+          if (!isCurrentAnchorCoords()) return;
           console.error(err);
           trajectoryVolumeDisplayReorderPending = false;
           anchorPathOrderVolumeSnapshot = null;
@@ -24351,7 +24352,7 @@
       return;
     }
     if (!startXY || !endXY) return;
-    var myId = ++coordsRequestId;
+    var isCurrentCoords = latestTrajectoryRequest("path coordinates");
     beginTrajectoryCoordsFetch();
     // Arm from the polyline we are about to send so reconcile compares against
     // the true pre-snap samples (mode switch / drag), not a stale snapshot.
@@ -24373,14 +24374,9 @@
     if (editableTrajXY && editableTrajXY.length >= 2) {
       payload.traj_xy = editableTrajXY;
     }
-    fetch(pageCfg.urls.apiTrajectoryCoords, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    })
-      .then(jsonReply)
+    requests.postJson(pageCfg.urls.apiTrajectoryCoords, payload)
       .then(function(res) {
-        if (myId !== coordsRequestId) return;
+        if (!isCurrentCoords()) return;
         if (!res.ok) {
           trajectoryVolumeDisplayReorderPending = false;
           anchorPathOrderVolumeSnapshot = null;
@@ -24398,7 +24394,7 @@
         if (opts.afterReply) opts.afterReply();
       })
       .catch(function(err) {
-        if (myId !== coordsRequestId) return;
+        if (!isCurrentCoords()) return;
         console.error(err);
         trajectoryVolumeDisplayReorderPending = false;
         anchorPathOrderVolumeSnapshot = null;
@@ -25036,12 +25032,7 @@
     };
     var cacheOrder = cachedVolumeOrderAlongPath();
     if (cacheOrder) saveBody.cache_order = cacheOrder;
-    fetch(pageCfg.urls.apiTrajectorySaveVolumes, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(saveBody)
-    })
-      .then(jsonReply)
+    requests.postJson(pageCfg.urls.apiTrajectorySaveVolumes, saveBody)
       .then(function(res) {
         if (!res.ok) {
           var msg = res.j && res.j.error ? String(res.j.error) : "Could not save volumes.";

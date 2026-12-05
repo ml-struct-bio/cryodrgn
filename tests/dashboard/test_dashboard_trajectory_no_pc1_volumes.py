@@ -828,13 +828,6 @@ class TestARunWithoutItsPc1Volumes:
         apart = np.abs(np.asarray(drawn) - np.asarray(listed)).max(axis=1)
         assert np.allclose(drawn, listed, atol=2e-3), apart.round(3).tolist()
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="the k-means set chosen before the PC1 decode, or its render, was "
-        "answered: the late reply brings the decoded PC1 traversal back, and it is "
-        "drawn at the five k-means positions (a late decode also lists its ten rows).",
-    )
     @pytest.mark.parametrize("answered_late", ["decode", "render"])
     def test_the_kmeans_set_chosen_during_the_decode_shows_its_own_volumes(
         self, traj, dashboard_experiment, as_shown, answered_late

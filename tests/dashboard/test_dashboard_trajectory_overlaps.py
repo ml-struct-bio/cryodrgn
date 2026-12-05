@@ -48,6 +48,9 @@ pytestmark = pytest.mark.dashboard
 # The page's requests for the markers of the analyze volumes on the plot's axes.
 _MARKERS = "**/api/volume_viewer/analyze_markers?**"
 
+# The catalog requested before the initial markers, and retried after failure.
+_CATALOG = "**/api/volume_viewer/analyze_volumes?**"
+
 # The page's requests for the points of the plot, on the axes and colour chosen.
 _PLOT = "**/api/scatter?**"
 
@@ -695,6 +698,170 @@ class TestTrajectoryPageKeepsTheLastChoice:
             "error_line": "",
         }
         np.testing.assert_allclose(traj.path_xy(), places, atol=1e-3)
+
+
+class TestTrajectoryPlotAndCatalogOverlaps:
+    """Redraws and tab choices before the plot or its catalog has finished loading."""
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="A color redraw that overtakes the axis redraw never asks for markers "
+        "on the new axes and leaves the PC1 path at its old coordinates.",
+    )
+    def test_a_colour_change_during_an_axis_change_draws_the_new_axes_markers(
+        self, traj, dashboard_experiment
+    ):
+        """The color is chosen before the first scatter for the new axis can draw."""
+        asked = _markers_asked(traj)
+        with HeldReplies(
+            traj.page, _PLOT, lambda r: "x=z0" in r.url and "color=labels" not in r.url
+        ) as plot, traj.overlapping():
+            traj.choose("sx", "z0")
+            plot.wait_for(1)
+            traj.choose_colour("labels")
+            traj.wait_state(
+                "s.plot_colour === 'k-means labels' && s.busy.indexOf('plot') < 0"
+            )
+        traj.settle()
+
+        assert {
+            "marker queries": asked,
+            **traj.state("axes", "list_ids", "error_line"),
+            "drawn at": drawn_at(
+                traj,
+                places=pc1_places(dashboard_experiment, "z0", "PC2"),
+                particles=pc1_particles(dashboard_experiment, "z0", "PC2"),
+                old_places=pc1_places(dashboard_experiment, "PC1", "PC2"),
+            ),
+        } == {
+            "marker queries": ["x=z0&y=PC2"],
+            "axes": ["z0", "PC2"],
+            "list_ids": PC1,
+            "error_line": "",
+            "drawn at": "places",
+        }
+
+    @pytest.mark.parametrize("held_reply", ["scatter", "markers"])
+    def test_nearest_uses_the_new_axes_when_colour_changes_before_markers(
+        self, traj, dashboard_experiment, held_reply
+    ):
+        traj.choose_tab("direct")
+        traj.choose_interpolation("nearest")
+        old_ends = traj.path_xy()[[0, -1]]
+        old_scatter = dashboard_experiment.plot_df[["PC1", "PC2"]].to_numpy()
+        rows = np.linalg.norm(old_ends[:, None] - old_scatter, axis=2).argmin(axis=1)
+        np.testing.assert_allclose(old_ends, old_scatter[rows], atol=1e-3)
+        new_ends = dashboard_experiment.plot_df[["z0", "PC2"]].to_numpy()[rows]
+        paths = requests_to(traj, "/api/trajectory_coords")
+        with HeldReplies(
+            traj.page,
+            _PLOT if held_reply == "scatter" else _MARKERS,
+            lambda r: "x=z0" in r.url and "color=labels" not in r.url,
+        ) as held, traj.overlapping():
+            traj.choose("sx", "z0")
+            held.wait_for(1)
+            if held_reply == "markers":
+                traj.wait_drawn()
+            traj.choose_colour("labels")
+            traj.wait_state(
+                "s.plot_colour === 'k-means labels' && s.busy.indexOf('plot') < 0"
+            )
+            traj.wait_drawn()
+        traj.settle()
+
+        ends = [
+            [p["start"], p["end"]]
+            for p in paths
+            if p["mode"] == "nearest" and (p["x"], p["y"]) == ("z0", "PC2")
+        ]
+        assert ends, paths
+        np.testing.assert_allclose(
+            ends, np.broadcast_to(new_ends, (len(ends), 2, 2)), atol=1e-3
+        )
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="Choosing Direct before the initial markers arrive leaves the ends "
+        "on the plot's long axis, even after the PC1 end volumes appear at those slots.",
+    )
+    def test_pc1_ends_match_the_path_when_direct_is_chosen_before_initial_markers(
+        self, browser_page, stand_in_server, dashboard_experiment
+    ):
+        traj = TrajectoryPage(
+            browser_page, stand_in_server["url"], zdim=stand_in_server["zdim"]
+        )
+        with HeldReplies(browser_page, _MARKERS, _first(lambda request: True)) as held:
+            with traj.overlapping():
+                traj.open_until("s.axes.join() === 'PC1,PC2'")
+                held.wait_for(1)
+                traj.choose_tab("direct")
+                traj.wait_state("s.tab === 'direct'")
+                traj.wait_drawn()
+        traj.settle()
+
+        ends = pc1_places(dashboard_experiment, "PC1", "PC2")[[0, -1]]
+        state = traj.state("tab", "positions", "error_line")
+        path = traj.path_xy()
+        assert {
+            "tab": state["tab"],
+            "error_line": state["error_line"],
+            "end volumes": state["positions"][:1] + state["positions"][-1:],
+            "path ends at the samples": len(path) >= 2
+            and bool(np.allclose(path[[0, -1]], ends, atol=1e-3)),
+        } == {
+            "tab": "direct",
+            "error_line": "",
+            "end volumes": ["PC1 vol1", "PC1 vol10"],
+            "path ends at the samples": True,
+        }, path
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="After a catalog failure, recoloring, changing axes, visiting Direct, "
+        "and returning to Waypoint, Reset leaves the four-point path with no ticks.",
+    )
+    def test_reset_after_a_failed_catalog_and_tab_walk_leaves_no_waypoints(
+        self, browser_page, stand_in_server, browser_problems
+    ):
+        browser_problems.allow(
+            r"HTTP 500 GET /api/volume_viewer/analyze_volumes",
+            r"analyze volume catalog request failed",
+        )
+        traj = TrajectoryPage(
+            browser_page, stand_in_server["url"], zdim=stand_in_server["zdim"]
+        )
+        with HeldReplies(browser_page, _CATALOG) as held:
+            with traj.overlapping():
+                traj.open_until("s.axes.join() === 'PC1,PC2'")
+                held.wait_for(1)
+                held.fail(0)
+            traj.settle()
+            traj.choose_colour("labels")
+            traj.choose_axes("UMAP1", "UMAP2")
+            traj.choose_tab("direct")
+            with traj.overlapping():
+                traj.choose_tab("waypoint")
+                held.wait_for(2)
+                held.fail(1)
+            traj.settle()
+            with traj.overlapping():
+                traj.reset()
+                held.wait_for(3)
+                held.fail(2)
+        traj.settle()
+
+        assert traj.state("tab", "path_points", "ticks", "list_ids", "error_line") == {
+            "tab": "waypoint",
+            "path_points": 0,
+            "ticks": 0,
+            "list_ids": [],
+            "error_line": (
+                "Could not load analyze volumes for manual selection: simulated failure"
+            ),
+        }
 
 
 class TestTrajectoryPageWithDecodedVolumes:
@@ -1389,18 +1556,6 @@ class TestTheIsoLevelIsTheFirstVolumes:
             "every image drawn again": {f"pc1:{i}": whole for i in range(10)},
         }
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason=(
-            "ChimeraX viewer alone, the path drawn and reversed: Rotate X asks for the "
-            "level of the new first point, PC1·10 (its first request carries none). "
-            "Reversed back while that request is out, the page does not take the level "
-            "its reply brings and goes on asking: the turn's other requests carry no "
-            "level either, and each is drawn at the level of its own first volume, "
-            "while the slider keeps PC1·1's."
-        ),
-    )
     def test_a_turn_reversed_back_while_it_asks_for_the_level_is_drawn_at_one_level(
         self, traj
     ):

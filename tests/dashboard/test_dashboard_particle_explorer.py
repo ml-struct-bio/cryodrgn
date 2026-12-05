@@ -1230,13 +1230,6 @@ class TestExplorerKeepsTheLastChoice:
         _check(settled["plot"], colour="znorm", colour_kind="continuous", note="")
         assert settled["plot"]["drawing"] is False
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="The reply to a replaced threshold request is applied when it arrives:"
-        " the selection then holds the particles of the first threshold while the"
-        " legend shows the second (applyExplorerContinuousFilter in"
-        " particle_explorer_page.js does not check that its request is the latest).",
-    )
     def test_a_second_threshold_wins_over_a_late_first_reply(self, explorer, table):
         explorer.choose_colour("znorm")
         route = "**/api/covariate_threshold_rows"

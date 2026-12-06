@@ -958,11 +958,7 @@
   TrajectoryVolumeState.prototype.decodeRenderDebts = function (backend) {
     backend = String(backend || "chimerax").toLowerCase();
     var renderIndices = this.inactiveTickIndices(backend);
-    var decodeIndices = [];
-    for (var i = 0; i < renderIndices.length; i++) {
-      var idx = renderIndices[i];
-      if (!this.slotDecodedForDebt(idx, backend)) decodeIndices.push(idx);
-    }
+    var decodeIndices = this.decodeDebtIndices(backend);
     return {
       decode: decodeIndices.length,
       render: renderIndices.length,

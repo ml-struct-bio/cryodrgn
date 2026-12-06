@@ -448,6 +448,21 @@ class TestTrajectoryCreatorJourneys:
         traj.reset()
         assert traj.state(*OPENED) == opened
 
+    def test_particles_typed_on_the_waypoint_tab_each_get_a_slider_position(self, traj):
+        """Six particles typed on the waypoint tab join its ten PC1 volumes: the list, the
+        volume slider and the button all count sixteen positions, none of them ready
+        yet.
+        """
+        traj.type_anchors(SIX)
+        state = traj.state("path_points", "slider_shown", "ticks", "ready", "decode")
+        assert state == {
+            "path_points": 16,
+            "slider_shown": True,
+            "ticks": 16,
+            "ready": [False] * 16,
+            "decode": "Decode 6 volumes and render 16 volumes",
+        }
+
     @pytest.mark.parametrize("taken_off", ["its button", "the Other set", "PC1"])
     def test_the_particle_nearest_a_pc1_sample_typed_is_a_waypoint_of_its_own(
         self, traj, catalog, plot_xy, pc1_volumes, taken_off

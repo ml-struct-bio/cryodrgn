@@ -425,25 +425,51 @@ class TestRenderedVolumes:
             "error_line": "",
         }
 
-    @pytest.mark.parametrize(
-        "take_away", ["reset", "another particle set", "the set taken off"]
-    )
-    def test_reset_takes_back_the_controls_that_need_images(self, traj, take_away):
-        """Reset, PC2 (not rendered yet) chosen instead of PC1, or PC1 taken off: the
-        images are gone, and the controls that need them must go with them.
+    @pytest.mark.parametrize("take_away", ["another particle set", "the set taken off"])
+    def test_another_path_takes_back_the_controls_that_need_images(
+        self, traj, take_away
+    ):
+        """PC2 (not rendered yet) chosen instead of PC1, or PC1 taken off: the images
+        are gone, and the controls that need them must go with them.
         """
         traj.decode()
-
-        if take_away == "reset":
-            traj.reset()
-        else:
-            traj.toggle_particle_set(
-                "pc1" if take_away == "the set taken off" else "pc2"
-            )
-
+        traj.toggle_particle_set("pc1" if take_away == "the set taken off" else "pc2")
         assert traj.comes_to("!s.enabled.gif && !s.enabled.gallery"), controls(
             traj.state("enabled"), ("gif", "gallery")
         )
+
+    @pytest.mark.parametrize("viewer", ["chimerax", "slice", "vtk"])
+    @pytest.mark.parametrize("rendered", ["the PC1 volumes", "typed waypoints"])
+    def test_reset_keeps_the_images_already_rendered(
+        self, traj, pc1_volumes, rendered, viewer
+    ):
+        """The ten PC1 volumes rendered, on their own or on a path through typed
+        waypoints decoded with ChimeraX chosen, then Reset with any viewer chosen: their
+        images are kept, so a GIF can be recorded, and ChimeraX shows them, with
+        nothing left to render. (With ChimeraX chosen, Reset dropped them and offered to
+        render the ten volumes again; the slice and 3-D viewers kept them.)
+        """
+        if rendered == "typed waypoints":
+            traj.type_anchors(SIX)
+
+        traj.decode()
+
+        if viewer != "chimerax":
+            traj.choose_viewer(viewer)
+
+        traj.reset()
+        assert controls(traj.state("enabled"), ["gif"]) == {"gif": True}
+
+        if viewer != "chimerax":
+            traj.choose_viewer("chimerax")
+
+        assert traj.state("viewer", "showing", "ready", "decode") == {
+            "viewer": "chimerax",
+            "showing": "image",
+            "ready": [True] * 10,
+            "decode": "Decode and render volumes",
+        }
+        assert named(traj.shown_volumes()) == pc1_volumes
 
 
 class TestTheInteractiveViewers:
@@ -1942,8 +1968,9 @@ class TestFailuresAreShown:
         keeps one for 2 h, 32 at most, none after a restart), or the files of the decode
         deleted: Rotate X or Save names the failure, and the line's eight points are
         owed, with Decode/Render free and Save off (its ends keep their catalog volumes);
-        a decode brings them back. (Every tick stayed ready and Decode/Render off, and
-        Save of the deleted files stayed offered, to fail again.)
+        a decode brings them back. The slider goes back to a point still ready, and the
+        point highlighted on the plot goes with it. (Every tick stayed ready and
+        Decode/Render off, and Save of the deleted files stayed offered, to fail again.)
         """
         browser_problems.allow(r"HTTP 400 POST /api/trajectory_(save_)?volumes")
         told = {
@@ -1977,6 +2004,8 @@ class TestFailuresAreShown:
             "error_line": told[gone],
             "enabled": {"decode": True, "save_volumes": False},
         }
+        at = traj.state("active_tick", "highlighted")
+        assert at["highlighted"] == [str(at["active_tick"] + 1)]
         monkeypatch.undo()
         traj.decode_all()
         assert named(traj.shown_volumes()) == line

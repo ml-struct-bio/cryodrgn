@@ -203,11 +203,7 @@
    */
   TrajectorySession.prototype.decodeRenderDebts = function () {
     var renderIndices = this.inactiveVolumeTickIndices();
-    var decodeIndices = [];
-    for (var i = 0; i < renderIndices.length; i++) {
-      var idx = renderIndices[i];
-      if (!this.isSlotDecoded(idx)) decodeIndices.push(idx);
-    }
+    var decodeIndices = this.decodeDebtIndices();
     return {
       decode: decodeIndices.length,
       render: renderIndices.length,
@@ -479,7 +475,7 @@
   };
 
   /**
-   * Mirror VolumeState into the page cache (``lastVolumePayload``, stale map, etc.).
+   * Mirror VolumeState into the page cache (stale map, etc.).
    */
   TrajectorySession.prototype.syncVolumeCache = function () {
     if (!this._volumes || typeof this.hooks.syncVolumeCache !== "function") return this;

@@ -178,15 +178,18 @@ class TestTrajectoryPageKeepsTheLastChoice:
             "discrete_legend_shown": False,
         }
 
-    def test_two_quick_key_presses_on_the_point_count_leave_menu_and_path_agreeing(
+    def test_two_quick_changes_of_the_point_count_leave_menu_and_path_agreeing(
         self, traj
     ):
-        """Direct tab, the point-count menu focused, Arrow Up twice before the first path has
-        come back. Whichever count the page settles on, the menu must show it."""
+        """Direct tab, the point-count menu focused and changed, then Arrow Up before the
+        first path has come back. Whichever count the page settles on, the menu must show
+        it. (The first change is chosen in the menu: on macOS, Arrow Up on a menu opens
+        it instead of changing it.)"""
         traj.choose_tab("direct")
+        count = int(traj.state("points_menu")["points_menu"])
         with HeldReplies(traj.page, _PATH) as held:
             traj.page.focus("#n-points")
-            traj.page.keyboard.press("ArrowUp")
+            traj.page.select_option("#n-points", str(count + 1))
             held.wait_for(1)
             traj.page.keyboard.press("ArrowUp")
         traj.settle()

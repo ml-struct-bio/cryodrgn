@@ -552,6 +552,7 @@
       preloadCpus: {{ preload_cpus | tojson }},
       chimeraxCpusDefault: {{ chimerax_cpus_default | tojson }},
       trajDecodeGpuCount: {{ traj_decode_gpu_count | tojson }},
+      nParticles: {{ n_particles | tojson }},
       urls: {
         volumeRaycastVtkBundle: {{ url_for('static', filename='js/volume_raycast_vtk.bundle.js') | tojson }},
         apiTrajectoryVolumesDecodeProgress: {{ url_for('api_trajectory_volumes_decode_progress') | tojson }},

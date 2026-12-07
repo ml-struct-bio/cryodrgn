@@ -1454,6 +1454,10 @@ def api_preload_images():
 
     POST with ``{"invalidate_cache": true}`` drops server-side thumbnails for this
     experiment epoch (used when the browser clears its local preload state).
+
+    A delta request may list the rows the page already holds as ``have_rows``: the
+    reply then brings the page's cache up to ``cache_size`` with rows it does not hold,
+    whatever axes or earlier page those rows were cached for.
     """
     e: DashboardExperiment = g.dashboard_exp
     if request.method == "POST":
@@ -1520,7 +1524,18 @@ def api_preload_images():
                 )
             if not initial_list:
                 initial_list = None
+        raw_have = data.get("have_rows")
+        if raw_have is None:
+            have_rows = None
+        elif not isinstance(raw_have, list):
+            return jsonify(error="have_rows must be a JSON array of integers."), 400
+        else:
+            try:
+                have_rows = {int(r) for r in raw_have}
+            except (TypeError, ValueError):
+                return jsonify(error="have_rows must be a JSON array of integers."), 400
     else:
+        have_rows = None
         xcol = request.args.get("x", "")
         ycol = request.args.get("y", "")
         response_mode = str(request.args.get("response_mode") or "full")
@@ -1641,6 +1656,53 @@ def api_preload_images():
             global_indices,
             96,
             src=img_src,
+        )
+
+    if delta_response and have_rows is not None:
+        # Top up what the page holds, which need not be this key's list: the page keeps
+        # one cache across axes and reloads, the server one list per axes.
+        cached_rows, cached_imgs, cached_elapsed = PRELOAD_CACHE.get(key) or (
+            [],
+            [],
+            0.0,
+        )
+        t0 = time.monotonic()
+        n_add = min(max_images - len(have_rows), MAX_PRELOAD_IMAGES_PER_HTTP_RESPONSE)
+        add_rows: list[int] = []
+        add_imgs: list[str] = []
+        if n_add > 0:
+            for r, img in zip(cached_rows, cached_imgs):
+                if len(add_rows) == n_add:
+                    break
+                if r not in have_rows:
+                    add_rows.append(r)
+                    add_imgs.append(img)
+        new_rows: list[int] = []
+        if n_add > len(add_rows):
+            new_rows, new_global_indices = sample_plot_df_rows_for_preload(
+                e,
+                xcol,
+                ycol,
+                restrict_to_rows=preload_restrict_list,
+                exclude_rows=list(have_rows.union(cached_rows)),
+                max_images=n_add - len(add_rows),
+            )
+            if new_global_indices:
+                new_imgs = _encode_indices(new_global_indices)
+                add_rows += new_rows
+                add_imgs += new_imgs
+                cached_rows = cached_rows + new_rows
+                cached_imgs = cached_imgs + new_imgs
+        batch_elapsed = round(time.monotonic() - t0, 1)
+        elapsed = round(cached_elapsed + batch_elapsed, 1)
+        if new_rows:
+            PRELOAD_CACHE[key] = (cached_rows, cached_imgs, elapsed)
+        return _preload_json(
+            rows=add_rows,
+            images=add_imgs,
+            elapsed=elapsed,
+            total_cached=len(have_rows) + len(add_rows),
+            batch_elapsed=batch_elapsed,
         )
 
     cached = PRELOAD_CACHE.get(key)

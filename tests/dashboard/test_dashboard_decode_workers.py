@@ -192,8 +192,23 @@ def temporary_folder_of_its_own(tmp_path, monkeypatch: pytest.MonkeyPatch) -> st
     monkeypatch.setattr(tempfile, "tempdir", str(tmp))
     monkeypatch.setattr(tempdirs, "_root", None)
     monkeypatch.setattr(tempdirs, "_root_pid", None)
+    monkeypatch.setattr(tempdirs, "_removed_at_exit", False)
 
     return tempdirs.session_root()
+
+
+def test_no_temporary_folder_is_made_once_the_dashboard_removed_its_own(
+    temporary_folder_of_its_own,
+):
+    """As the dashboard exits it removes its folder; a request that still runs then (its
+    decode was just ended) used to make a new one, which stayed: Ctrl-C while decoding
+    left a ``cryodrgn_dashboard_*`` folder behind."""
+    tmp = os.path.dirname(temporary_folder_of_its_own)
+    tempdirs.make_tempdir("cryodrgn_trajectory_mrc_")
+    tempdirs._remove_at_exit()
+    with pytest.raises(tempdirs.DashboardStopping):
+        tempdirs.make_tempdir("cryodrgn_trajectory_mrc_")
+    assert os.listdir(tmp) == []
 
 
 @pytest.fixture

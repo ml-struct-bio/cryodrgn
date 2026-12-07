@@ -377,12 +377,6 @@ class TestPairPlotLegendLayout:
         assert box["histogram_height"] > 160
         assert 0 <= box["histogram_to_controls"] <= 24
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="opening the palette menu takes room from the histogram, which keeps its "
-        "height and is drawn over the menu: the first six palettes (Viridis to "
-        "Greens), 'Use as maximum' and the menu's own title cannot be clicked",
-    )
     def test_the_open_palette_menu_is_not_covered_by_the_histogram(self, pair):
         pair.choose_colour("znorm")
         pair.open_palette_menu()

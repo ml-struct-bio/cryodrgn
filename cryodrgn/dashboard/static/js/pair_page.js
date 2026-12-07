@@ -55,6 +55,12 @@
     select: pairPaletteSelect,
     hiddenClass: "pairplot-palette-select--hidden-during-plot-render"
   });
+  // The open menu takes room from the histogram above it: fit the histogram (drawn at a
+  // height in pixels) to what is left, or it is drawn over the menu's first entries.
+  // (Plotly redraws it a moment later; until then the box clips it, see pair_grid.html.)
+  if (pairPaletteToggle) {
+    pairPaletteToggle.addEventListener("click", syncPairContinuousHistogramLayout);
+  }
 
   /** Pixel width of the discrete 2-col switch grid; drives continuous histogram column width. */
   var pairLegendMiddleWidthPx = null;

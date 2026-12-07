@@ -34,6 +34,13 @@ _lock = threading.Lock()
 _root: str | None = None
 _root_pid: int | None = None
 _atexit_registered = False
+# Set once the process removes its root as it exits: threads that still run then (a
+# request whose decode was just ended) must not make another, which nothing removes.
+_removed_at_exit = False
+
+
+class DashboardStopping(RuntimeError):
+    """A temporary folder asked for after the dashboard removed its own as it ends."""
 
 
 def _host_tag() -> str:
@@ -45,11 +52,13 @@ def session_root() -> str:
     global _root, _root_pid, _atexit_registered
     with _lock:
         pid = os.getpid()
+        if _removed_at_exit and _root_pid in (None, pid):
+            raise DashboardStopping("The dashboard is stopping.")
         if _root is None or _root_pid != pid or not os.path.isdir(_root):
             _root = tempfile.mkdtemp(prefix=f"{_ROOT_PREFIX}{_host_tag()}_{pid}_")
             _root_pid = pid
             if not _atexit_registered:
-                atexit.register(remove_session_root)
+                atexit.register(_remove_at_exit)
                 _atexit_registered = True
 
         return _root
@@ -61,16 +70,35 @@ def make_tempdir(prefix: str) -> str:
 
 
 def remove_session_root() -> None:
-    """Delete this process's temporary folders (registered with :mod:`atexit`)."""
-    global _root, _root_pid
+    """Delete this process's temporary folders; a new root is made when one is needed
+    again."""
+    _remove(at_exit=False)
+
+
+def _remove_at_exit() -> None:
+    """:func:`remove_session_root` as the process exits (registered with :mod:`atexit`):
+    no other root is made afterwards (:class:`DashboardStopping`)."""
+    _remove(at_exit=True)
+
+
+def _remove(at_exit: bool) -> None:
+    global _root, _root_pid, _removed_at_exit
     with _lock:
         root, pid = _root, _root_pid
         # A forked child inherits the parent's root: only its creator removes it.
-        if root is None or pid != os.getpid():
+        if pid is not None and pid != os.getpid():
             return
+        _removed_at_exit = _removed_at_exit or at_exit
         _root = _root_pid = None
 
-    shutil.rmtree(root, ignore_errors=True)
+    if root is None:
+        return
+    # A file written into the folder while it is removed would keep it: try again.
+    for _ in range(3):
+        shutil.rmtree(root, ignore_errors=True)
+        if not os.path.exists(root):
+            return
+        time.sleep(0.05)
 
 
 def _pid_alive(pid: int) -> bool:

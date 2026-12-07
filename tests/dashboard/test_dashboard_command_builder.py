@@ -433,6 +433,7 @@ UNITS = {
         "--batch-size-hps": "images",
         "--batch-size-known-poses": "images",
         "--batch-size-sgd": "images",
+        "--pose-only-phase": "images",
     },
     "abinit_het_old": {**_TRAINED, "--l-ramp-epochs": "epochs"},
     "abinit_homo_old": {**_TRAINED, "--l-ramp-epochs": "epochs"},
@@ -448,14 +449,6 @@ UNITS = {
         "--test-batch-size": "images",
         "--epochs": "epochs",
     },
-}
-#: Units the site shows beside numbers that count something else: a defect.
-WRONG_UNITS = {
-    # --pose-only-phase counts images, --n-frequencies-per-epoch counts frequencies
-    "abinit": {"--pose-only-phase": "epochs", "--n-frequencies-per-epoch": "epochs"},
-    # -N is a number of volumes: the schema takes it for -n, the number of epochs
-    "analyze_landscape": {"-N": "total epochs"},
-    "analyze_landscape_full": {"-N": "total epochs"},
 }
 _AI = {
     "label": "cryoDRGN-AI manuscript",
@@ -554,8 +547,10 @@ class TestPublishedBuilder(_FormsOfEveryCommand):
             c: MANUSCRIPT.get(c, "none") for c in COMMANDS
         }
 
-    @known_defect("the unit is taken from the option's name, not from what it counts")
     def test_the_unit_beside_a_number_says_what_it_counts(self, forms):
+        """``-N`` of the landscape commands counts volumes, not epochs (as ``-n`` does);
+        ``--pose-only-phase`` counts images and ``--n-frequencies-per-epoch``
+        frequencies, though their names hold "epoch"."""
         units = {
             c: {
                 f["option"] or f["label"]: f["unit"]
@@ -564,14 +559,7 @@ class TestPublishedBuilder(_FormsOfEveryCommand):
             }
             for c in COMMANDS
         }
-        wrong = {
-            c: {key: units[c].pop(key) for key in set(units[c]) - set(UNITS[c])}
-            for c in COMMANDS
-        }
         assert units == UNITS
-        assert {c: shown for c, shown in wrong.items() if shown} == WRONG_UNITS
-        if WRONG_UNITS:
-            raise KnownDefect(WRONG_UNITS)
 
     def test_options_carry_the_short_name_their_help_gives_them(self, forms):
         names = {field["option"]: field["name"] for field in forms["abinit"]["fields"]}

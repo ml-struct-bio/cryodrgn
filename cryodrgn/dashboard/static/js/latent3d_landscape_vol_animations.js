@@ -1453,8 +1453,15 @@
         previewGrid.innerHTML = "";
         syncPreviewRegion();
       }
+      // The letters on the plot, so that each preview carries its volume's letter (the
+      // server's own lettering follows the volume numbers, not the order chosen).
+      var volLabels = {};
+      vols.forEach(function(v) {
+        if (volMontageLabel[v] !== undefined) volLabels[v] = volMontageLabel[v];
+      });
       var animPayload = {
         vol_indices: vols,
+        vol_labels: volLabels,
         mode: currentGifMode(),
         gif_frames: parseInt(gifFrames.value, 10) || 20,
         chimerax_cpus: cpus,
@@ -1504,11 +1511,10 @@
         }
         teardownPreviews();
         previewGrid.innerHTML = "";
-        // For cycle_segments we only get back letters; invert the backend montage-label
-        // mapping using the same sorted volume list we sent to the backend.
+        // For cycle_segments we only get back letters: those sent with the volumes.
         var labelToVolByBackend = {};
         for (var li = 0; li < vols.length; li++) {
-          labelToVolByBackend[montageLabelAt(li)] = vols[li];
+          labelToVolByBackend[volLabels[vols[li]] || montageLabelAt(li)] = vols[li];
         }
         j.items.forEach(function(it) {
           var fig = document.createElement("figure");

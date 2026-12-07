@@ -455,6 +455,9 @@
     height: 100%;
     min-width: 0;
     min-height: 0;
+    /* A plot drawn for a taller box (before Plotly redraws it for this one) stays
+       inside it, not over the palette menu below. */
+    overflow: hidden;
   }
   .pairplot-color-legend-aside .cryo-cc-legend__footer--continuous {
     display: flex;

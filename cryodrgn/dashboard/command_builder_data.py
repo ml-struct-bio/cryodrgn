@@ -44,22 +44,23 @@ def default_outdir_for_command(cmd: str, workdir: str | None = None) -> str:
 
 
 def arg_is_num_epochs(arg: object) -> bool:
-    """True for ``-n`` / ``--num-epochs`` (total training epoch count)."""
+    """True for ``-n`` / ``--num-epochs`` (total training epoch count).
+
+    Short flags keep their case: ``-N`` is another option (e.g. a number of volumes).
+    """
     if not isinstance(arg, dict):
         return False
     cli = arg.get("cli")
     if not isinstance(cli, (list, tuple)):
         return False
-    flags = {str(flag).lower() for flag in cli}
-    return "-n" in flags or "--num-epochs" in flags
-
-
-_EPOCH_COUNT_FLAGS = frozenset({"--pose-only-phase"})
+    flags = {str(flag) for flag in cli}
+    return "-n" in flags or "--num-epochs" in {flag.lower() for flag in flags}
 
 
 def arg_is_epoch_denominated(arg: object) -> bool:
-    """True when any CLI flag name contains ``epoch`` (value is a count of epochs)."""
-    if arg_is_num_epochs(arg):
+    """True when a CLI flag name contains ``epoch`` (value is a count of epochs), but
+    not ``per-epoch``: such a value counts something else, added at each epoch."""
+    if arg_is_num_epochs(arg) or arg_is_image_count(arg):
         return False
     if not isinstance(arg, dict):
         return False
@@ -68,9 +69,23 @@ def arg_is_epoch_denominated(arg: object) -> bool:
         return False
     for flag in cli:
         s = str(flag).lower()
-        if s in _EPOCH_COUNT_FLAGS or "epoch" in s:
+        if "epoch" in s and "per-epoch" not in s:
             return True
     return False
+
+
+#: Options that count images without being a batch size.
+_IMAGE_COUNT_FLAGS = frozenset({"--pose-only-phase"})
+
+
+def arg_is_image_count(arg: object) -> bool:
+    """True for an option that counts images seen in training, not a batch size."""
+    if not isinstance(arg, dict):
+        return False
+    cli = arg.get("cli")
+    if not isinstance(cli, (list, tuple)):
+        return False
+    return any(str(flag).lower() in _IMAGE_COUNT_FLAGS for flag in cli)
 
 
 def arg_has_unit_suffix(arg: object) -> bool:
@@ -79,6 +94,7 @@ def arg_has_unit_suffix(arg: object) -> bool:
         arg_is_num_epochs(arg)
         or arg_is_epoch_denominated(arg)
         or arg_is_batch_size_denominated(arg)
+        or arg_is_image_count(arg)
     )
 
 

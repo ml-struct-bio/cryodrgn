@@ -1124,8 +1124,15 @@
       previewGrid.innerHTML = "";
       syncPreviewRegion();
     }
+    // The letters on the plot, so that each preview carries its volume's letter (the
+    // server's own lettering follows the volume numbers, not the order chosen).
+    var volLabels = {};
+    vols.forEach(function(v) {
+      if (volMontageLabel[v] !== undefined) volLabels[v] = volMontageLabel[v];
+    });
     var animPayload = {
       vol_indices: vols,
+      vol_labels: volLabels,
       mode: currentGifMode(),
       gif_frames: parseInt(gifFrames.value, 10) || 20,
       chimerax_cpus: cpus,
@@ -1466,9 +1473,11 @@
             plotPromise = Plotly.restyle(
               gd,
               {
-                marker: d0.marker,
-                hovertemplate: d0.hovertemplate,
-                customdata: d0.customdata,
+                // restyle takes one value per trace: an array of rows unwrapped
+                // would give every point the first row.
+                marker: [d0.marker],
+                hovertemplate: [d0.hovertemplate],
+                customdata: [d0.customdata],
               },
               [0]
             ).catch(function() {

@@ -881,11 +881,6 @@ class TestTrajectoryCreatorJourneys:
             start = stop
         assert not shorter, shorter
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="A restored Other particle has a slider position but no latent list entry.",
-    )
     def test_an_other_particle_put_back_is_listed_at_its_restored_position(
         self, traj, catalog, plot_xy
     ):
@@ -1707,6 +1702,36 @@ class TestTrajectoryCreatorJourneys:
             "s.list_ids.length === s.path_points && s.path_points === s.ticks"
         ), traj.state("list_ids", "path_points", "ticks")
 
+    @pytest.mark.parametrize("order", ["preserve", "heuristic"])
+    def test_a_random_particle_taken_off_and_put_back_is_listed_again(
+        self, traj, order
+    ):
+        """Direct tab, random indices in a visit order, then one of them taken off in
+        the particle sets and put back. The path, its slider and the button took it
+        back, but the list kept the path without it: a removal asked for the list
+        again, an addition did not.
+        """
+        traj.choose_tab("direct")
+        traj.add_random_indices()
+        traj.choose_visit_order(order)
+        traj.show_individual_volumes()
+        other = [b["label"] for b in traj.state("picker")["picker"] if b["on"]][5]
+        traj.toggle_volume(other)
+        traj.toggle_volume(other)
+        state = traj.state("path_points", "ticks", "decode", "list_ids", "picker")
+        on = [b["label"].lstrip("p") for b in state["picker"] if b["on"]]
+        assert {
+            "points": state["path_points"],
+            "ticks": state["ticks"],
+            "decode": state["decode"],
+            "listed": sorted(i.lstrip("#") for i in state["list_ids"]),
+        } == {
+            "points": 20,
+            "ticks": 20,
+            "decode": "Decode and render 20 volumes",
+            "listed": sorted(on),
+        }
+
     @pytest.mark.parametrize("tab", ["waypoint", "direct"])
     def test_a_particle_double_clicked_on_a_zoomed_plot_is_added_and_the_zoom_stays(
         self, traj, dashboard_experiment, tab
@@ -2265,13 +2290,6 @@ class TestTrajectoryCreatorJourneys:
         traj.settle()
         assert traj.state("list_ids")["list_ids"] == listed_as_drawn(traj, plot_xy)
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="typed anchors the server refuses (a particle past the last one) take the "
-        "path off the plot: no markers, a slider position for each typed particle, the "
-        "typed particles left on in the Other set and offered to Decode.",
-    )
     def test_typed_anchors_that_are_refused_leave_the_path_as_it_was(
         self, traj, browser_problems, catalog, dashboard_experiment
     ):
@@ -2288,3 +2306,6 @@ class TestTrajectoryCreatorJourneys:
         before = traj.state(*shown)
         traj.type_anchors(plain_particles([3, 5], catalog, n) + [n])  # n: past the last
         assert traj.state(*shown) == before
+        assert traj.state("error_line")["error_line"] == (
+            f"No particle has index {n}: this run's particles are 0 to {n - 1}."
+        )

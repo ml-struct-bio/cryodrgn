@@ -1047,14 +1047,6 @@ class TestExplorerColours:
         explorer.clear_selection()
         assert seen() == ("", 0, None, [])
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="A redraw that keeps the selection (another palette) un-ticks the box"
-        " under the histogram: the legend then reads 'Threshold: ≥ x' and shades the"
-        " values above x, while the particles selected are still those below (the"
-        " legend is hidden for the redraw, which resets the box, before its state is"
-        " mirrored back from the page).",
-    )
     def test_another_palette_keeps_a_maximum_a_maximum(self, explorer, table):
         explorer.choose_colour("znorm")
         explorer.click_histogram(0.5)
@@ -1472,26 +1464,12 @@ class TestExplorerImageCache:
         assert len(lettered["letters"]) == 16
         _check(lettered, x_range=opened["x_range"], y_range=opened["y_range"])
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="The server keeps its thumbnails per pair of axes, the page keeps one"
-        " cache: after an axis change the server starts a new list for the new axes and"
-        " sends as many images as the whole size asked for, on top of those the page"
-        " has (12 cached, 20 asked for: 29).",
-    )
     def test_after_an_axis_change_the_cache_grows_to_the_size_asked_for(self, explorer):
         explorer.build_cache(12)
         explorer.choose_y("z0")
         explorer.build_cache(20)
         assert explorer.state()["cache"]["images"] == 20
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="The server remembers the thumbnails it made for a page that has been"
-        " reloaded since. To the new page it sends only what exceeds that list, so a"
-        " cache of 12 cannot be expanded to 20 when the server already holds 30: the"
-        " page stays at 12 and notes that it could not add more.",
-    )
     def test_after_a_reload_the_cache_can_still_be_expanded(self, explorer):
         explorer.build_cache(30)
         explorer.open()
@@ -2210,6 +2188,8 @@ class TestThumbnailReplies:
             {"selected_rows": "1,2"},
             {"initial_rows": ["bogus"]},
             {"initial_rows": "1,2"},
+            {"response_mode": "delta", "have_rows": ["bogus"]},
+            {"response_mode": "delta", "have_rows": "1,2"},
         ],
     )
     def test_a_request_that_makes_no_sense_is_refused(self, subset_client, body):
@@ -2306,6 +2286,41 @@ class TestThumbnailReplies:
         epoch = max(list_z_epochs(subset_run.workdir))
         chosen = subset_client.post("/api/set_epoch", json={"epoch": epoch})
         assert chosen.status_code == 200 and PRELOAD_CACHE == {}
+
+    def test_a_cache_is_grown_from_the_rows_the_page_holds(
+        self, subset_client, subset_run
+    ):
+        """The page holds one cache across axes and reloads; the server one list per
+        pair of axes. Told what the page holds, the server adds only what it lacks,
+        first from images it has already made."""
+        made = _thumbnails(subset_client, cache_size=12)["rows"]
+        held = made[:5]  # a page reloaded since, which has had five of them
+        topped = _thumbnails(
+            subset_client, cache_size=9, response_mode="delta", have_rows=held
+        )
+        assert topped["rows"] == made[5:9] and topped["total_cached"] == 9
+        assert [_hand_image_in(image) for image in topped["images"]] == (
+            subset_run.image[topped["rows"]].tolist()
+        )
+
+        # Other axes: a new list there, which leaves out what the page holds.
+        held = made[:9]
+        other_axes = _thumbnails(
+            subset_client,
+            x="UMAP2",
+            y="UMAP1",
+            cache_size=14,
+            response_mode="delta",
+            have_rows=held,
+        )
+        assert len(set(other_axes["rows"])) == len(other_axes["images"]) == 5
+        assert not set(other_axes["rows"]) & set(held)
+        assert other_axes["total_cached"] == 14
+
+        enough = _thumbnails(
+            subset_client, cache_size=9, response_mode="delta", have_rows=held
+        )
+        _check(enough, rows=[], images=[], total_cached=9)
 
 
 class TestPreviewMontageReplies:

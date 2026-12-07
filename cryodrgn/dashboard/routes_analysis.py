@@ -299,6 +299,8 @@ def trajectory_creator_page():
             ),
         ),
         traj_decode_gpu_count=cuda_gpu_count_for_decode(),
+        # Typed particle indices are checked against it before the path changes.
+        n_particles=int(e.z.shape[0]),
     )
 
 
@@ -1220,6 +1222,18 @@ def api_landscape_volpca_generate_animations():
         return jsonify(error="view_matrix must be a string."), 400
     if view_matrix is not None:
         view_matrix = str(view_matrix).strip() or None
+    # The letters the page shows for the volumes, so that the previews carry them.
+    vol_labels_raw = data.get("vol_labels")
+    vol_labels = None
+    if vol_labels_raw is not None:
+        try:
+            vol_labels = {
+                int(v): str(label).strip() for v, label in vol_labels_raw.items()
+            }
+        except (AttributeError, TypeError, ValueError):
+            return jsonify(error="vol_labels must map volume numbers to letters."), 400
+        if any(not label or len(label) > 4 for label in vol_labels.values()):
+            return jsonify(error="vol_labels must map volume numbers to letters."), 400
 
     try:
         t0 = time.perf_counter()
@@ -1237,6 +1251,7 @@ def api_landscape_volpca_generate_animations():
             reuse_rotate_keyframes_token=reuse_tok,
             view_rotations=view_rotations,
             view_matrix=view_matrix,
+            vol_labels=vol_labels,
         )
         items = animation_payload_b64(token)
         view_matrix = next(

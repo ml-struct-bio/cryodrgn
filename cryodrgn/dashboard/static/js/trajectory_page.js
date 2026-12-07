@@ -14,6 +14,7 @@
   var trajPrefetchCpus = pageCfg.preloadCpus;
   var trajChimeraxCpus = pageCfg.chimeraxCpusDefault;
   var trajDecodeGpuCount = pageCfg.trajDecodeGpuCount;
+  var nParticles = Number(pageCfg.nParticles);
   var TRAJ_VTK_BUNDLE_URL = pageCfg.urls.volumeRaycastVtkBundle;
   var TRAJ_DECODE_PROGRESS_URL = pageCfg.urls.apiTrajectoryVolumesDecodeProgress;
   var TRAJ_GIF_ASSEMBLE_URL = pageCfg.urls.apiLatent3dPlotGifFromPngFrames;
@@ -14024,7 +14025,7 @@
     if (!isFinite(plotRow)) return false;
     if (!insertPlotRowIntoManualTrajectory(plotRow)) return false;
     resetAnchorPathOrderToDefault();
-    return applyManualTrajectoryMutation();
+    return applyManualTrajectoryMutationAndList();
   }
 
   function addPlotRowsToManualTrajectory(plotRows) {
@@ -14042,7 +14043,16 @@
     }
     if (!changed) return false;
     resetAnchorPathOrderToDefault();
-    return applyManualTrajectoryMutation();
+    return applyManualTrajectoryMutationAndList();
+  }
+
+  /* A particle put back on the path is listed as well. A removal asks for the list
+     after its splice (finishManualVolumeDeselection); an addition did not, so the list
+     kept the path before it (one particle short). */
+  function applyManualTrajectoryMutationAndList() {
+    if (!applyManualTrajectoryMutation()) return false;
+    refreshTrajectoryZPanel();
+    return true;
   }
 
   function plotRowsExclusiveToCustomSet() {
@@ -19953,6 +19963,17 @@
       setTrajStatus("Enter at least two integer anchor indices (comma or space separated).", false);
       return;
     }
+    // The server refuses an index that is not a particle's; refused once the path had
+    // been changed for it, it left the path off the plot with the typed particles on.
+    var notAParticle = parsed.filter(function(row) {
+      return row < 0 || (isFinite(nParticles) && nParticles > 0 && row >= nParticles);
+    });
+    if (notAParticle.length) {
+      closeTrajAnchorManualModal();
+      setTrajFailure("No particle has index " + notAParticle.join(", ") + ": this run's "
+        + "particles are 0 to " + (nParticles - 1) + ".");
+      return;
+    }
     // Waypoint tab, beside a particle set: particles all on the path already (active in
     // Other) leave it as it is. Made the path alone, they no longer matched the slider,
     // which kept the set's positions: a decode asked for positions the path did not
@@ -23784,6 +23805,7 @@
   }
 
   function scheduleTrajGlyphOverlaySync() {
+    markTrajGlyphOverlayOwed();
     if (trajGlyphOverlayRaf) cancelAnimationFrame(trajGlyphOverlayRaf);
     trajGlyphOverlayRaf = requestAnimationFrame(function() {
       trajGlyphOverlayRaf = 0;
@@ -23929,7 +23951,15 @@
     return specs;
   }
 
+  // The markers and the dotted path are drawn again a frame after the plot's own
+  // drawing ends; until then the overlay says that a drawing is owed (data-owed),
+  // which is how a test or a check knows the markers it reads are the current ones.
+  function markTrajGlyphOverlayOwed() {
+    trajGlyphOverlayEl.dataset.owed = "1";
+  }
+
   function syncTrajGlyphOverlay() {
+    delete trajGlyphOverlayEl.dataset.owed;
     clearTrajGlyphOverlay();
     if (!gd._fullLayout) return;
     appendTrajectoryGlyphPath(trajGlyphOverlayEl);
@@ -23986,11 +24016,13 @@
 
   function finishTrajectoryOverlayDraw(plotPromise) {
     wireTrajectoryGlyphOverlayHook();
+    markTrajGlyphOverlayOwed();
     function run() {
       scheduleTrajGlyphOverlaySync();
     }
     if (plotPromise && typeof plotPromise.then === "function") {
-      plotPromise.then(run);
+      // Drawn again after a failed plot call too: the overlay must not stay owed.
+      plotPromise.then(run, run);
     } else {
       run();
     }

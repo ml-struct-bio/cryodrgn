@@ -1110,8 +1110,13 @@ def generate_landscape_volume_animations(
     reuse_rotate_keyframes_token: str | None = None,
     view_rotations: dict[str, Any] | None = None,
     view_matrix: str | None = None,
+    vol_labels: dict[int, str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[int]]:
     """Write GIF(s) under a new token directory.
+
+    ``vol_labels`` gives each volume the letter the page shows for it (letters follow
+    the order the volumes were chosen in); without a letter for every volume rendered,
+    the volumes are lettered A, B, C... in the order of their numbers.
 
     Returns ``(token, file_metadata, rendered_vol_indices)`` — the last list is the
     sketch volume indices actually rendered (after subsampling caps), sorted unique.
@@ -1145,6 +1150,12 @@ def generate_landscape_volume_animations(
     label_for_vol: dict[int, str] = {
         int(v): montage_cell_label(i) for i, v in enumerate(vol_indices)
     }
+    if vol_labels:
+        given = {int(v): str(vol_labels[v]) for v in vol_labels}
+        if set(vol_indices) <= set(given) and len(
+            {given[v] for v in vol_indices}
+        ) == len(vol_indices):
+            label_for_vol = {v: given[v] for v in vol_indices}
 
     pcm = (plot_color_mode or "none").strip()
     pcm_lower = pcm.lower()

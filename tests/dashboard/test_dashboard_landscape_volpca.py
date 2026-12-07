@@ -218,14 +218,6 @@ class TestVolumeLandscapePlot:
         page.clear_volumes()
         assert chosen() == {}
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Defect: a colour change restyles the points with their customdata "
-        "unwrapped, so Plotly takes the first point's row for all of it. Until an axis "
-        "is changed, a double click on a chosen volume does not take it out (after a "
-        "change back to no colour it adds a volume 0 that does not exist), and the "
-        "label on every point reads 'volume: --' and no value.",
-    )
     def test_a_colour_change_leaves_each_point_its_volume(
         self, browser_page, dashboard_landscape_volpca_live_url
     ):
@@ -326,13 +318,6 @@ class TestVolumeAnimationPanel:
         assert _of(panel, "can_save", "can_turn", "frames") == [False, False, None]
         assert sorted(v["volume"] for v in panel["selected"]) == chosen
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Defect: the server letters the animations A, B, C in the order of the "
-        "volume numbers, and the pages letter the volumes in the order they were "
-        "chosen. After volume 2 and then volume 1 are double-clicked, the preview "
-        "named A shows volume 1, which the plot and the selection list call B.",
-    )
     def test_a_preview_names_a_volume_by_the_letter_it_has_on_the_plot(
         self, browser_page, stand_in_server
     ):
@@ -551,6 +536,20 @@ _ANIMATION_REQUESTS = [
         },
     ),
     (
+        "each volume lettered as the page letters it",
+        {
+            "vol_indices": [3, 1],
+            "mode": "rotate_each",
+            "vol_labels": {"3": "A", "1": "B"},
+        },
+        {"previews": [("rotate", 1), ("rotate", 3)], "letters": ["B", "A"]},
+    ),
+    (
+        "letters for only some of the volumes, which are then lettered by number",
+        {"vol_indices": [3, 1], "mode": "rotate_each", "vol_labels": {"3": "A"}},
+        {"previews": [("rotate", 1), ("rotate", 3)], "letters": ["A", "B"]},
+    ),
+    (
         "coloured by a latent PC",
         {"vol_indices": [1], "color_mode": "PC1"},
         {"covariate": "latent-space PC1"},
@@ -572,6 +571,8 @@ _REFUSED_ANIMATIONS = [
     (_GENERATE, {"vol_indices": ["first"]}, "vol_indices must be integers"),
     (_GENERATE, {"vol_indices": [99]}, "No valid k-means sketch volumes"),
     (_GENERATE, {"vol_indices": [1], "mode": "both"}, "no longer supported"),
+    (_GENERATE, {"vol_indices": [1], "vol_labels": ["A"]}, "map volume numbers"),
+    (_GENERATE, {"vol_indices": [1], "vol_labels": {"1": ""}}, "map volume numbers"),
     (
         _GENERATE,
         {"vol_indices": [1], "mode": "spin"},

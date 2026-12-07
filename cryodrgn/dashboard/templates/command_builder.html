@@ -180,7 +180,7 @@
                  {{ title_attr(st) }} />
           {% if a|arg_is_num_epochs %}<span class="cmd-arg-unit cmd-arg-unit--num-epochs" aria-hidden="true"><span class="cmd-arg-unit-line">total</span><span class="cmd-arg-unit-line">epochs</span></span>{%
           elif a|arg_is_epoch_denominated %}<span class="cmd-arg-unit cmd-arg-unit--scaled" aria-hidden="true">epochs</span>{%
-          elif a|arg_is_batch_size_denominated %}<span class="cmd-arg-unit cmd-arg-unit--scaled" aria-hidden="true">images</span>{% endif %}
+          elif a|arg_is_batch_size_denominated or a|arg_is_image_count %}<span class="cmd-arg-unit cmd-arg-unit--scaled" aria-hidden="true">images</span>{% endif %}
         </span>
         {% endif %}
       {% else %}

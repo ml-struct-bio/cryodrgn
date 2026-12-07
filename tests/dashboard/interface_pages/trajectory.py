@@ -88,6 +88,8 @@ _STATE_JS = r"""() => {
     busy.push('plot');
   }
   if (shown($('traj-controls-busy-overlay'))) busy.push('path');
+  // The markers are drawn a frame after the plot: read them once they are.
+  if ($('traj-glyph-overlay').dataset.owed) busy.push('markers');
   var order = document.querySelector('input[name="traj-anchor-path-order"]:checked');
   if (order && order.disabled) busy.push('visit order');
   if (/^(Decoding|Rendering)/.test(text(decode))) busy.push('volumes');

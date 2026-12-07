@@ -1208,6 +1208,10 @@
   var scatterPaletteOptions = document.getElementById("scatter-palette-options");
   var colorThresholdLevel = null;
   var colorThresholdRange = null;
+  /* The box under the histogram ("use as maximum" / "invert") as the selection was made
+     with it. The legend shares the box and unticks it when it is hidden for a redraw;
+     this is what the redraw ticks it back to. */
+  var colorThresholdBoxTicked = false;
   var colorThresholdColorCol = null;
   var latestFilterRequest = window.CryoDashboardRequests.createLatest();
   var explorerColorLegend = null;
@@ -2070,6 +2074,9 @@
     var body = { x: xcol, y: ycol, cache_size: cacheSize };
     if (opts.delta) {
       body.response_mode = "delta";
+      // What this page holds: the server's own list is kept per pair of axes and
+      // outlives a reload, so it cannot tell what to add from that list alone.
+      if (preloaded && preloaded.rows) body.have_rows = Array.from(preloaded.rows);
     }
     if (opts.restrictToScatterPlot) {
       body.restrict_to_scatter_plot = true;
@@ -2740,6 +2747,7 @@
       colorThresholdColorCol = sc.value;
       body.level = level;
       body.use_max = !!filter.use_max;
+      colorThresholdBoxTicked = body.use_max;
       fallbackRows = function() {
         return rowsMatchingColorThresholdFromTrace(items, level, !!filter.use_max);
       };
@@ -2755,6 +2763,7 @@
       body.range_min = loN;
       body.range_max = hiN;
       body.invert_range = !!filter.invert_range;
+      colorThresholdBoxTicked = body.invert_range;
       fallbackRows = function() {
         return rowsMatchingColorRangeFromTrace(items, loN, hiN, !!filter.invert_range);
       };
@@ -2805,7 +2814,7 @@
             thresholdCol: sc.value,
             level: colorThresholdLevel,
             range: colorThresholdRange,
-            useMaxChecked: colorHistModeCheckOn()
+            useMaxChecked: colorThresholdBoxTicked
           });
         }
       }).catch(function() { /* refresh failed */ });
@@ -2815,10 +2824,6 @@
 
   function colorHistContinuousRangeModeActive() {
     return colorThresholdRange != null && colorThresholdColorCol === sc.value;
-  }
-
-  function colorHistModeCheckOn() {
-    return !!colorHistModeCheck.checked;
   }
 
   /** One shared checkbox: threshold mode → “use as maximum (≤)”; range mode → invert outside range. */

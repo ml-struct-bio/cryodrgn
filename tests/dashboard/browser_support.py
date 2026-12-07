@@ -11,9 +11,12 @@ itself is loaded twice: by pytest as ``conftest`` and by the test files as
 ``tests.dashboard.conftest``.
 """
 
+import collections
 import json
+import os
 import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -39,6 +42,16 @@ BROWSER_NOISE: tuple[str, ...] = (
 # What the watched pages reported: kind, text, the browser context, time of arrival.
 _browser_events: list[tuple[str, str, int, float]] = []
 _watched_browser_contexts: list = []
+# Every console message of each watched context, the last few hundred, for the report
+# that ``report_failed_browser_test`` writes.
+_console_logs: dict[int, collections.deque] = {}
+
+# Browser tests that have failed in this process. A watched browser compares it with the
+# count it last saw and starts afresh when it has grown (see ``WatchedBrowser``).
+_failed_browser_tests = 0
+
+# A folder: when set, each failed browser test leaves there what its pages showed.
+BROWSER_REPORTS_ENV = "CRYODRGN_TEST_BROWSER_REPORTS"
 
 # A request the browser cancelled itself, as it does with those of a page that is left or
 # closed. Kept only to explain what such a page may log about it; never reported.
@@ -71,7 +84,10 @@ def watch_browser_context(context) -> None:
         where = [ln.strip() for ln in (error.stack or "").splitlines()[1:4]]
         record("page error", " | ".join([str(error)] + where))
 
+    log = _console_logs[key] = collections.deque(maxlen=400)
+
     def on_console(msg) -> None:
+        log.append(f"{time.strftime('%H:%M:%S')} {msg.type}: {msg.text}")
         # "Failed to load resource" repeats a reply or a failed request that is recorded
         # below, or belongs to another host (the web fonts), which is none of the dashboard's.
         if msg.type == "error" and not msg.text.startswith("Failed to load resource"):
@@ -118,23 +134,145 @@ def _logged_on_leaving(index: int) -> bool:
 
 
 class WatchedBrowser:
-    """A Playwright browser whose contexts are all watched for problems."""
+    """A Playwright browser whose contexts are all watched for problems.
 
-    def __init__(self, browser) -> None:
+    Given ``launch``, a call that starts a new browser, it also starts afresh after a
+    browser test has failed: the next context it is asked for is in a new browser. A
+    browser that hangs (on CI, software WebGL's GPU process has been seen to) would
+    otherwise fail every test left in the module. The old browser is closed at once
+    when no context is left open in it, else when this one is closed.
+    """
+
+    def __init__(self, browser, launch=None) -> None:
         self._browser = browser
+        self._launch = launch
+        self._failures_seen = _failed_browser_tests
+        self._retired: list = []
+
+    def _fresh_after_a_failure(self) -> None:
+        if self._launch is None or _failed_browser_tests == self._failures_seen:
+            return
+        self._failures_seen = _failed_browser_tests
+        old, self._browser = self._browser, self._launch()
+        if old.contexts:
+            self._retired.append(old)
+        else:
+            _close_quietly(old)
 
     def new_context(self, *args, **kwargs):
+        self._fresh_after_a_failure()
         context = self._browser.new_context(*args, **kwargs)
         watch_browser_context(context)
         return context
 
     def new_page(self, *args, **kwargs):
+        self._fresh_after_a_failure()
         page = self._browser.new_page(*args, **kwargs)
         watch_browser_context(page.context)
         return page
 
+    def close(self) -> None:
+        for browser in self._retired:
+            _close_quietly(browser)
+        self._retired.clear()
+        self._browser.close()
+
     def __getattr__(self, name: str):
         return getattr(self._browser, name)
+
+
+def _close_quietly(browser) -> None:
+    try:
+        browser.close()
+    except Exception:
+        pass
+
+
+def note_browser_test_outcome(item, report) -> None:
+    """Count a failed browser test, so that the next page opens in a fresh browser.
+
+    For ``pytest_runtest_makereport``, after ``fail_on_unexpected_problems``. A failure
+    in set-up counts too: it is how a hung browser shows in the tests after the first.
+    """
+    global _failed_browser_tests
+
+    if report.failed and report.when in ("setup", "call") and _is_a_browser_test(item):
+        _failed_browser_tests += 1
+
+
+def _is_a_browser_test(item) -> bool:
+    return item.get_closest_marker("browser") is not None or bool(
+        set(getattr(item, "fixturenames", ())) & set(BROWSER_FIXTURES)
+    )
+
+
+def report_failed_browser_test(item, report) -> None:
+    """Leave in ``$CRYODRGN_TEST_BROWSER_REPORTS`` what a failed browser test's pages showed.
+
+    For ``pytest_runtest_makereport``. One folder per failure: a screenshot and the
+    console messages of every page still open, each browser's GPU report (its renderer,
+    feature status and processes, from Chromium's ``SystemInfo``), the stacks of this
+    process's threads and the failure itself. Every step is bounded in time and none can
+    change the test's outcome.
+    """
+    root = os.environ.get(BROWSER_REPORTS_ENV)
+    if not root or not report.failed or not _is_a_browser_test(item):
+        return
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", item.nodeid)[-150:]
+    folder = Path(root) / f"{worker}-{time.strftime('%H%M%S')}-{report.when}-{name}"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        _write_browser_report(folder, item, report)
+    except Exception as exc:  # a report must never break the run
+        try:
+            (folder / "report-error.txt").write_text(f"{type(exc).__name__}: {exc}\n")
+        except Exception:
+            pass
+
+
+def _write_browser_report(folder: Path, item, report) -> None:
+    import faulthandler
+
+    (folder / "failure.txt").write_text(
+        f"{item.nodeid}\n{report.when}\n\n{report.longreprtext}\n"
+    )
+    with open(folder / "threads.txt", "w") as out:
+        faulthandler.dump_traceback(out, all_threads=True)
+    browsers: list = []
+    for n, context in enumerate(list(_watched_browser_contexts)):
+        try:
+            pages = list(context.pages)
+            browser = context.browser
+        except Exception:
+            continue
+        if not pages:  # closed, as are those of the tests before
+            continue
+        if browser is not None and browser not in browsers:
+            browsers.append(browser)
+        lines = list(_console_logs.get(id(context), ()))
+        (folder / f"context{n}-console.txt").write_text("\n".join(lines) + "\n")
+        for m, page in enumerate(pages):
+            where = f"context{n}-page{m}"
+            try:
+                (folder / f"{where}-url.txt").write_text(page.url + "\n")
+                page.screenshot(path=str(folder / f"{where}.png"), timeout=10_000)
+            except Exception as exc:
+                (folder / f"{where}-error.txt").write_text(
+                    f"{type(exc).__name__}: {exc}\n"
+                )
+    for n, browser in enumerate(browsers):
+        try:
+            session = browser.new_browser_cdp_session()
+            info = {
+                "browser": browser.version,
+                "system": session.send("SystemInfo.getInfo"),
+                "processes": session.send("SystemInfo.getProcessInfo"),
+            }
+            session.detach()
+        except Exception as exc:
+            info = {"error": f"{type(exc).__name__}: {exc}"}
+        (folder / f"browser{n}-gpu.json").write_text(json.dumps(info, indent=1))
 
 
 def _flush_browser_events() -> None:

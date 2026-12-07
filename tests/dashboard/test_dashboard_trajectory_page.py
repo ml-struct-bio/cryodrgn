@@ -903,11 +903,6 @@ class TestTrajectoryCreatorJourneys:
         assert traj.state("positions") == {"positions": before["positions"]}
         assert traj.state("list_ids")["list_ids"].count(f"#{nearest}") == 1
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="Two failed latent-list replies leave the previous path's list on screen.",
-    )
     def test_a_latent_list_that_cannot_be_refreshed_does_not_show_removed_points(
         self, traj, browser_problems
     ):
@@ -929,6 +924,15 @@ class TestTrajectoryCreatorJourneys:
             held.fail(1)
         traj.settle()
         assert name not in traj.state("list_ids")["list_ids"]
+
+    def test_the_latent_list_places_each_pc1_point_where_the_path_draws_it(self, traj):
+        """The PC1 set alone, as the page opens: beside each point, the list gives its
+        place on the plot, the point of the path line drawn for it (to the list's
+        precision)."""
+        state = traj.state("list_ids", "list_xy", "path_xy")
+        assert state["list_ids"] == [f"PC1·{k}" for k in range(1, 11)]
+        assert None not in state["list_xy"], state["list_xy"]
+        assert np.allclose(state["list_xy"], state["path_xy"], rtol=0.01, atol=0.051)
 
     @pytest.mark.parametrize("decoded", [False, True], ids=["owed", "decoded first"])
     def test_original_order_keeps_waypoint_slots_when_points_are_added(

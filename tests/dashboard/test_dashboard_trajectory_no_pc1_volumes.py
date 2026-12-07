@@ -876,18 +876,7 @@ class TestARunWithoutItsPc1Volumes:
     @pytest.mark.parametrize(
         "then",
         [
-            pytest.param(
-                "Rotate X",
-                marks=pytest.mark.xfail(
-                    strict=True,
-                    raises=AssertionError,
-                    reason="the PC1 traversal decoded and reversed, then Rotate X: the "
-                    "list and the slider stay reversed, all ready with nothing owed, "
-                    "but the images come back in the order of the decode, so the "
-                    "position listed as PC1·10 shows the volume decoded for PC1·1, and "
-                    "so on (a Reverse back shows each its own again).",
-                ),
-            ),
+            "Rotate X",
             "a visit to the direct tab",
         ],
     )

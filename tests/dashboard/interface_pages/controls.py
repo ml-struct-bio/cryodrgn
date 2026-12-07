@@ -22,7 +22,7 @@ import json
 from contextlib import contextmanager
 from typing import NamedTuple
 
-from tests.dashboard.conftest import skip_or_fail_without_webgl
+from tests.dashboard.conftest import skip_where_software_webgl_lets_go
 
 # ---------------------------------------------------------------------------
 # The colour legend
@@ -431,4 +431,4 @@ class NeedsWebGL:
 
     def _skip_if_known_without_webgl(self) -> None:
         if self.page.context.browser in _WITHOUT_WEBGL.get(self.plot_id, ()):
-            skip_or_fail_without_webgl(self.without_webgl)
+            skip_where_software_webgl_lets_go(self.without_webgl)

@@ -286,6 +286,29 @@
     }
     return null;
   }
+
+  /**
+   * A cache reply's images in the path's order. The reply lists them in the order of
+   * the decode, and ``slots`` (from cacheReplySlotIndices) gives the slot of each.
+   * The sparse merge places a reply that covers the whole path by position, so after
+   * a Reverse its images would land on the mirrored slots; this reorders such a reply
+   * first. Shorter replies, and slot lists that are not a permutation of the path,
+   * are returned as they are, for the merge to place by their slot list.
+   */
+  function cacheReplyImagesInPathOrder(images, slots, n) {
+    n = Math.floor(Number(n)) || 0;
+    if (!Array.isArray(images) || !Array.isArray(slots)) return images;
+    if (n < 2 || images.length !== n || slots.length !== n) return images;
+    var out = new Array(n);
+    var seen = {};
+    for (var k = 0; k < n; k++) {
+      var slot = Math.floor(Number(slots[k]));
+      if (!Number.isFinite(slot) || slot < 0 || slot >= n || seen[slot]) return images;
+      seen[slot] = true;
+      out[slot] = images[k];
+    }
+    return out;
+  }
   var manualChimeraxLoadGeneration = 0;
   var manualVolumeLoadGeneration = 0;
   var volumeBackendUserSet = false;
@@ -2231,6 +2254,7 @@
           slotIndices ? (Math.max.apply(null, slotIndices.map(Number)) + 1) : 0
         );
       }
+      denseImgs = cacheReplyImagesInPathOrder(denseImgs, slotIndices, pathN);
       var mergedImgs = (pathN >= 2 && (slotIndices || denseImgs.length < pathN))
         ? mergeChimeraxRerenderIntoSparseSlots(
             existingImgs,
@@ -5739,16 +5763,10 @@
     if (slotIndex >= 0 && slotIndex < dispIds.length
         && String(dispIds[slotIndex]) === volId) {
       if (imgs[slotIndex]) return true;
-      if (trajVolDisplay._chimeraxImageReadyAt(slotIndex)) {
-        return true;
-      }
     }
     for (var di = 0; di < dispIds.length; di++) {
       if (String(dispIds[di]) !== volId) continue;
       if (imgs[di]) return true;
-      if (trajVolDisplay._chimeraxImageReadyAt(di)) {
-        return true;
-      }
     }
     var session = activeTrajectorySession();
     var vols = session && session.volumes ? session.volumes() : null;
@@ -5764,8 +5782,6 @@
         }
       }
     }
-    var heapKey = chimeraxRenderingHeapKeyForSlot(slotIndex >= 0 ? slotIndex : 0);
-    if (heapKey && trajRenderingHeap.getForVolume(volId, heapKey)) return true;
     return false;
   }
 
@@ -10364,6 +10380,7 @@
           var denseImgs = Array.isArray(res.j.images) ? res.j.images : [];
           var cacheSlots = cacheReplySlotIndices(res.j, denseImgs.length);
           if (!cacheSlots) cacheSlots = cacheSlotsForJob;
+          denseImgs = cacheReplyImagesInPathOrder(denseImgs, cacheSlots, merged.expectedVolumeCount);
           // The cache reply reports the camera of its first volume. It sets the field
           // only when it drew the path's first volume: first, or later when no catalog
           // request began with it. A render that leaves that volume leaves the field.
@@ -10984,7 +11001,10 @@
       } else {
         trajVolDisplay.setChimeraxRendering(false);
       }
-      applyVolumePayloadDisplay(cxPayload, "chimerax");
+      // Draw the session's images as they are. Applied again as a reply, the copy's
+      // full-path images would go through its slot_indices a second time (after a
+      // Reverse, back into the order of the decode).
+      applyVolumePayloadDisplay(cxPayload, "chimerax", { sessionProjection: true });
       refreshChimeraxWarning();
       syncTrajChimeraxViewControls();
       syncGenerateVolumesButtonVisibility();
@@ -12406,10 +12426,6 @@
     if (slots && index < slots.length && slots[index] && slots[index].volume_b64) {
       return true;
     }
-    if (trajVolDisplay.volumes && index < trajVolDisplay.volumes.length) {
-      var displayVol = trajVolDisplay.volumes[index];
-      if (displayVol && displayVol.volume_b64) return true;
-    }
     return false;
   }
 
@@ -12484,27 +12500,11 @@
     if (!catalogSlotVolumeIdMatchesSelection(index)) return false;
     var session = activeTrajectorySession();
     var vols = session && session.volumes ? session.volumes() : null;
-    // When Session owns this path index, tick readiness is Session render state
-    // only — same source as volume-slider inactive ticks. Heap / display
-    // leftovers must not under-count Decode/Render after densify.
-    if (vols && vols.slotCount && vols.slotCount() > index) {
-      return vols.tickReadyAt(index, "chimerax");
-    }
-    if (trajVolDisplay._chimeraxImageReadyAt(index)) {
-      return true;
-    }
-    // Identity-stable heap frames survive reverse / visit-order when Session
-    // does not yet own the slot. Never use the heap for invalidated slots.
-    var key = chimeraxRenderingHeapKeyForSlot(index);
-    var volId = chimeraxRenderingHeapVolumeIdAt(index);
-    var hit = null;
-    if (volId) {
-      hit = trajRenderingHeap.getForVolume(volId, key);
-    } else if (key) {
-      hit = trajRenderingHeap.get(key);
-    }
-    if (hit) return true;
-    return false;
+    // Tick readiness is the session's render state only, the same source as the
+    // volume slider's inactive ticks. Frames left on the display or in the heap
+    // do not count: they would under-count Decode/Render after densify.
+    return !!(vols && vols.slotCount && vols.slotCount() > index
+      && vols.tickReadyAt(index, "chimerax"));
   }
 
   /**
@@ -18674,7 +18674,9 @@
       .then(function(res) {
         if (!isCurrentZPanel()) return;
         if (!res.ok || !res.j) {
+          // Retried once; then the list shown is the old path's: take it away.
           if (!retried) refreshTrajectoryZPanel(true);
+          else clearTrajectoryZPanel();
           return;
         }
         // The path changed on the way (Reverse, a visit order, without a list
@@ -18689,6 +18691,7 @@
         if (!isCurrentZPanel()) return;
         console.error("[cryodrgn] latent z request for the trajectory panel failed", err);
         if (!retried) refreshTrajectoryZPanel(true);
+        else clearTrajectoryZPanel();
       });
   }
 

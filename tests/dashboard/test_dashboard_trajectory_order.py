@@ -232,14 +232,6 @@ class TestDecodedVolumesFollowTheVisitOrder:
         traj.choose_visit_order("preserve")
         self.agree(traj, plot_xy, SIX, visited=SIX)
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="every anchor decoded, then Reverse or a visit order: ChimeraX chosen "
-        "again after the slice viewer shows at each position the volume of another "
-        "point (the images, in the path's order already, are put in place again by "
-        "the decode's slot numbers).",
-    )
     @pytest.mark.parametrize("change", ["reverse", "heuristic"])
     def test_chimerax_chosen_again_after_a_reordering_shows_each_points_volume(
         self, traj, plot_xy, change

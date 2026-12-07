@@ -25,6 +25,9 @@ jobs:
       # which would keep CI green while covering nothing. Require it here so a
       # runner image losing SwiftShader is reported as a failure.
       CRYODRGN_REQUIRE_WEBGL: 1
+      # Each failed browser test leaves here a screenshot and the console messages of its
+      # pages and the browser's GPU report; uploaded below when the run fails.
+      CRYODRGN_TEST_BROWSER_REPORTS: ${{ github.workspace }}/browser-reports
     strategy:
       matrix:
         python: [ '3.10', '3.11' , '3.12' , '3.13' , '3.14' , '3.15' ]
@@ -80,3 +83,12 @@ jobs:
       - name: Pytest
         run: |
           pytest -v -n2 --dist=loadscope --show-capture=stderr
+
+      - name: Upload the failed browser tests' reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-reports-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ github.workspace }}/browser-reports
+          if-no-files-found: ignore
+          retention-days: 14

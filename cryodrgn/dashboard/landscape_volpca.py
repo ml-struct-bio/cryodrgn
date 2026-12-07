@@ -862,11 +862,16 @@ def landscape_volpca_scatter_figure(
                 color=colors,
             )
         else:
+            # Over the range of all particles, as the volumes and their badges are
+            # coloured (sketch_vol_marker_hex_by_vol_index), not the points' own.
+            _, cmin, cmax = _continuous_series_stats(df[color_mode])
             marker = dict(
                 size=_VOLSKETCH_SCATTER_MARKER,
                 opacity=_VOLSKETCH_SCATTER_OPACITY,
                 color=ser,
                 colorscale=plotly_cs,
+                cmin=cmin,
+                cmax=cmax,
             )
         color_num = pd.to_numeric(ser, errors="coerce")
         disp: list[Any] = []

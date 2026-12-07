@@ -62,7 +62,7 @@ from tests.dashboard.conftest import (
     _patch_explorer_volumes_eligible,
     dashboard_live_server,
     decode_plotly_figure,
-    skip_or_fail_without_webgl,
+    skip_where_software_webgl_lets_go,
 )
 from tests.dashboard.browser_support import HeldReplies
 from tests.dashboard.interface_pages.explorer import ExplorerPage
@@ -944,7 +944,9 @@ class TestExplorerSelection:
         """The other journeys hand Plotly's selection event to the page, because the
         tests' software renderer loses WebGL after a redraw. Here the mouse does it."""
         if not explorer.state()["plot"]["webgl"]:
-            skip_or_fail_without_webgl("the browser gave the scatter no WebGL scene")
+            skip_where_software_webgl_lets_go(
+                "the browser gave the scatter no WebGL scene"
+            )
         tooltip = explorer.drag_region(**LEFT)
         state = explorer.state()
         rows = explorer.selected_rows()
@@ -1459,13 +1461,6 @@ class TestExplorerImageCache:
         explorer.build_cache(12)
         assert explorer.state()["cache"] == _cache(12)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="The grid letters are a second trace of the scatter and take part in"
-        " Plotly's autorange: a letter on an outermost point widens the axes, so the"
-        " plotted range depends on which particles the grid happens to show (they are"
-        " drawn at random), and the points shift when the grid changes.",
-    )
     def test_the_plot_keeps_its_axis_ranges_when_grid_letters_are_put_on_it(
         self, explorer
     ):

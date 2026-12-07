@@ -63,6 +63,13 @@ _STATE_JS = r"""() => {
     var m = line.match(/^\s*\d+\s+(\S+)\s+\(/);
     return m ? m[1] : '';
   }).filter(Boolean);
+  var listXy = listLines.slice(1).filter(function (line) {
+    return /^\s*\d+\s+\S+\s+\(/.test(line);
+  }).map(function (line) {
+    var m = line.match(/\(([^,]*),\s*([^)]*)\)\s*$/);
+    var xy = m ? [Number(m[1]), Number(m[2])] : [NaN, NaN];
+    return isFinite(xy[0]) && isFinite(xy[1]) ? xy : null;
+  });
   var listZ = ($('traj-z-pre').textContent || '').trim().split('\n').slice(1)
     .filter(Boolean).map(function (line) { return line.trim().split(/\s+/).map(Number); });
 
@@ -118,12 +125,16 @@ _STATE_JS = r"""() => {
       }).map(function (b) { return b[0]; }),
 
     path_points: path.x ? path.x.length : 0,
+    path_xy: path.x ? Array.from(path.x).map(function (x, k) {
+      return [Number(x), Number(path.y[k])];
+    }) : [],
     markers: all('#traj-glyph-overlay .cryo-traj-glyph-marker').map(text),
     highlighted: all('#traj-glyph-overlay .cryo-traj-glyph-marker--focus').map(text),
     list_shown: shown($('traj-z-panel')),
     list_heading: listLines[0].replace(/\s+/g, ' ').trim(),
     list_ids: listIds,
     list_z: listZ,
+    list_xy: listXy,
 
     slider_shown: shown(slider),
     positions: ticks.map(function (t) {
@@ -501,7 +512,8 @@ class TrajectoryPage(DashboardPage):
             if type(err).__name__ != "TimeoutError":
                 raise
             state = self.state()
-            del state["list_z"]
+            for long in ("list_z", "list_xy", "path_xy"):
+                del state[long]
             raise PageStuck(
                 f"after {self.timeout_ms / 1000:.0f} s the page had not reached "
                 f"`{condition}`; it shows {json.dumps(state)}"

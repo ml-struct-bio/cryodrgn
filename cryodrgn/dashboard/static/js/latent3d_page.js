@@ -179,6 +179,9 @@
     }
 
     if (sameAxes && hasLivePlot) {
+      // A restyle keeps the layout of the first draw. Its meta (the colour mode and
+      // legend that latent3d_plot_gif.js reads) must follow this figure.
+      if (fig.layout && gd.layout) gd.layout.meta = fig.layout.meta;
       var markerRestyle = viewPin
         ? P3S.traceMarkerRestylePreservingCamera(fig, gd, viewPin)
         : P3S.traceRestyleFromFigure(fig, gd);
@@ -1037,7 +1040,12 @@
       loadCovariateUrl: pageCfg.urls.apiLoadCovariatePkl,
       applyLoaded: function(j) {
         if (j.color_cols || j.numeric_cols) {
-          cols = (j.color_cols || j.numeric_cols).slice();
+          // The reply lists the run's columns. Keep those this page offers beside
+          // them (the volume PC columns of a landscape's sampled table).
+          var replyCols = (j.color_cols || j.numeric_cols).slice();
+          cols = cols.concat(replyCols.filter(function(c) {
+            return cols.indexOf(c) === -1;
+          }));
         }
         if (j.covariate_display_map) {
           Object.assign(covariateDisplayMap, j.covariate_display_map);

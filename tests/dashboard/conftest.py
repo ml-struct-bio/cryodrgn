@@ -32,6 +32,8 @@ from tests.dashboard.browser_support import (
     WatchedBrowser,
     fail_on_unexpected_problems,
     mark_browser_tests,
+    note_browser_test_outcome,
+    report_failed_browser_test,
 )
 
 
@@ -1092,7 +1094,10 @@ def pytest_collection_modifyitems(items) -> None:
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
-    fail_on_unexpected_problems(item, outcome.get_result())
+    report = outcome.get_result()
+    fail_on_unexpected_problems(item, report)
+    report_failed_browser_test(item, report)
+    note_browser_test_outcome(item, report)
 
 
 @pytest.fixture(scope="module")
@@ -1107,8 +1112,11 @@ def playwright_instance():
 
 @pytest.fixture(scope="module")
 def playwright_browser(playwright_instance):
-    browser = _launch_playwright_chromium(playwright_instance)
-    yield WatchedBrowser(browser)
+    def launch():
+        return _launch_playwright_chromium(playwright_instance)
+
+    browser = WatchedBrowser(launch(), launch)
+    yield browser
     browser.close()
 
 
@@ -1138,8 +1146,12 @@ def playwright_isolated_browser(playwright_instance):
     plots the shared browser reaches a state where dragging no longer orbits. Tests
     that need genuine 3D interaction start from a clean process instead.
     """
-    browser = _launch_playwright_chromium(playwright_instance)
-    yield WatchedBrowser(browser)
+
+    def launch():
+        return _launch_playwright_chromium(playwright_instance)
+
+    browser = WatchedBrowser(launch(), launch)
+    yield browser
     browser.close()
 
 
@@ -1205,6 +1217,21 @@ def skip_or_fail_without_webgl(reason: str) -> None:
     if webgl_is_required():
         raise AssertionError(
             f"{reason} — {WEBGL_REQUIRED_ENV} is set, so this must not be skipped."
+        )
+    pytest.skip(reason)
+
+
+def skip_where_software_webgl_lets_go(reason: str) -> None:
+    """For a plot whose WebGL context the software renderer (SwiftShader) lets go after
+    its first draws, which every CI machine has. Skipped there, also where
+    ``CRYODRGN_REQUIRE_WEBGL`` is set: whether the browser draws with WebGL at all is
+    ``TestHeadlessWebglCapability``'s check. On a GPU the context must last, so there
+    it fails.
+    """
+    if os.environ.get(BROWSER_ON_A_GPU_ENV) == "1":
+        raise AssertionError(
+            f"{reason} — the browser is on a GPU ({BROWSER_ON_A_GPU_ENV}=1), where "
+            "the plot must keep its WebGL."
         )
     pytest.skip(reason)
 

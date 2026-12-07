@@ -33,7 +33,7 @@ def parse_loss(f: str) -> np.ndarray:
         lines = fi.readlines()
 
     lines = [x for x in lines if "====" in x]
-    regex = "total\sloss\s=\s(\d.\d+)"  # type: ignore  # noqa: W605
+    regex = r"total\sloss\s=\s(\d.\d+)"
     matches = [re.search(regex, x) for x in lines]
 
     loss = list()

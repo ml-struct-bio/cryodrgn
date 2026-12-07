@@ -1702,17 +1702,7 @@ class TestLandscapeAnimationRequests:
             "none",
             "state",
             "labels",
-            pytest.param(
-                "znorm",
-                marks=pytest.mark.xfail(
-                    strict=True,
-                    reason="Volume landscape page, continuous colour: the plot colours "
-                    "the sketch points over their own range (no cmin/cmax in the "
-                    "scatter), the volumes and their badges over the range of all "
-                    "particles. The point of the volume with the largest value is "
-                    "yellow, its volume green.",
-                ),
-            ),
+            "znorm",
         ],
     )
     def test_a_volume_has_the_colour_of_its_point_on_the_plot(self, client, colour):

@@ -5124,6 +5124,27 @@
     return done;
   }
 
+  /**
+   * Fix the axes to the range Plotly gave the particles. The grid letters are a second
+   * trace, empty when a figure is drawn and filled later: with autorange on, a letter on
+   * an outermost point widens the axes (Plotly pads by marker size), so the plot would
+   * move whenever the grid draws other particles. The layout is changed in place, with
+   * no redraw; axes the user has zoomed are left alone, and the next figure from the
+   * server replaces the layout (an axis change autoranges again).
+   */
+  function pinScatterAxesToParticles() {
+    var full = gd._fullLayout;
+    if (!full || !gd.layout) return;
+    ["xaxis", "yaxis"].forEach(function(name) {
+      var ax = full[name];
+      if (!ax || !Array.isArray(ax.range) || ax.range.length !== 2) return;
+      var own = gd.layout[name] || (gd.layout[name] = {});
+      if (own.autorange === false) return;
+      own.range = ax.range.slice();
+      own.autorange = false;
+    });
+  }
+
   /* ---------- scatter load ---------- */
   function loadPlot(axesChanged) {
     var gen = ++scatterLoadGeneration;
@@ -5202,6 +5223,7 @@
             function finishScatterDraw() {
               if (gen !== scatterLoadGeneration) return;
               cancelPendingScatterAfterPlot();
+              pinScatterAxesToParticles();
               if (highlightTraceAdded && (!gd.data || gd.data.length < 2)) {
                 highlightTraceAdded = false;
               }

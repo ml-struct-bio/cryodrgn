@@ -543,25 +543,12 @@ class TestPlotAnimations:
         page.close_preview()
         assert not page.state()["animations"]["preview_open"]
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Defect: a colour change on the same axes restyles the markers and leaves "
-        "layout.meta of the first draw in place, and latent3d_plot_gif.js reads the "
-        "colour mode from there. The colour covariate animation stays disabled until an "
-        "axis is changed (and stays enabled after the colour is set back to None).",
-    )
     def test_the_colour_animation_is_offered_once_a_discrete_colour_is_chosen(
         self, latent
     ):
         latent.choose_colour("labels")
         assert latent.state()["animations"]["by_colour_offered"]
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Defect: once a covariate is loaded from a file, the 3-D landscape page "
-        "fills its colour menu again from the reply, which lists the run's columns: "
-        "the volume PC columns of its sampled table are no longer offered.",
-    )
     def test_a_covariate_loaded_from_a_file_colours_the_3d_landscape(
         self, landscape, dashboard_workdir_with_landscape_full, dashboard_experiment
     ):

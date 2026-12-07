@@ -2239,19 +2239,30 @@
     }
   };
 
+  /* Fit the 3-D viewer to its box once the page has laid out, and draw it. Calls made
+     before that draw share it: the page asks for one on every change of its chrome, often
+     tens in a row, and each draw is a whole ray cast (seconds without a GPU). */
   TrajectoryVolumeDisplay.prototype._scheduleVtkResize = function () {
     var self = this;
     if (!this.raycastView || typeof this.raycastView.resize !== "function") return;
+    if (this._vtkResizePending) return;
+    this._vtkResizePending = true;
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
-        if (!self.raycastView) return;
-        self.raycastView.resize();
-        if (self.raycastView.renderWindow
-            && typeof self.raycastView.renderWindow.render === "function") {
-          self.raycastView.renderWindow.render();
-        }
+        self._vtkResizePending = false;
+        if (self.raycastView) self._resizeAndRenderVtk(self.raycastView);
       });
     });
+  };
+
+  /* vtk.js's resize draws the scene as well; a view without a render window to fit only
+     draws. */
+  TrajectoryVolumeDisplay.prototype._resizeAndRenderVtk = function (view) {
+    if (view.grw && typeof view.resize === "function") {
+      view.resize();
+    } else if (view.renderWindow && typeof view.renderWindow.render === "function") {
+      view.renderWindow.render();
+    }
   };
 
   TrajectoryVolumeDisplay.prototype._vtkResizeTarget = function () {
@@ -2405,10 +2416,7 @@
       self._setVtkPaintStatus(false);
       self._syncChrome();
       self._syncVolumeNavChrome();
-      if (typeof view.resize === "function") view.resize();
-      if (view.renderWindow && typeof view.renderWindow.render === "function") {
-        view.renderWindow.render();
-      }
+      self._resizeAndRenderVtk(view);
       self._scheduleVtkResize();
       return true;
     }).catch(function (err) {

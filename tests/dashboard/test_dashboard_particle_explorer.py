@@ -1549,6 +1549,38 @@ class TestExplorerRedraws:
         assert draws.count("relayout") <= 2
 
 
+_PLOTTED_EXTENT_JS = """() => {
+  var gd = document.getElementById('scatter'), A = window.CryoPlotlyArrays;
+  var xs = A.slice(gd.data[0].x), ys = A.slice(gd.data[0].y);
+  var low = function (v) { return Math.min.apply(null, v); };
+  var high = function (v) { return Math.max.apply(null, v); };
+  return [[low(xs), high(xs)], [low(ys), high(ys)]];
+}"""
+
+
+class TestExplorerAxes:
+    """The scatter's axes span the particles of the columns chosen for them."""
+
+    @pytest.mark.parametrize(
+        "axes",
+        [[("x", "z0")], [("x", "z0"), ("y", "z1")], [("y", "z0"), ("y", "UMAP2")]],
+    )
+    def test_after_an_axis_change_the_axes_span_the_new_values(self, explorer, axes):
+        """The page pins the axes to the range Plotly gave the particles. A change of
+        axis used to keep the first range (UMAP's) for every column after it, so
+        that z or the angles were drawn mostly off the plot."""
+        for which, column in axes:
+            (explorer.choose_x if which == "x" else explorer.choose_y)(column)
+        plot = explorer.state()["plot"]
+        for (low, high), (start, end) in zip(
+            explorer.page.evaluate(_PLOTTED_EXTENT_JS),
+            (plot["x_range"], plot["y_range"]),
+        ):
+            assert start <= low and high <= end
+            # Plotly's padding, not a range left from other values.
+            assert end - start <= 1.5 * (high - low)
+
+
 class TestTiltSeriesExplorer:
     """The explorer of a tilt-series run: a row per particle, several images of each."""
 

@@ -558,6 +558,12 @@ COMMAND_RECORDED = {  # the command in config.yaml -> its lines in the bar
         f"cryodrgn train_vae {_LONG}",
         ["cryodrgn train_vae", _LONG_AS_SHOWN],
     ),
+    # A script of the user's that runs train_vae's main() on its own arguments: the
+    # config, of train_vae (an encoder and given poses), names the command.
+    "by_a_script_of_the_user": (
+        "/home/user/scripts/run_vae.py particles.mrcs -o out",
+        ["cryodrgn train_vae", "particles.mrcs", "-o out"],
+    ),
 }
 EPOCHS_ANALYSED = {  # analyze.N beside z.N.pkl -> the epochs offered
     "once": ((ANALYZE_EPOCH,), [ANALYZE_EPOCH]),
@@ -690,12 +696,23 @@ class TestWhatTheBarShowsOfARun:
             "k-means 5",
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="with fewer than three places to break, the bar's command breaks "
-        "between an option and its value (context._argv_four_command_lines falls "
-        "back to fixed cut points): 'particles.mrcs', '-o', 'out'",
-    )
+    def test_a_script_that_ran_abinit_shows_as_cryodrgn_abinit(
+        self, dashboard_workdir, tmp_path, browser_page
+    ) -> None:
+        """A script of the user's that runs abinit's main() on its own arguments records
+        itself as the command; abinit's config is the one with a ``training`` section.
+        """
+        command = "/home/user/scripts/run_cryodrgn_abinit.py particles.mrcs -o out"
+        config = config_of(
+            dashboard_workdir, cmd=command.split(), training={"batch_size_hps": 16}
+        )
+        run = linked_run(
+            dashboard_workdir, tmp_path / "run", own={"config.yaml": config}
+        )
+        with serving(dash_app.create_app(workdir=run)) as url:
+            shown = LandingPage(browser_page, url).open().nav.state()["command"]
+        assert shown == ["cryodrgn abinit", "particles.mrcs", "-o out"]
+
     def test_an_option_stays_on_one_line_with_its_value(
         self, dashboard_workdir, tmp_path, browser_page
     ) -> None:
@@ -3619,12 +3636,6 @@ class TestPackedPlotlyArrays:
         )
         assert read == {"length": rows, "cell": table[-1, 1], "rows": table.tolist()}
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="CryoPlotlyArrays.rowAt gives [202] for row 3 of a packed table of 3 "
-        "rows of 2: past the last row it falls back to reading the bytes as one "
-        "column. No page asks for such a row today.",
-    )
     def test_a_packed_table_has_no_row_beyond_its_last(self) -> None:
         read = self.js.evaluate(
             "(a) => window.CryoPlotlyArrays.rowAt(a, 3)",

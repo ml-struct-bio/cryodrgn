@@ -17,6 +17,7 @@ from contextlib import contextmanager
 import numpy as np
 
 from tests.dashboard.browser_support import PageStuck
+from tests.dashboard.conftest import skip_where_the_3d_viewer_draws_in_software
 from tests.dashboard.interface_pages import DashboardPage
 from tests.dashboard.stand_ins import read_identity
 
@@ -861,7 +862,12 @@ class TrajectoryPage(DashboardPage):
     # -- what the user does: the volumes ----------------------------------------------
 
     def choose_viewer(self, viewer: str) -> None:
-        """``"chimerax"``, ``"vtk"`` or ``"slice"``."""
+        """``"chimerax"``, ``"vtk"`` or ``"slice"``. The 3-D viewer (``"vtk"``) skips the
+        test where it would draw with software WebGL (see
+        ``skip_where_the_3d_viewer_draws_in_software``).
+        """
+        if viewer == "vtk":
+            skip_where_the_3d_viewer_draws_in_software(self.page)
         self.press(f'label[for="traj-vol-backend-{viewer}"]')
 
     def decode(self) -> None:

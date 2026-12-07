@@ -775,8 +775,34 @@ def nav_interface_title(text: object) -> str:
     return out
 
 
-def _cmd_argv_for_nav_display(cmd_parts: list[str]) -> list[str]:
-    """Drop the filesystem path to the cryodrgn entrypoint; show ``cryodrgn <args>``."""
+def _command_from_config(cfg: dict | None) -> str | None:
+    """The cryodrgn command that wrote this training config, where its sections name it.
+
+    Only ``abinit`` writes a ``training`` section; only ``train_vae`` has both an
+    encoder (``encode_mode``) and given poses. The other commands' configs look alike.
+    """
+    if not isinstance(cfg, dict):
+        return None
+    if isinstance(cfg.get("training"), dict):
+        return "abinit"
+    model_args = cfg.get("model_args") or {}
+    dataset_args = cfg.get("dataset_args") or {}
+    if isinstance(model_args, dict) and isinstance(dataset_args, dict):
+        if "encode_mode" in model_args and dataset_args.get("poses"):
+            return "train_vae"
+    return None
+
+
+def _cmd_argv_for_nav_display(
+    cmd_parts: list[str], cfg: dict | None = None
+) -> list[str]:
+    """Drop the filesystem path to the cryodrgn entrypoint; show ``cryodrgn <args>``.
+
+    A run started by a Python script of the user's that hands its own arguments to a
+    command's ``main`` (``run_cryodrgn_abinit.py particles.mrcs -o out ...``) records the
+    script and those arguments only: shown as ``cryodrgn <command> <args>`` where
+    ``cfg``, the run's config, names the command.
+    """
     if not cmd_parts:
         return []
     parts = [str(x) for x in cmd_parts]
@@ -791,6 +817,9 @@ def _cmd_argv_for_nav_display(cmd_parts: list[str]) -> list[str]:
         base1 = os.path.basename(parts[1])
         if base1 == "cryodrgn" or base1.lower().startswith("cryodrgn."):
             return ["cryodrgn", *parts[2:]]
+    command = _command_from_config(cfg) if base0.endswith(".py") else None
+    if command is not None and (len(parts) < 2 or parts[1] != command):
+        return ["cryodrgn", command, *parts[1:]]
     return parts
 
 
@@ -827,56 +856,41 @@ def _argv_four_command_lines(argv: list[str]) -> list[str]:
             return 0
         return sum(len(x) for x in chunk) + max(0, len(chunk) - 1)
 
-    if len(rest) == 1:
-        return [head, abbrev_middle(rest[0], 120)]
-    if len(rest) == 2:
-        if _can_break_after(rest[0]):
-            return [
-                head,
-                abbrev_middle(rest[0], 120),
-                abbrev_middle(rest[1], 120),
-            ]
-        return [head, _display_join(rest)]
+    # Pieces the command can break between: each ends at a value or a key=value pair,
+    # so an option stays on the line of its value.
+    pieces: list[list[str]] = [[]]
+    for token in rest:
+        pieces[-1].append(token)
+        if _can_break_after(token):
+            pieces.append([])
+    if not pieces[-1]:
+        pieces.pop()
+    if len(pieces) <= 3:
+        return [head, *(_display_join(piece) for piece in pieces)]
 
-    # Brute-force two cut points for similar chunk "weight" (rest is small).
-    n = len(rest)
+    # Brute-force two cut points between pieces for similar line "weight".
+    def lines_at(i: int, j: int) -> list[list[str]]:
+        return [sum(pieces[:i], []), sum(pieces[i:j], []), sum(pieces[j:], [])]
+
+    n = len(pieces)
     avg = chunk_weight(rest) / 3.0
     best_score: float | None = None
-    best_i = 1
-    best_j = n - 1
+    best = (1, n - 1)
     for i in range(1, n - 1):
-        if not _can_break_after(rest[i - 1]):
-            continue
         for j in range(i + 1, n):
-            if not _can_break_after(rest[j - 1]):
-                continue
-            c1, c2, c3 = rest[:i], rest[i:j], rest[j:]
-            if not c1 or not c2 or not c3:
-                continue
-            w1 = chunk_weight(c1)
-            w2 = chunk_weight(c2)
-            w3 = chunk_weight(c3)
-            score = (w1 - avg) ** 2 + (w2 - avg) ** 2 + (w3 - avg) ** 2
+            score = sum((chunk_weight(line) - avg) ** 2 for line in lines_at(i, j))
             if best_score is None or score < best_score:
                 best_score = score
-                best_i = i
-                best_j = j
-    if best_score is None:
-        best_i, best_j = 1, n - 1
+                best = (i, j)
 
-    return [
-        head,
-        _display_join(rest[:best_i]),
-        _display_join(rest[best_i:best_j]),
-        _display_join(rest[best_j:]),
-    ]
+    return [head, *(_display_join(line) for line in lines_at(*best))]
 
 
 def default_cmd_type_from_train_configs(cfg: dict) -> str:
     """Pick the command-builder tab that matches a saved training config."""
     cmd_list = cfg.get("cmd", [])
     raw_parts = [str(x) for x in cmd_list] if isinstance(cmd_list, list) else []
-    cmd_parts = _cmd_argv_for_nav_display(raw_parts)
+    cmd_parts = _cmd_argv_for_nav_display(raw_parts, cfg)
     if len(cmd_parts) > 1:
         name = cmd_parts[1]
         if name in COMMAND_BUILDER_COMMAND_KEYS:
@@ -987,7 +1001,7 @@ def inject_meta() -> dict:
     cmd_list = cfg.get("cmd", [])
     zdim = cfg.get("model_args", {}).get("zdim", "?")
     raw_parts = [str(x) for x in cmd_list] if isinstance(cmd_list, list) else []
-    cmd_parts = _cmd_argv_for_nav_display(raw_parts)
+    cmd_parts = _cmd_argv_for_nav_display(raw_parts, cfg)
     if len(cmd_parts) > 1:
         model_type = cmd_parts[1]
     elif len(cmd_list) > 1:

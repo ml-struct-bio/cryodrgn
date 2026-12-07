@@ -399,7 +399,9 @@ def scatter_json(
         xaxis=xaxis_kw,
         yaxis=yaxis_kw,
         dragmode="lasso",
-        uirevision="scatter",
+        # Plotly keeps the axes' range (zoom, and the range the pages pin) while this
+        # stays the same: over a change of colour, not of axes.
+        uirevision=f"scatter {xcol} {ycol}",
         font=_PLOTLY_FONT,
         showlegend=False,
         hoverlabel=dict(font=hoverlabel_font, align="left"),

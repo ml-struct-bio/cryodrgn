@@ -1315,6 +1315,27 @@ def skip_or_fail_without_vtk_render(page, reason: str) -> None:
     )
 
 
+def skip_where_the_3d_viewer_draws_in_software(page) -> None:
+    """Skip a test of the 3-D viewer where the page would ray-cast its volumes with the
+    browser's software renderer, which is CI's case: there each render of a volume takes
+    the CPU for so long that the page stops answering (requests left unread, no frames,
+    clicks timing out). Where the page has no WebGL at all (della-rse, whose SwiftShader
+    crashes on /trajectory) the viewer draws nothing and the test runs as before. On a
+    GPU (``CRYODRGN_TEST_BROWSER_ON_A_GPU=1``, the GPU suite) it always runs.
+    """
+    if os.environ.get(BROWSER_ON_A_GPU_ENV) == "1":
+        return
+    report = dashboard_webgl_report(page)
+    if not report.get("rasterised"):
+        return
+    renderer = report.get("unmaskedRenderer") or report.get("renderer") or "unknown"
+    pytest.skip(
+        f"the 3-D viewer would ray-cast with the browser's software renderer "
+        f"({renderer!r}), too slowly for the page to keep answering; it is tested on "
+        f"a GPU by tests/dashboard/gpu_suite.py ({BROWSER_ON_A_GPU_ENV}=1)."
+    )
+
+
 def _launch_playwright_chromium(playwright):
     """Launch headless Chromium; SwiftShader helps WebGL on GPU-less CI nodes."""
     from playwright.sync_api import Error as PlaywrightError

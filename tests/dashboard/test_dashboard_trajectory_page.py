@@ -1727,6 +1727,22 @@ class TestTrajectoryCreatorJourneys:
             "view": traj.plot_view(),
         } == {"points added": 1, "one at the particle": True, "view": zoomed}
 
+    def test_after_a_zoom_an_axis_change_shows_all_the_new_values(
+        self, traj, dashboard_experiment
+    ):
+        """A zoom belongs to the columns zoomed in on. It used to stay over a change of
+        axes, so that the new columns were drawn in the box zoomed in on in the old.
+        """
+        traj.zoom_in()
+        traj.choose_axes("z0", "z1")
+        values = dashboard_experiment.plot_df[["z0", "z1"]].values
+        for low, high, (start, end) in zip(
+            values.min(axis=0), values.max(axis=0), traj.plot_view()
+        ):
+            assert start <= low and high <= end
+            # Plotly's padding, not a range left from other values.
+            assert end - start <= 1.5 * (high - low)
+
     @pytest.mark.parametrize(
         "kept, add",
         [((1, 2, 3, 4, 5, 6), "random indices"), ((1, 5, 10), "points along the line")],

@@ -439,13 +439,6 @@ class TestLandscape3dVolumes:
             letter_of.get(volume) for volume in points["volume"]
         ]
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="The page tells its user to double-click a point 'to add or remove the "
-        "nearest k-means sketch volume'. A double click on a particle of a chosen "
-        "volume only moves the volume's bold letter there; Clear selection is the one "
-        "way to take a volume out.",
-    )
     def test_a_second_double_click_takes_the_volume_out_again(
         self, browser_page, dashboard_landscape_full_live_url
     ):
@@ -453,6 +446,7 @@ class TestLandscape3dVolumes:
         page.open_with_webgl().double_click_point(0)
         page.double_click_point(0)
         assert page.state()["volumes"]["selected"] == []
+        assert not any(page.points()["letter"])
 
 
 class TestLandscape3dView:

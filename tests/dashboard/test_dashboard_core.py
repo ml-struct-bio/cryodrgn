@@ -3901,6 +3901,11 @@ class TestDashboardPagesKeepWebgl:
                 "scatter",
                 "dashboard_volumes_eligible_live_url",
                 marks=pytest.mark.xfail(
+                    # The crash is of SwiftShader on Linux: the macOS runners also
+                    # draw with SwiftShader (arm64), and there this passes (CI at
+                    # 4.3.2-b3).
+                    condition=sys.platform != "darwin"
+                    and not os.environ.get("CRYODRGN_TEST_BROWSER_ARGS"),
                     strict=False,
                     reason="with the software renderer (SwiftShader) the trajectory "
                     "creator crashes the browser's GPU process, in SwiftShader's own "

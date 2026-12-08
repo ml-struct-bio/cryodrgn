@@ -597,6 +597,8 @@ class TrajectoryPage(DashboardPage):
             src = self.page.evaluate(_SHOWN_IMAGE_JS, j)
             shown.append(read(src) if src else {"missing": True})
 
+        # Each step moves the highlight in the plot, which is painted a moment later.
+        self._rest()
         return shown
 
     def shown_volume(self) -> dict:

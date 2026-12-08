@@ -475,6 +475,18 @@ class TestTrajectoryCreatorJourneys:
         nothing, and the Other set taken off read "Other (some)".
         """
         nearest = next(c["plot_row"] for c in catalog if c["label"] == "PC1·1")
+        also_there = [
+            c["label"]
+            for c in catalog
+            if c["plot_row"] == nearest and c["label"] != "PC1·1"
+        ]
+        if also_there:
+            # (as on CI with Python 3.13 at 4.3.2-b3, where it carried Kmeans vol2, which
+            # the page then shows there, as it should)
+            pytest.skip(
+                f"The particle nearest PC1·1 carries {also_there[0]} too in this "
+                "fixture; this journey is of a particle with no catalog volume."
+            )
         typed = [nearest] + plain_particles([50], catalog, len(plot_xy))
         traj.type_anchors(typed)
         traj.show_individual_volumes()
@@ -834,11 +846,6 @@ class TestTrajectoryCreatorJourneys:
             "shown": [hashes[n] if n in hashes else int(n[1:]) for n in listed],
         }
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="Inexact can reverse direction through PC samples at a shared particle.",
-    )
     def test_inexact_does_not_double_back_through_pc_samples_at_one_particle(
         self, traj, catalog, plot_xy
     ):

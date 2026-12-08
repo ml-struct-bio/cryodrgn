@@ -720,6 +720,8 @@
     var nextMontageLabelIdx = 0;
     var clickTimer = null;
     var clickLastVol = null;
+    /** The point whose label the scene shows (``plotly_hover``), for the browser's double click. */
+    var hoveredPoint = null;
     /** Per sketch volume: scatter point index last double-clicked to toggle that volume (bold letter). */
     var volDblClickPointNum = {};
     /** Last volume toggled via double-click (bold falls back to its centroid after ``Plotly.react``). */
@@ -767,6 +769,12 @@
       try {
         setSelectionRendering(false);
       } catch (eO) { /* ignore */ }
+    }
+
+    /** The double-click handler raises the overlay before ``toggleVol`` runs; take it
+     * down again when ``toggleVol`` changes nothing and no restyle will end it. */
+    function endUnusedSelectionOverlay() {
+      if (volAnimSelHighlightRestylesInFlight <= 0) endVolAnimSelectionOverlay();
     }
 
     function safeSetPreviewAnimLoading(on) {
@@ -1339,28 +1347,28 @@
         return;
       }
       var now = Date.now();
-      var dup = lastToggleVol === v && (now - lastToggleAtMs) < 260;
-      // If a duplicate toggle arrives while the volume is already selected, we allow
-      // re-anchoring (bold move). If it's a duplicate while the volume is not yet selected,
-      // ignore to avoid double-scheduling GIF work.
-      if (dup && !selectedVols.has(v)) return;
+      // A second toggle of the same volume this soon is the same double click seen
+      // twice; acting on it would take out the volume it has just put in.
+      if (lastToggleVol === v && (now - lastToggleAtMs) < 260) {
+        endUnusedSelectionOverlay();
+        return;
+      }
       lastToggleVol = v;
       lastToggleAtMs = now;
 
-      var membershipChanged = !selectedVols.has(v);
-      if (!membershipChanged) {
-        // Volume already selected: re-anchor bold marker to the newly double-clicked point.
-        beginVolAnimSelectionOverlay();
-        if (fromPointNumber != null && fromPointNumber >= 0) {
-          volDblClickPointNum[v] = fromPointNumber;
-        }
-        lastDblClickVol = v;
+      // As the page tells its user: a double click adds the nearest volume, or takes
+      // it out again when it is already chosen.
+      beginVolAnimSelectionOverlay();
+      if (selectedVols.has(v)) {
+        selectedVols.delete(v);
+        delete volDblClickPointNum[v];
+        if (lastDblClickVol === v) lastDblClickVol = null;
       } else {
         if (selectedVols.size >= maxSelectable()) {
           setAnimateStatus("Selection capped at the number of sketch volumes.", false, true);
+          endUnusedSelectionOverlay();
           return;
         }
-        beginVolAnimSelectionOverlay();
         selectedVols.add(v);
         lastDblClickVol = v;
         if (fromPointNumber != null && fromPointNumber >= 0) {
@@ -1377,10 +1385,7 @@
         })
         : refreshSelectionHighlight();
 
-      // Only re-render ChimeraX GIF previews when the selected volume set changed.
-      if (membershipChanged) {
-        scheduleAutoGif("selection", hp);
-      }
+      scheduleAutoGif("selection", hp);
     }
 
     /**
@@ -1638,18 +1643,7 @@
         var v = volFromPoint(gd, ev.points[0]);
         if (isNaN(v)) return;
         if (clickTimer !== null && clickLastVol === v) {
-          clearTimeout(clickTimer);
-          clickTimer = null;
-          clickLastVol = null;
-          if (volSelectionBlockedForAdd(v)) {
-            showAnimBusySelectionMsg();
-            return;
-          }
-          ignorePlotlyClickUntilMs = Date.now() + 900;
-          beginVolAnimSelectionOverlay();
-          requestAnimationFrame(function() {
-            toggleVol(v, ev.points[0].pointNumber);
-          });
+          toggleVolOnDoubleClick(v, ev.points[0].pointNumber);
           return;
         }
         clickLastVol = v;
@@ -1658,6 +1652,40 @@
           clickTimer = null;
           clickLastVol = null;
         }, 320);
+      });
+      // The scene sees a click only if it draws a frame while the button is down: on
+      // a slow renderer (SwiftShader) a quick double click can give it one click or
+      // none. The browser's own double click does not depend on frames; the point is
+      // the one under the pointer, whose label the scene shows.
+      gd.on("plotly_hover", function(ev) {
+        hoveredPoint = ev && ev.points && ev.points.length ? ev.points[0] : null;
+      });
+      gd.on("plotly_unhover", function() {
+        hoveredPoint = null;
+      });
+      gd.addEventListener("dblclick", function() {
+        if (!layoutHasVolAnim(gd) || !hoveredPoint) return;
+        if (Date.now() < ignorePlotlyClickUntilMs) return;
+        var v = volFromPoint(gd, hoveredPoint);
+        if (isNaN(v)) return;
+        toggleVolOnDoubleClick(v, hoveredPoint.pointNumber);
+      });
+    }
+
+    /** A double click on a point, seen by either the scene or the browser (the first
+     * of the two acts; clicks are then ignored for most of a second). */
+    function toggleVolOnDoubleClick(v, pointNumber) {
+      if (clickTimer) clearTimeout(clickTimer);
+      clickTimer = null;
+      clickLastVol = null;
+      if (volSelectionBlockedForAdd(v)) {
+        showAnimBusySelectionMsg();
+        return;
+      }
+      ignorePlotlyClickUntilMs = Date.now() + 900;
+      beginVolAnimSelectionOverlay();
+      requestAnimationFrame(function() {
+        toggleVol(v, pointNumber);
       });
     }
 

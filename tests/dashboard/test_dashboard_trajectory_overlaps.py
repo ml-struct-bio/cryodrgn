@@ -706,12 +706,6 @@ class TestTrajectoryPageKeepsTheLastChoice:
 class TestTrajectoryPlotAndCatalogOverlaps:
     """Redraws and tab choices before the plot or its catalog has finished loading."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="A color redraw that overtakes the axis redraw never asks for markers "
-        "on the new axes and leaves the PC1 path at its old coordinates.",
-    )
     def test_a_colour_change_during_an_axis_change_draws_the_new_axes_markers(
         self, traj, dashboard_experiment
     ):
@@ -783,12 +777,6 @@ class TestTrajectoryPlotAndCatalogOverlaps:
             ends, np.broadcast_to(new_ends, (len(ends), 2, 2)), atol=1e-3
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="Choosing Direct before the initial markers arrive leaves the ends "
-        "on the plot's long axis, even after the PC1 end volumes appear at those slots.",
-    )
     def test_pc1_ends_match_the_path_when_direct_is_chosen_before_initial_markers(
         self, browser_page, stand_in_server, dashboard_experiment
     ):
@@ -820,12 +808,6 @@ class TestTrajectoryPlotAndCatalogOverlaps:
             "path ends at the samples": True,
         }, path
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="After a catalog failure, recoloring, changing axes, visiting Direct, "
-        "and returning to Waypoint, Reset leaves the four-point path with no ticks.",
-    )
     def test_reset_after_a_failed_catalog_and_tab_walk_leaves_no_waypoints(
         self, browser_page, stand_in_server, browser_problems
     ):

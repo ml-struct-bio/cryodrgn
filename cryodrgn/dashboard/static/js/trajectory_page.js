@@ -64,6 +64,8 @@
   var manualScatterPickWired = false;
   var trajOutlineHookWired = false;
   var trajGlyphOverlayRaf = 0;
+  /** Scatter restyles not yet painted (see ``holdTrajScatterPaint``). */
+  var trajScatterPaintHolds = 0;
   /** Live axis ranges from plotly_relayouting while scattergl pan/zoom is in progress. */
   var trajGlyphPanAxisRanges = null;
   var manualInterpScatterVisualSyncRaf = 0;
@@ -15244,6 +15246,16 @@
         return;
       }
       applyPreservedScatterDirectPath(endpoints, pathPointCount, preservedVolIds);
+    } else if (manualCatalogLoading && !manualCatalogLoaded) {
+      // No waypoint path yet: its markers are on their way with the catalog. The line
+      // takes the PC1 traversal's ends once they come (not the plot's long axis now,
+      // which nothing would then take back).
+      directModeSetupPending = true;
+      pendingDirectEndpointSnapshot = directEndpointSnapshot;
+      syncTraversalModeButtonStates();
+      updateGenerateVolumesButtonLabel();
+      redrawTrajectoryOverlay();
+      return;
     } else if (!setupDirectModePc1Endpoints()) {
       resetScatterDirectNPoints();
       if (!startXY || !endXY) {
@@ -15477,11 +15489,12 @@
    * the particle first, and the particle itself once no volume is left there. A PC
    * sample is drawn at its marker also where an Other particle is at its particle.
    */
-  function manualPathXYForOrderedAnchorRows(orderedRows) {
-    orderedRows = (orderedRows || []).map(Number).filter(function(row) {
-      return isFinite(row);
-    });
-    if (orderedRows.length < 2) return null;
+  /**
+   * The waypoint at each slot of ``orderedRows``: a chosen volume's id, or null for
+   * an Other particle. Volumes that share a particle are told apart by the slots the
+   * session holds, else taken in selection order.
+   */
+  function manualVolIdsForOrderedAnchorRows(orderedRows) {
     var selected = {};
     var volsByRow = {};
     (manualSelectedVolIds || []).forEach(function(id) {
@@ -15493,18 +15506,24 @@
       volsByRow[row].push(String(id));
     });
     var told = manualSlotIdsAtSharedParticles(orderedRows);
+    return orderedRows.map(function(want, i) {
+      if (told[i] != null) return selected[told[i]] ? told[i] : null;
+      var list = volsByRow[want];
+      return list && list.length ? list.shift() : null;
+    });
+  }
+
+  function manualPathXYForOrderedAnchorRows(orderedRows) {
+    orderedRows = (orderedRows || []).map(Number).filter(function(row) {
+      return isFinite(row);
+    });
+    if (orderedRows.length < 2) return null;
+    var ids = manualVolIdsForOrderedAnchorRows(orderedRows);
     var out = [];
     for (var i = 0; i < orderedRows.length; i++) {
-      var want = orderedRows[i];
-      var list = volsByRow[want];
-      var pt = null;
-      if (told[i] != null) {
-        if (selected[told[i]]) pt = scatterXYForVolumeId(told[i]);
-      } else if (list && list.length) {
-        pt = scatterXYForVolumeId(list.shift());
-      }
+      var pt = ids[i] != null ? scatterXYForVolumeId(ids[i]) : null;
       if (!pt) {
-        pt = scatterXYForPlotRow(want);
+        pt = scatterXYForPlotRow(orderedRows[i]);
       }
       if (!pt) return null;
       out.push(pt.slice());
@@ -16406,6 +16425,23 @@
     for (var j = 0; j < order.length; j++) {
       orderedRows.push(rows[order[j]]);
     }
+    // The tour orders waypoints, not particles: where PC samples share a particle,
+    // it also sets the direction through them. Put the volumes in tour order first,
+    // so that mapping the ordered rows back to volumes keeps that direction.
+    var idsAt = manualVolIdsForOrderedAnchorRows(rows.map(Number));
+    var tourIds = [];
+    var inTour = {};
+    order.forEach(function(k) {
+      var id = idsAt[k];
+      if (id != null && !inTour[id]) {
+        tourIds.push(id);
+        inTour[id] = true;
+      }
+    });
+    manualSelectedVolIds.forEach(function(id) {
+      if (!inTour[String(id)]) tourIds.push(String(id));
+    });
+    manualSelectedVolIds = tourIds;
     reorderManualSelectionFromAnchorRows(orderedRows);
     // Anchor-only path preview; densified interiors are rebuilt by densify.
     trajPlotRows = orderedRows.slice();
@@ -19168,14 +19204,17 @@
       // filed under the line's end volumes (PC1·1, PC1·10) and shown there.
       forgetDecodedVolumesOfReplacedPath();
     }
-    clearInteractiveAnchorState();
-    clearManualAnalyzeVolumeDisplay();
+    // Reset trajectory points returns to the default PC1 path — drop Other /
+    // random registry so visit-order leftovers cannot rematerialize. First: the
+    // anchors cleared next put the visit order back to Original, which lays the path
+    // again through the waypoints still chosen (with the catalog failed, a direct
+    // line's particles taken as Other came back as a path with no ticks).
     manualSelectedVolIds = [];
     manualActiveCustomPlotRows = [];
-    // Reset trajectory points returns to the default PC1 path — drop Other /
-    // random registry so visit-order leftovers cannot rematerialize.
     manualCustomPlotRows = [];
     manualCustomPlotRowsDisplayOrder = [];
+    clearInteractiveAnchorState();
+    clearManualAnalyzeVolumeDisplay();
     typedAnchorOrder = null;
     manualBootstrapDone = false;
     manualBootstrapPending = false;
@@ -22146,6 +22185,9 @@
     cancelVolumePipelineOfReplacedPath();
     resetDisplayedVolumeFocusIndex();
     clearAnchorMode();
+    // The path's list goes with it, as with Remove indices: the path Reset brings
+    // lists its own (none, when the catalog it needs fails).
+    clearTrajectoryZPanel();
     if (wasManual) {
       manualDefaultSelectionApplied = false;
       if (manualCatalogLoaded) applyDefaultManualPc1Selection(true);
@@ -23569,23 +23611,45 @@
         }
       }
     }
+    holdTrajScatterPaint();
     try {
       var p = Plotly.restyle(gd, restyle, [0]);
       if (p && typeof p.then === "function") {
-        p.then(function() { scheduleTrajScatterglPaintFlush(); });
+        p.then(function() { scheduleTrajScatterglPaintFlush(); })
+          .catch(function() { /* ignore */ })
+          .then(releaseTrajScatterPaint);
       } else {
         scheduleTrajScatterglPaintFlush();
+        releaseTrajScatterPaint();
       }
-    } catch (e) { /* ignore */ }
+    } catch (e) {
+      releaseTrajScatterPaint();
+    }
   }
 
   function clearManualVolumeScatterHighlight() {
     resetVolumeScatterMarkerAesthetics();
   }
 
+  /**
+   * A restyle of the particle scatter is painted two frames later, by a dragmode
+   * toggle that also redraws the markers. Until then the markers are owed: without
+   * this, the page looked at rest in between, and the markers then changed.
+   */
+  function holdTrajScatterPaint() {
+    trajScatterPaintHolds++;
+    markTrajGlyphOverlayOwed();
+  }
+
+  function releaseTrajScatterPaint() {
+    trajScatterPaintHolds = Math.max(0, trajScatterPaintHolds - 1);
+    if (!trajScatterPaintHolds) scheduleTrajGlyphOverlaySync();
+  }
+
   function scheduleTrajScatterglPaintFlush() {
     if (!gd.data || !gd.data[0] || gd.data[0].type !== "scattergl") return;
     var dm = gd.layout && gd.layout.dragmode != null ? gd.layout.dragmode : "pan";
+    holdTrajScatterPaint();
     requestAnimationFrame(function() {
       requestAnimationFrame(function() {
         try {
@@ -23597,6 +23661,7 @@
             Plotly.relayout(gd, { dragmode: dm });
           } catch (e2) { /* ignore */ }
         }
+        releaseTrajScatterPaint();
       });
     });
   }
@@ -23604,17 +23669,21 @@
   function applyVolumeFocusScatterHighlight(restyle) {
     if (!gd.data || !gd.data[0]) return;
     var gen = ++volumeScatterHighlightRestyleGen;
+    holdTrajScatterPaint();
     try {
       var p = Plotly.restyle(gd, restyle, [0]);
       if (p && typeof p.then === "function") {
         p.then(function() {
           if (gen !== volumeScatterHighlightRestyleGen) return null;
           scheduleTrajScatterglPaintFlush();
-        }).catch(function() { /* ignore */ });
+        }).catch(function() { /* ignore */ }).then(releaseTrajScatterPaint);
       } else {
         scheduleTrajScatterglPaintFlush();
+        releaseTrajScatterPaint();
       }
-    } catch (e) { /* ignore */ }
+    } catch (e) {
+      releaseTrajScatterPaint();
+    }
   }
 
   function syncManualVolumeScatterHighlight() {
@@ -23959,7 +24028,8 @@
   }
 
   function syncTrajGlyphOverlay() {
-    delete trajGlyphOverlayEl.dataset.owed;
+    // (a scatter restyle still to be painted redraws the markers again: still owed)
+    if (!trajScatterPaintHolds) delete trajGlyphOverlayEl.dataset.owed;
     clearTrajGlyphOverlay();
     if (!gd._fullLayout) return;
     appendTrajectoryGlyphPath(trajGlyphOverlayEl);
@@ -25098,9 +25168,16 @@
   }
 
   /* ── Scatter plot load ── */
+  // An axis change owes the path a new projection and the markers of the new axes. A
+  // later load of the plot (a colour chosen before the new axes were drawn) drops the
+  // axis change's reply: it takes the debt over, until a drawing pays it.
+  var plotReprojectionOwed = false;
+
   function loadPlot(opts) {
     var preserveTrajectoryState = !!(opts && opts.preserveTrajectoryState);
-    var reprojectPath = !!(opts && opts.reprojectPath);
+    var reprojectPath = !!(opts && opts.reprojectPath)
+      || (preserveTrajectoryState && plotReprojectionOwed);
+    plotReprojectionOwed = reprojectPath;
     var gen = ++scatterLoadGeneration;
     dragEndpoint = null;
     cancelPendingTrajScatterAfterPlot();
@@ -25176,6 +25253,7 @@
                 // Never fall through to fetchTrajectoryCoords() / initDefault here —
                 // those densify or rebuild the path.
                 if (preserveTrajectoryState || reprojectPath) {
+                  plotReprojectionOwed = false;
                   // ``late``: the plot has been drawn again since, on the same axes.
                   function finishPreservedPath(late) {
                     if (gen !== scatterLoadGeneration && !late) return;

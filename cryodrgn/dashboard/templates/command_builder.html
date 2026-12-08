@@ -650,7 +650,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['abinit'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -713,6 +713,7 @@
                 </div>
               {% endcall %}
               {{ render_github_primary_pair('train_vae', 'vae_datadir') }}
+              {{ render_github_tilt_region('train_vae') }}
               {{ render_github_panel_groups('train_vae') }}
             </div>
             {% else %}
@@ -764,7 +765,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['train_vae'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -856,7 +857,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['train_nn'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -970,7 +971,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['train_dec'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -1065,7 +1066,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['backproject_voxel'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -1159,7 +1160,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['abinit_het_old'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -1233,7 +1234,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['abinit_homo_old'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}

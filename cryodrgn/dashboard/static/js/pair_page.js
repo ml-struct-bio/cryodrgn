@@ -34,6 +34,30 @@
   var pendingPayload = null;
   var pendingAbort = null;
   var pendingImage = null;
+
+  /**
+   * Lay the legend out for the colour now chosen, then run ``afterLayout`` (which draws
+   * the grid). The page is held until the legend is laid out: from a covariate's change
+   * to the grid's request is otherwise only scripted work that no request shows.
+   */
+  function refreshLegendThen(afterLayout) {
+    var refreshed = pairColorLegend.refresh({ afterLayout: afterLayout });
+
+    return window.CryoPagePending
+      ? window.CryoPagePending.until(refreshed, "pair grid")
+      : refreshed;
+  }
+
+  /** ``fn`` two animation frames from now, the page held until it has run. */
+  function inTwoFrames(fn) {
+    if (window.CryoPagePending) {
+      window.CryoPagePending.frame(fn, "pair grid", 2);
+      return;
+    }
+    requestAnimationFrame(function() {
+      requestAnimationFrame(fn);
+    });
+  }
   var placeholderCells = pageCfg.skeletonPlaceholderCells;
   var pairplotFigAspect = pageCfg.pairplotFigAspect;
   var pairplotMarginFracs = pageCfg.pairplotMarginFractions;
@@ -318,19 +342,11 @@
           );
           if (inp) inp.checked = true;
         }
-        pairColorLegend.refresh({
-          afterLayout: function() {
-            draw();
-          }
-        });
+        refreshLegendThen(draw);
       },
       onPairColorChange: function() {
         pairDiscreteColorOverrides = {};
-        pairColorLegend.refresh({
-          afterLayout: function() {
-            draw();
-          }
-        });
+        refreshLegendThen(draw);
       },
       onError: function(msg) {
         status.textContent = msg;
@@ -831,110 +847,104 @@
     var prevUrl = pairplotObjectUrl;
     /** PNG already has Matplotlib axis labels — skip HTML duplicates during incremental refresh. */
     var skipHtmlEdgeLabels = hasRenderableImg;
-    requestAnimationFrame(function() {
-      requestAnimationFrame(function() {
-        if (seq !== pairRequestSeq) return;
-        fetch(pageCfg.urls.apiPairplot, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-          signal: pendingAbort ? pendingAbort.signal : undefined
-        })
-          .then(function(r) {
-            return r.text().then(function(text) {
-              var data;
-              try {
-                data = JSON.parse(text);
-              } catch (parseErr) {
-                throw new Error(
-                  r.ok
-                    ? "Invalid JSON from server."
-                    : "Server error (non-JSON — check terminal / logs)."
-                );
-              }
-              if (!r.ok) {
-                throw new Error((data && data.error) || r.statusText || "Request failed");
-              }
-              if (!data.png_b64 || !data.cells) {
-                throw new Error("Invalid pairplot response.");
-              }
-              return data;
-            });
-          })
-          .then(function(data) {
-            if (seq !== pairRequestSeq) return; /* superseded by a newer request */
-            pendingAbort = null;
-            applyCellLayout(data.cells, {
-              edgeLabels: !skipHtmlEdgeLabels
-            });
-            activeCellLayout = data.cells;
-            syncControlsAlignment(data.cells);
-            syncPairplotImgScale();
-            syncSkeletonBounds();
-            var bin = atob(data.png_b64);
-            var bytes = new Uint8Array(bin.length);
-            for (var b = 0; b < bin.length; b++) {
-              bytes[b] = bin.charCodeAt(b);
+    inTwoFrames(function() {
+      if (seq !== pairRequestSeq) return;
+      fetch(pageCfg.urls.apiPairplot, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: pendingAbort ? pendingAbort.signal : undefined
+      })
+        .then(function(r) {
+          return r.text().then(function(text) {
+            var data;
+            try {
+              data = JSON.parse(text);
+            } catch (parseErr) {
+              throw new Error(
+                r.ok
+                  ? "Invalid JSON from server."
+                  : "Server error (non-JSON — check terminal / logs)."
+              );
             }
-            var blob = new Blob([bytes], { type: "image/png" });
-            var nextUrl = URL.createObjectURL(blob);
-            pairplotObjectUrl = nextUrl;
-            pairplotImgIntrinsicStale = true;
-            pendingImage = { nextUrl: nextUrl, prevUrl: prevUrl };
-            el.onload = function() {
-              if (prevUrl) {
-                URL.revokeObjectURL(prevUrl);
-              }
-              el.onload = null;
-              pendingImage = null;
-              pendingPayload = null;
-              pairplotImgIntrinsicStale = false;
-              lastPayload = payload;
-              setPairLoading(false);
-              syncPairplotImgScale();
-              syncSkeletonBounds();
-              syncControlsAlignment(data.cells);
-              el.classList.add("pairplot-img--ready");
-            };
-            el.onerror = function() {
-              el.onerror = null;
-              el.onload = null;
-              pendingImage = null;
-              pendingPayload = null;
-              URL.revokeObjectURL(nextUrl);
-              pairplotObjectUrl = prevUrl || null;
-              pairplotImgIntrinsicStale = false;
-              setPairLoading(false);
-              status.textContent = "Image failed to load.";
-            };
-            el.src = nextUrl;
+            if (!r.ok) {
+              throw new Error((data && data.error) || r.statusText || "Request failed");
+            }
+            if (!data.png_b64 || !data.cells) {
+              throw new Error("Invalid pairplot response.");
+            }
+            return data;
+          });
+        })
+        .then(function(data) {
+          if (seq !== pairRequestSeq) return; /* superseded by a newer request */
+          pendingAbort = null;
+          applyCellLayout(data.cells, {
+            edgeLabels: !skipHtmlEdgeLabels
+          });
+          activeCellLayout = data.cells;
+          syncControlsAlignment(data.cells);
+          syncPairplotImgScale();
+          syncSkeletonBounds();
+          var bin = atob(data.png_b64);
+          var bytes = new Uint8Array(bin.length);
+          for (var b = 0; b < bin.length; b++) {
+            bytes[b] = bin.charCodeAt(b);
+          }
+          var blob = new Blob([bytes], { type: "image/png" });
+          var nextUrl = URL.createObjectURL(blob);
+          pairplotObjectUrl = nextUrl;
+          pairplotImgIntrinsicStale = true;
+          pendingImage = { nextUrl: nextUrl, prevUrl: prevUrl };
+          el.onload = function() {
+            if (prevUrl) {
+              URL.revokeObjectURL(prevUrl);
+            }
+            el.onload = null;
+            pendingImage = null;
+            pendingPayload = null;
+            pairplotImgIntrinsicStale = false;
+            lastPayload = payload;
+            setPairLoading(false);
             syncPairplotImgScale();
             syncSkeletonBounds();
             syncControlsAlignment(data.cells);
-            /* Do not call ``onload`` from ``complete``/``naturalWidth`` here — right after a new
-               ``blob:`` ``src`` those fields can still describe the *previous* image, so a manual
-               ``onload`` runs too early: ``lastPayload`` updates while the bitmap is stale, and the
-               next discrete toggle can look like a no-op (``dirtyIndices`` thinks nothing changed). */
-          })
-          .catch(function(e) {
-            if (seq !== pairRequestSeq) return; /* aborted or superseded */
-            pendingAbort = null;
+            el.classList.add("pairplot-img--ready");
+          };
+          el.onerror = function() {
+            el.onerror = null;
+            el.onload = null;
+            pendingImage = null;
             pendingPayload = null;
+            URL.revokeObjectURL(nextUrl);
+            pairplotObjectUrl = prevUrl || null;
+            pairplotImgIntrinsicStale = false;
             setPairLoading(false);
-            status.textContent = e.message || "Failed.";
-          });
-      });
+            status.textContent = "Image failed to load.";
+          };
+          el.src = nextUrl;
+          syncPairplotImgScale();
+          syncSkeletonBounds();
+          syncControlsAlignment(data.cells);
+          /* Do not call ``onload`` from ``complete``/``naturalWidth`` here — right after a new
+             ``blob:`` ``src`` those fields can still describe the *previous* image, so a manual
+             ``onload`` runs too early: ``lastPayload`` updates while the bitmap is stale, and the
+             next discrete toggle can look like a no-op (``dirtyIndices`` thinks nothing changed). */
+        })
+        .catch(function(e) {
+          if (seq !== pairRequestSeq) return; /* aborted or superseded */
+          pendingAbort = null;
+          pendingPayload = null;
+          setPairLoading(false);
+          status.textContent = e.message || "Failed.";
+        });
     });
   }
 
   document.querySelectorAll("input[name=\"color_cov\"]").forEach(function(inp) {
     inp.addEventListener("change", function() {
       pairDiscreteColorOverrides = {};
-      pairColorLegend.refresh({
-        afterLayout: function() {
-          draw();
-        }
-      });
+      refreshLegendThen(draw);
     });
   });
   document.querySelectorAll(".cryo-dash-controls input[type=radio]").forEach(function(inp) {
@@ -1023,11 +1033,9 @@
       syncPairLegendMiddleWidth();
     });
   });
-  pairColorLegend.refresh({
-    afterLayout: function() {
-      if (checkedVal("color_cov") && checkedVal("color_cov") !== "none") {
-        draw();
-      }
+  refreshLegendThen(function() {
+    if (checkedVal("color_cov") && checkedVal("color_cov") !== "none") {
+      draw();
     }
   });
 })();

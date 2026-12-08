@@ -71,19 +71,6 @@ POSITIONAL = {"Particles": "particles", "Workdir": "workdir", "Epoch": "epoch"}
 REPOSITORY = "https://github.com/ml-struct-bio/cryodrgn"
 
 
-class KnownDefect(Exception):
-    """Raised by a test that found a recorded defect of the product, and nothing else.
-
-    Such a test first asserts that the page (or the schema) is wrong exactly as recorded,
-    so that anything new, and any part that got fixed, fails it in the ordinary way.
-    """
-
-
-def known_defect(reason: str):
-    """A strict expected failure that only ``KnownDefect`` satisfies."""
-    return pytest.mark.xfail(strict=True, raises=KnownDefect, reason=reason)
-
-
 # ---------------------------------------------------------------------------
 # The commands' own parsers, and the schema in the terms of the page
 # ---------------------------------------------------------------------------
@@ -231,10 +218,6 @@ class _FormsOfEveryCommand:
     as it first appears: it is read before any test of the class types into the page.
     """
 
-    #: Groups of the schema this rendering has no fields for, by command: a defect.
-    LEFT_OUT: dict[str, list[str]] = {}
-    LEFT_OUT_REASON = ""
-
     @pytest.fixture(scope="class")
     @classmethod
     def opened(cls, builder) -> dict:
@@ -291,9 +274,9 @@ class _FormsOfEveryCommand:
             key: tooltips[key][: len(text)] for key, text in printed.items()
         } == printed
 
-    def test_the_forms_hold_what_the_schema_lists(self, request, forms):
-        if self.LEFT_OUT:
-            request.applymarker(known_defect(self.LEFT_OUT_REASON))
+    def test_the_forms_hold_what_the_schema_lists(self, forms):
+        """Every group of the schema has its fields, as the schema lists them, in both
+        renderings."""
         left_out = {}
         for command in COMMANDS:
             schema = listed(command)
@@ -305,9 +288,7 @@ class _FormsOfEveryCommand:
             assert shown == {key: schema[key][1:] for key in shown}, command
             groups = sorted({schema[key][0] for key in set(schema) - set(shown)})
             left_out.update({command: groups} if groups else {})
-        assert left_out == self.LEFT_OUT
-        if left_out:
-            raise KnownDefect(left_out)
+        assert left_out == {}
 
     @pytest.mark.parametrize("command", COMMANDS)
     def test_the_real_parser_reads_back_what_is_typed(self, builder, forms, command):
@@ -334,16 +315,6 @@ class _FormsOfEveryCommand:
 
 class TestBuilderInTheDashboard(_FormsOfEveryCommand):
     """A user of a dashboard on a ``train_vae`` run opens its command builder."""
-
-    LEFT_OUT = {
-        **{c: ["Training parameters"] for c in RECONSTRUCTION},
-        "backproject_voxel": ["Backprojection parameters"],
-    }
-    LEFT_OUT_REASON = (
-        "the dashboard's builder has no fields for the groups 'Training parameters' and "
-        "'Backprojection parameters' (the static site has them): -n, -b, --lr, --wd, "
-        "--multigpu, AMP, abinit's batch sizes and --ctf-alg cannot be set"
-    )
 
     @pytest.fixture(scope="class")
     @classmethod
@@ -480,13 +451,6 @@ class TestPublishedBuilder(_FormsOfEveryCommand):
     Its group cards, the sizing of its always-visible fields and its header exist only
     there: a script that fails in that mode alone passes every dashboard test.
     """
-
-    LEFT_OUT = {"train_vae": ["Tilt series parameters"]}
-    LEFT_OUT_REASON = (
-        "the static site has no fields for train_vae's 'Tilt series parameters' (the "
-        "dashboard has them): --ntilts, --random-tilts, --t-emb-dim, --tlayers, --tdim, "
-        "-d and -a cannot be set"
-    )
 
     @pytest.fixture(scope="class")
     @classmethod
@@ -1357,60 +1321,6 @@ class TestDashboardBrowserAutoOpen:
 #: Options the template lays out itself, in the Required row and beside the dataset.
 LAID_OUT_BY_THE_TEMPLATE = {"--outdir", "--zdim", "--poses", "--ctf", "--datadir"}
 _NO_FIELD = "an option of the command without a field"
-_PE_TYPE = "pre-selects geom_ft, the parser's default is gaussian"
-_THREE_CHOICES = {
-    "--emb-type": "pre-selects s2s2, the parser's default is quat",
-    "--pe-type": _PE_TYPE,
-    "--domain": "pre-selects hartley, the parser's default is fourier",
-}
-#: Where the schema disagrees with the parser today, by command and option: defects of the
-#: builder, which the table below pins exactly. A choice the form pre-selects is left off
-#: the command line, so the command then runs with the parser's default instead.
-KNOWN_DRIFT = {
-    "abinit": dict.fromkeys(
-        (
-            "--average-over-tilts",
-            "--lr-rot-table",
-            "--lr-trans-table",
-            "--no-dose-exposure-correction",
-            "--no-dose-exposure-pose-search",
-            "--ntilts",
-            "--ntilts-pose-search",
-            "--subtomogram-averaging",
-            "--tilt-axis-angle",
-            "--angle-per-tilt",
-            "--dose-per-tilt",
-        ),
-        _NO_FIELD,
-    ),
-    "abinit_het_old": {
-        "--tilt": _NO_FIELD,
-        "--tilt-deg": _NO_FIELD,
-        "--num-epochs": "shows the default 20, the parser has 30",
-        "--enc-dim": "shows the default 1024, the parser has 256",
-        "--dec-dim": "shows the default 1024, the parser has 256",
-        "--encode-mode": "pre-selects conv, the parser's default is resid",
-        "--pe-type": _PE_TYPE,
-    },
-    "abinit_homo_old": {
-        "--reset-model-every": _NO_FIELD,
-        "--reset-optim-every": _NO_FIELD,
-        "--reset-optim-after-pretrain": _NO_FIELD,
-        "--num-epochs": "shows the default 20, the parser has 30",
-        "--dim": "shows the default 1024, the parser has 256",
-        "--pe-type": _PE_TYPE,
-    },
-    "train_vae": {
-        **_THREE_CHOICES,
-        "--num-workers": "shows the default 0, the parser has None",
-        "--encode-mode": "pre-selects conv, the parser's default is resid",
-    },
-    "train_nn": _THREE_CHOICES,
-    "train_dec": _THREE_CHOICES,
-    "analyze_landscape": {
-        "--linkage": "a number field, the option takes text (average)"
-    },
-}
 
 
 def long_name(argument: argparse.Action) -> str:
@@ -1475,29 +1385,13 @@ class TestSchemaAgainstTheParsers:
 
     One table: every entry names one real option of its command and takes what that option
     takes; the default and the choices it shows are the parser's; and every option of the
-    parser has a field.
+    parser has a field. A choice the form pre-selects is left off the command line, so
+    any other default would run the command with the parser's instead.
     """
 
-    @pytest.mark.parametrize(
-        "command",
-        [
-            pytest.param(
-                command,
-                marks=known_defect(
-                    f"{len(KNOWN_DRIFT[command])} entries of the form disagree with "
-                    f"cryodrgn {command}: see KNOWN_DRIFT"
-                ),
-            )
-            if command in KNOWN_DRIFT
-            else command
-            for command in COMMANDS
-        ],
-    )
+    @pytest.mark.parametrize("command", COMMANDS)
     def test_the_schema_is_the_parser_of_its_command(self, command):
-        recorded = KNOWN_DRIFT.get(command, {})
-        assert schema_drift(command) == recorded
-        if recorded:
-            raise KnownDefect(f"{command}: {sorted(recorded)}")
+        assert schema_drift(command) == {}
 
     def test_no_two_fields_share_a_name(self):
         ids = [

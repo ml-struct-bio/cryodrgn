@@ -52,14 +52,24 @@ def test_a_hold_counts_by_reason_until_released_once(pending):
 
 
 def test_a_frame_holds_until_its_callback_has_run(pending):
-    pending.evaluate(
-        """() => {
+    """Read in the call that schedules it, and one frame on: a frame of the browser
+    may come between two calls from the test."""
+    seen = pending.evaluate(
+        """() => new Promise(function (done) {
           window.ran = 0;
           CryoPagePending.frame(function () { ran++; }, "markers", 2);
-        }"""
+          var now = {
+            count: CryoPagePending.count(), reasons: CryoPagePending.reasons(), ran: ran
+          };
+          requestAnimationFrame(function () {
+            done({now: now, next_frame: {count: CryoPagePending.count(), ran: ran}});
+          });
+        })"""
     )
-    assert owed(pending) == {"count": 1, "reasons": ["markers"]}
-    assert pending.evaluate("() => ran") == 0
+    assert seen == {
+        "now": {"count": 1, "reasons": ["markers"], "ran": 0},
+        "next_frame": {"count": 1, "ran": 0},
+    }
 
     frames(pending, 3)
     assert pending.evaluate("() => ran") == 1
@@ -67,17 +77,18 @@ def test_a_frame_holds_until_its_callback_has_run(pending):
 
 
 def test_a_timer_holds_until_it_runs_or_is_cancelled(pending):
-    pending.evaluate(
+    seen = pending.evaluate(
         """() => {
           window.ran = [];
           window.kept = CryoPagePending.later(function () { ran.push("kept"); }, 30, "debounce");
           window.dropped = CryoPagePending.later(function () { ran.push("dropped"); }, 30, "debounce");
+          var both = {count: CryoPagePending.count(), reasons: CryoPagePending.reasons()};
+          dropped.cancel();
+          dropped.cancel();
+          return {both: both, after_cancel: CryoPagePending.count()};
         }"""
     )
-    assert owed(pending) == {"count": 2, "reasons": ["debounce"]}
-
-    pending.evaluate("() => { dropped.cancel(); dropped.cancel(); }")
-    assert owed(pending)["count"] == 1
+    assert seen == {"both": {"count": 2, "reasons": ["debounce"]}, "after_cancel": 1}
 
     pending.evaluate("() => new Promise(function (done) { setTimeout(done, 80); })")
     assert pending.evaluate("() => ran") == ["kept"]
@@ -93,6 +104,7 @@ def test_work_started_by_a_callback_is_held_until_its_promise_settles(pending, h
     }[helper]
     pending.evaluate(
         f"""() => {{
+          window.finish = null;
           window.start = function () {{
             return new Promise(function (resolve) {{ window.finish = resolve; }});
           }};
@@ -142,11 +154,14 @@ def test_a_scattergl_paint_flush_holds_until_the_drag_mode_is_back(pending):
         window.gd = {data: [{type: "scattergl"}], layout: {dragmode: "lasso"}};
         """
     )
-    pending.evaluate(
-        "() => { window.flushed = CryoPagePending.scatterglPaintFlush(gd); }"
+    seen = pending.evaluate(
+        """() => {
+          window.flushed = CryoPagePending.scatterglPaintFlush(gd);
+          return {count: CryoPagePending.count(), calls: calls.slice()};
+        }"""
     )
-    assert owed(pending)["count"] >= 1
-    assert pending.evaluate("() => calls") == []
+    assert seen["count"] >= 1
+    assert seen["calls"] == []
 
     pending.evaluate("() => flushed")
     assert pending.evaluate("() => calls") == [False, "lasso"]

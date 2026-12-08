@@ -348,6 +348,19 @@ class TestPairPlotRepliesOutOfOrder:
         assert state["image"] == pair.server_image({**state, "categories": []})
 
 
+_FIRST_MENU_SECTION_ONLY_JS = """() => {
+  var card = document.getElementById('pair-controls-card');
+  Array.from(card.children).filter(function (k) { return k.tagName === 'FIELDSET'; })
+    .slice(1).forEach(function (k) { k.style.display = 'none'; });
+  window.dispatchEvent(new Event('resize'));
+}"""
+_TEXT_ABOVE_THE_MENU_SHORTER_JS = """() => {
+  var text = document.getElementById('pair-controls-card').previousElementSibling;
+  text.style.height = (text.getBoundingClientRect().height - 9) + 'px';
+  text.style.overflow = 'hidden';
+}"""
+
+
 class TestPairPlotLegendLayout:
     """The legend beside the grid is as tall as the screen allows."""
 
@@ -367,6 +380,20 @@ class TestPairPlotLegendLayout:
             (box["cells"], box["cells_outside"], box["cells_scroll"])
             for box in (five, twelve)
         ] == [(5, 0, False), (12, 0, False)]
+
+    def test_the_legend_moves_with_the_menu_when_the_text_above_it_rewraps(self, pair):
+        """A side column no taller than the grid's, so its row keeps its height: the
+        text above the menu re-wraps shorter (as when the web font arrives) and the
+        menu moves up, and the discrete legend beside it with it."""
+        pair.page.evaluate(_FIRST_MENU_SECTION_ONLY_JS)
+        pair.wait_at_rest()
+        before = pair.legend_box()
+        pair.page.evaluate(_TEXT_ABOVE_THE_MENU_SHORTER_JS)
+        pair.wait_at_rest()
+        after = pair.legend_box()
+        assert abs(before["top"] - before["menu_top"]) <= 2
+        assert before["menu_top"] - after["menu_top"] > 5
+        assert abs(after["top"] - after["menu_top"]) <= 2
 
     def test_a_continuous_legend_fills_the_screen_above_its_controls(self, pair):
         pair.choose_colour("znorm")

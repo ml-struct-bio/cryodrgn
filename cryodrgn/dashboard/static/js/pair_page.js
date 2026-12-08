@@ -1005,25 +1005,28 @@
       });
   });
   window.addEventListener("resize", syncSkeletonBounds);
-  window.addEventListener("resize", function() {
+  /**
+   * Lay out the grid's columns, centre the menu card on the grid, then place the
+   * legend: it takes the card's top, so it comes after the card has moved.
+   */
+  function syncPairLayout() {
     syncPairplotTripleGridColumns();
-    syncPairLegendScreenHeight();
-    syncPairLegendMiddleWidth();
+    syncSkeletonBounds();
     syncControlsAlignment(activeCellLayout);
-  });
+    syncPairContinuousHistogramLayout();
+  }
+  window.addEventListener("resize", syncPairLayout);
   if (window.CryoResizeObserverUtils) {
     var pairTripleRow = document.querySelector(
       ".cryo-dash-page--pairplot .cryo-dash-row--plot-triple"
     );
+    /* The side column is as tall as its row, so text above the card that re-wraps
+       (when the web font arrives, say) moves the card without resizing it or the
+       row: its children are watched as well. */
+    var sideBlocks = controlsSide ? Array.prototype.slice.call(controlsSide.children) : [];
     window.CryoResizeObserverUtils.observeResize(
-      [stack, el, pairTripleRow],
-      function() {
-        syncPairplotTripleGridColumns();
-        syncPairLegendScreenHeight();
-        syncPairLegendMiddleWidth();
-        syncSkeletonBounds();
-        syncControlsAlignment(activeCellLayout);
-      }
+      [stack, el, pairTripleRow].concat(sideBlocks),
+      syncPairLayout
     );
   }
   requestAnimationFrame(function() {

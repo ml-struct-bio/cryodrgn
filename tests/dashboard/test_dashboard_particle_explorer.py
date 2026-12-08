@@ -1244,6 +1244,21 @@ class TestExplorerKeepsTheLastChoice:
         passing = np.flatnonzero(table["znorm"] >= level).tolist()
         assert explorer.selected_rows() == passing
 
+    def test_a_category_switched_on_and_straight_off_leaves_the_plot_taking_selections(
+        self, explorer, table
+    ):
+        """A click taken back at once: the switch goes on and off while the page still
+        ignores the plot's selection events after the first click. A box drawn once the
+        page is still selects its particles."""
+        explorer.choose_colour("labels")
+        explorer.press_category("1")
+        explorer.press_category("1")
+        explorer.wait_idle()
+        explorer.wait_still()
+        assert explorer.selected_rows() == []
+        picked = explorer.select_region(**LEFT)
+        assert explorer.selected_rows() == _rows_inside(table, picked)
+
 
 class TestExplorerImageCache:
     """A user loads particle images and looks at them in the grid."""

@@ -92,9 +92,13 @@ class ColourLegend:
 
     # -- a discrete colour: one switch per category -----------------------------------
 
+    def press_category(self, key: str) -> None:
+        """Switch one category on or off, and do not wait."""
+        self._category(key, "label").click()
+
     def toggle_category(self, key: str) -> None:
         """Switch one category on or off."""
-        self._legend_changed_by(self._category(key, "label").click)
+        self._legend_changed_by(lambda: self.press_category(key))
 
     def keep_only_category(self, key: str) -> None:
         """Press the ``1`` of a category: every other category is switched off."""

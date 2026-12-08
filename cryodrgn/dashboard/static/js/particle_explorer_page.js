@@ -4940,13 +4940,19 @@
   /**
    * Clear geometric selections without allowing a follow-up ``plotly_deselect``
    * to reset legend-driven threshold / range state.
+   *
+   * The timer turns selection events back on only if this call turned them off. When
+   * they were off already, whoever turned them off (the selection of an earlier legend
+   * filter, a redraw) turns them back on; turning them off again here could come after
+   * that, and the plot then ignored every later lasso or box (a category switched on
+   * and straight off again did this).
    */
   function clearScatterGeometricSelectionSuppressed() {
-    var prevSuppress = suppressSelectionEvents;
+    var wasSuppressed = suppressSelectionEvents;
     suppressSelectionEvents = true;
     clearScatterGeometricSelection();
     setTimeout(function() {
-      suppressSelectionEvents = prevSuppress;
+      if (!wasSuppressed) suppressSelectionEvents = false;
     }, LASSO_SELECTION_DEBOUNCE_MS + 80);
   }
 

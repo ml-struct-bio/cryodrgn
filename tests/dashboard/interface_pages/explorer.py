@@ -450,6 +450,7 @@ class ExplorerPage(ColourLegend, FileDialog, DashboardPage):
         self.wait_state(
             "!s.plot.drawing && !s.cache.loading"
             " && window.__cryodrgnSelectionEventsReady === true"
+            " && !(window.CryoPagePending && window.CryoPagePending.count())"
         )
 
     def wait_shown(self) -> None:

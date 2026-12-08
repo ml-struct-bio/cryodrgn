@@ -848,7 +848,7 @@
 
     function cancelPendingGifWork() {
       if (debounceGifTimer) {
-        clearTimeout(debounceGifTimer);
+        debounceGifTimer.cancel();
         debounceGifTimer = null;
       }
       gifReqGen++;
@@ -1379,9 +1379,12 @@
       updateSelLabel();
       var hp = (fromPointNumber != null && fromPointNumber >= 0)
         ? new Promise(function(resolve) {
-          requestAnimationFrame(function() {
-            resolve(refreshSelectionHighlight());
-          });
+          CryoPagePending.frame(function() {
+            var p = refreshSelectionHighlight();
+            resolve(p);
+
+            return p;
+          }, "selection highlight");
         })
         : refreshSelectionHighlight();
 
@@ -1395,30 +1398,30 @@
     function scheduleAutoGif(reason, plotHighlightPromise) {
       reason = reason || "selection";
       debouncedGifReason = reason;
-      if (debounceGifTimer) clearTimeout(debounceGifTimer);
+      if (debounceGifTimer) debounceGifTimer.cancel();
       if (!animationsEnabled()) {
         var hpOff = plotHighlightPromise && typeof plotHighlightPromise.then === "function"
           ? plotHighlightPromise.catch(function() {})
           : Promise.resolve();
-        debounceGifTimer = setTimeout(function() {
+        debounceGifTimer = CryoPagePending.later(function() {
           debounceGifTimer = null;
-          hpOff.then(function() {
+          return hpOff.then(function() {
             finishSelectionWithoutAnimation(reason);
           });
-        }, 600);
+        }, 600, "selection settles");
         return;
       }
       var hp = plotHighlightPromise && typeof plotHighlightPromise.then === "function"
         ? plotHighlightPromise.catch(function() {})
         : Promise.resolve();
-      debounceGifTimer = setTimeout(function() {
+      debounceGifTimer = CryoPagePending.later(function() {
         debounceGifTimer = null;
         var r = debouncedGifReason;
         debouncedGifReason = "selection";
-        hp.then(function() {
+        return hp.then(function() {
           runAutoGif(r);
         });
-      }, 600);
+      }, 600, "selection settles");
     }
 
     function runAutoGif(reason) {
@@ -1684,9 +1687,9 @@
       }
       ignorePlotlyClickUntilMs = Date.now() + 900;
       beginVolAnimSelectionOverlay();
-      requestAnimationFrame(function() {
+      CryoPagePending.frame(function() {
         toggleVol(v, pointNumber);
-      });
+      }, "double click");
     }
 
     function loadMeta(cb) {
@@ -1775,7 +1778,7 @@
           return;
         }
         if (debounceGifTimer) {
-          clearTimeout(debounceGifTimer);
+          debounceGifTimer.cancel();
           debounceGifTimer = null;
         }
         gifReqGen++;

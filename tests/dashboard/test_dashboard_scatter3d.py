@@ -360,6 +360,29 @@ class TestLatent3dView:
         page.settle()
         assert same_view(page.state()["scene"]["camera"], turned)
 
+    def test_a_double_click_on_a_point_changes_nothing(
+        self, browser_page, dashboard_live_url
+    ):
+        """This page shares its script with the 3-D landscape, where a double click
+        chooses a sketch volume. Here there are no volumes to choose: the view stays as
+        the user turned it, and the page asks for nothing and shows nothing new."""
+        page = Latent3dPage(browser_page, dashboard_live_url)
+        turned = page.open_with_webgl().orbit()
+        before = page.state()
+        asked = []  # of the dashboard (a label may load its web font the first time)
+        browser_page.on(
+            "request",
+            lambda request: request.url.startswith(dashboard_live_url)
+            and asked.append(request.url),
+        )
+        page.double_click_marker(0)
+        after = page.state()
+        assert same_view(after["scene"]["camera"], turned)
+        assert asked == []
+        assert {k: after[k] for k in after if k != "scene"} == {
+            k: before[k] for k in before if k != "scene"
+        }
+
 
 # ---------------------------------------------------------------------------
 # Journeys: the 3-D landscape page
@@ -447,6 +470,46 @@ class TestLandscape3dVolumes:
         page.double_click_point(0)
         assert page.state()["volumes"]["selected"] == []
         assert not any(page.points()["letter"])
+
+    def test_a_double_click_on_another_particle_of_a_chosen_volume_takes_it_out(
+        self, browser_page, dashboard_landscape_full_live_url
+    ):
+        """Any particle of the volume, not only the one that put it in (which used to
+        move the volume's bold letter there instead)."""
+        page = Landscape3dPage(browser_page, dashboard_landscape_full_live_url)
+        first = page.open_with_webgl().double_click_point(0)
+        assert page.state()["volumes"]["selected"] == [
+            {"volume": first["volume"], "letter": "A"}
+        ]
+        volumes = page.points()["volume"]
+        same = next(
+            (
+                i
+                for i, volume in enumerate(volumes)
+                if i
+                and volume == first["volume"]
+                and page.point_under_pointer(i)["volume"] == first["volume"]
+            ),
+            None,
+        )
+        if same is None:
+            pytest.skip("no other particle of that volume can be pointed at")
+        page.double_click_point(same)
+        assert page.state()["volumes"]["selected"] == []
+        assert not any(page.points()["letter"])
+
+    def test_a_double_click_shorter_than_a_frame_still_chooses_the_volume(
+        self, browser_page, dashboard_landscape_full_live_url
+    ):
+        """The scene sees a click only if it draws a frame while the button is down.
+        On a slow renderer (SwiftShader, as on the macOS runners at 4.3.2-b3) a quick
+        double click gave it one click or none, and chose nothing; the page now acts
+        on the browser's own double click."""
+        page = Landscape3dPage(browser_page, dashboard_landscape_full_live_url)
+        named = page.open_with_webgl().double_click_point(0, hold_ms=0)
+        assert page.state()["volumes"]["selected"] == [
+            {"volume": named["volume"], "letter": "A"}
+        ]
 
 
 class TestLandscape3dView:

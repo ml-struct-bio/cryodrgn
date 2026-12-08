@@ -1202,7 +1202,10 @@ def _chimerax_png_bytes_from_mrc_paths(
             )
             for i, vf in enumerate(vol_files)
         ]
-        return render_landscape_cycle_static_views(views, chimerax_cpus=cc)
+        # One scale and position for every frame: the page crops them all to one box.
+        return render_landscape_cycle_static_views(
+            views, chimerax_cpus=cc, shared_framing=True
+        )
 
     with tempfile.TemporaryDirectory(
         prefix="cryodrgn_trajectory_png_", dir=session_root()
@@ -1410,13 +1413,33 @@ def _pipelined_decode_and_chimerax_pngs(
     iso_level: float | None = None
     render_lock = threading.Lock()
     # Lock framing across the batch: one volume bootstraps ``view orient`` and
-    # the resulting camera matrix is reused so every frame shares centering.
+    # the resulting camera matrix is reused so every frame shares centering and
+    # scale. That camera is framed on the grid's box (``fit_grid``), so that frames
+    # drawn in other requests share it too. No frame is cropped on its own: the page
+    # crops them all to one box.
     framing_lock = threading.Lock()
     shared_view_matrix_camera: str | None = view_matrix_camera
     framing_bootstrap_claimed = view_matrix_camera is not None
     framing_ready = threading.Event()
     if view_matrix_camera is not None:
         framing_ready.set()
+
+    frame_dpi: list[int] = []
+
+    def _frame_dpi(mrc_path: str) -> int:
+        """One size for every frame: worked out once, from the view the request asked
+        for (not from the camera of its first frame, printed to five digits)."""
+        with framing_lock:
+            if not frame_dpi:
+                frame_dpi.append(
+                    cx.trajectory_frame_dpi(
+                        mrc_path,
+                        view_turns=view_turns,
+                        view_matrix_camera=view_matrix_camera,
+                    )
+                )
+
+            return frame_dpi[0]
 
     def _render_one(idx: int, mrc_path: str) -> tuple[int, bytes | None, str | None]:
         nonlocal shared_view_matrix_camera, view_matrix, framing_bootstrap_claimed
@@ -1433,12 +1456,14 @@ def _pipelined_decode_and_chimerax_pngs(
                 vm = render_static_png(
                     mrc_path,
                     out_png,
-                    dpi=100,
+                    dpi=_frame_dpi(mrc_path),
                     volume_level=iso_level,
                     volume_color=vol_color,
                     view_turns=view_turns,
                     view_matrix_camera=None,
                     report_view_matrix=True,
+                    fit_grid=True,
+                    crop_content=False,
                     stop=render_failed,
                 )
             except BaseException:
@@ -1476,12 +1501,14 @@ def _pipelined_decode_and_chimerax_pngs(
         vm = render_static_png(
             mrc_path,
             out_png,
-            dpi=100,
+            dpi=_frame_dpi(mrc_path),
             volume_level=iso_level,
             volume_color=vol_color,
             view_turns=use_turns,
             view_matrix_camera=use_camera,
             report_view_matrix=False,
+            fit_grid=True,
+            crop_content=False,
             stop=render_failed,
         )
         with open(out_png, "rb") as fh:

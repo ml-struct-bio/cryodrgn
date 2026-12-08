@@ -227,10 +227,11 @@ class Latent3dPage(ColourLegend, FileDialog, NeedsWebGL, PlotWatch, DashboardPag
         self.page.evaluate(_COUNT_REBUILDS_JS)
         self.settle()
 
-    def settle(self, quiet_ms: int = 350) -> None:
-        """The plot is drawn, nothing is in flight, and nothing has been asked of the
-        plot for ``quiet_ms`` from now: the page re-applies the view for about a second
-        after each redraw, and what a user ends up with is what is there after that."""
+    def settle(self, quiet_ms: int = 100) -> None:
+        """The plot is drawn, nothing is in flight, nothing the page has scheduled is
+        still to do (it re-applies the view over several frames after each redraw, and
+        what a user ends up with is what is there after that), and nothing has been
+        asked of the plot for ``quiet_ms`` from now."""
         with self._plot_at_rest(quiet_ms):
             self.wait_until(_OVERLAY_GONE_JS)
             super().settle()
@@ -317,6 +318,21 @@ class Latent3dPage(ColourLegend, FileDialog, NeedsWebGL, PlotWatch, DashboardPag
         self.choose("sc", column)
         if wait:
             self.settle()
+
+    def double_click_marker(self, index: int, *, hold_ms: int = 80) -> None:
+        """Point at a marker of the scene and double-click it, each press held for
+        ``hold_ms``; then wait out the second in which the page ignores clicks.
+
+        The scene notices a pressed button only when it next draws a frame, so a hand
+        holds each press for a few frames (the default); 0 is a press shorter than a
+        frame, which the scene can miss on a slow renderer.
+        """
+        x, y = self.page.evaluate(_PLACE_JS, index)
+        self.page.mouse.move(x - 3, y - 3)
+        self.page.mouse.move(x, y, steps=3)
+        self.page.mouse.dblclick(x, y, delay=hold_ms)
+        self.page.mouse.move(5, 5)
+        self.settle(quiet_ms=1000)
 
     def orbit(self, dx: int = 140, dy: int = 90) -> dict:
         """Turn the scene by dragging it. Returns the camera it is left with."""
@@ -440,16 +456,9 @@ class Landscape3dPage(VolumePanel, Latent3dPage):
             pytest.fail(f"the label on the point reads {label!r}")
         return {"row": int(found.group(1)), "volume": int(found.group(2))}
 
-    def double_click_point(self, index: int) -> dict:
-        """Double-click a marker of the scene. Returns what its label named.
-
-        The scene notices a pressed button when it next draws a frame, so each press is
-        held for a few frames, as a hand holds it. The page then ignores clicks for
-        most of a second, so this returns only after that.
-        """
+    def double_click_point(self, index: int, *, hold_ms: int = 80) -> dict:
+        """Double-click a marker of the scene (see ``double_click_marker``). Returns
+        what its label named."""
         named = self.point_under_pointer(index)
-        x, y = self.page.evaluate(_PLACE_JS, index)
-        self.page.mouse.dblclick(x, y, delay=80)
-        self.page.mouse.move(5, 5)
-        self.settle(quiet_ms=1000)
+        self.double_click_marker(index, hold_ms=hold_ms)
         return named

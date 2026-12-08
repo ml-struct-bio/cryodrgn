@@ -361,7 +361,7 @@
 
   function cancelPendingGifWork() {
     if (debounceGifTimer) {
-      clearTimeout(debounceGifTimer);
+      debounceGifTimer.cancel();
       debounceGifTimer = null;
     }
     gifReqGen++;
@@ -868,21 +868,7 @@
 
   /** Scattergl may keep selection paint until dragmode is nudged (see particle explorer). */
   function scheduleVolsketchScatterglPaintFlush() {
-    if (!gd || !gd.data || !gd.data[0] || gd.data[0].type !== "scattergl") return;
-    var dm = gd.layout && gd.layout.dragmode != null ? gd.layout.dragmode : "lasso";
-    window.requestAnimationFrame(function() {
-      window.requestAnimationFrame(function() {
-        try {
-          Plotly.relayout(gd, { dragmode: false });
-          Plotly.relayout(gd, { dragmode: dm });
-        } catch (e) {
-          try {
-            Plotly.relayout(gd, { dragmode: "pan" });
-            Plotly.relayout(gd, { dragmode: dm });
-          } catch (e2) { /* ignore */ }
-        }
-      });
-    });
+    CryoPagePending.scatterglPaintFlush(gd, { dragmode: "lasso" });
   }
 
   function updateVolSelectionOverlay(pointIndices, labelByVol, baseTrace) {
@@ -998,7 +984,7 @@
     if (jobs.length) {
       Promise.all(jobs).then(finish).catch(finish);
     } else {
-      requestAnimationFrame(finish);
+      CryoPagePending.frame(finish, "selection highlight");
     }
   }
 
@@ -1072,20 +1058,20 @@
   function scheduleAutoGif(reason) {
     reason = reason || "selection";
     debouncedGifReason = reason;
-    if (debounceGifTimer) clearTimeout(debounceGifTimer);
+    if (debounceGifTimer) debounceGifTimer.cancel();
     if (!animationsEnabled()) {
-      debounceGifTimer = setTimeout(function() {
+      debounceGifTimer = CryoPagePending.later(function() {
         debounceGifTimer = null;
         finishSelectionWithoutAnimation(reason);
-      }, 600);
+      }, 600, "selection settles");
       return;
     }
-    debounceGifTimer = setTimeout(function() {
+    debounceGifTimer = CryoPagePending.later(function() {
       debounceGifTimer = null;
       var r = debouncedGifReason;
       debouncedGifReason = "selection";
       runAutoGif(r);
-    }, 600);
+    }, 600, "selection settles");
   }
 
   function runAutoGif(reason) {
@@ -1363,7 +1349,29 @@
      and again only after a purge, or every colour change stacks another set of handlers. */
   var plotEventsBound = false;
 
+  /* Plotly sends ``plotly_selected`` a moment after a lasso is let go, once it has
+     finished selecting: the selection is owed from the release until then (at most a
+     second; not ``plotly_deselect``, which Plotly may send just before it). */
+  var lassoReleaseOwed = null;
+  var lassoReleaseWatched = false;
+
+  function lassoReleaseArrived() {
+    if (!lassoReleaseOwed) return;
+    lassoReleaseOwed.cancel();
+    lassoReleaseOwed = null;
+  }
+
   function bindPlotEvents() {
+    if (!lassoReleaseWatched) {
+      lassoReleaseWatched = true;
+      // (on the document: while dragging, Plotly covers the page with its drag layer)
+      document.addEventListener("pointerup", function() {
+        if (!volLassoBoxGestureActive || lassoReleaseOwed) return;
+        lassoReleaseOwed = CryoPagePending.later(function() {
+          lassoReleaseOwed = null;
+        }, 1000, "lasso release");
+      }, true);
+    }
     if (plotEventsBound) return;
     plotEventsBound = true;
     gd.on("plotly_selecting", function() {
@@ -1371,7 +1379,7 @@
       beginVolsketchLassoDimmingGesture();
       volsketchLassoDimArmed = true;
       if (volsketchLassoSelectTimer) {
-        clearTimeout(volsketchLassoSelectTimer);
+        volsketchLassoSelectTimer.cancel();
         volsketchLassoSelectTimer = null;
       }
     });
@@ -1380,18 +1388,19 @@
          immediately before ``plotly_selected`` on lasso/box release. */
     });
     gd.on("plotly_selected", function(ev) {
+      lassoReleaseArrived();
       if (plotlySelectedSuppressed()) return;
       volsketchSelectingDimTok++;
       var fromLassoBox = volLassoBoxGestureActive;
       if (volsketchLassoDimArmed || fromLassoBox) {
-        if (volsketchLassoSelectTimer) clearTimeout(volsketchLassoSelectTimer);
-        volsketchLassoSelectTimer = setTimeout(function() {
+        if (volsketchLassoSelectTimer) volsketchLassoSelectTimer.cancel();
+        volsketchLassoSelectTimer = CryoPagePending.later(function() {
           volsketchLassoSelectTimer = null;
           volsketchLassoDimArmed = false;
           volsketchLassoDimPreviewDone = false;
           volLassoBoxGestureActive = false;
           handleVolSketchPlotlySelected(ev, true);
-        }, VOLSKETCH_LASSO_DEBOUNCE_MS);
+        }, VOLSKETCH_LASSO_DEBOUNCE_MS, "lasso selection");
         return;
       }
       volLassoBoxGestureActive = false;
@@ -1542,7 +1551,7 @@
     volsketchLassoDimPreviewDone = false;
     volLassoBoxGestureActive = false;
     if (volsketchLassoSelectTimer) {
-      clearTimeout(volsketchLassoSelectTimer);
+      volsketchLassoSelectTimer.cancel();
       volsketchLassoSelectTimer = null;
     }
     volsketchSelectingDimTok++;
@@ -1599,7 +1608,7 @@
         return;
       }
       if (debounceGifTimer) {
-        clearTimeout(debounceGifTimer);
+        debounceGifTimer.cancel();
         debounceGifTimer = null;
       }
       gifReqGen++;

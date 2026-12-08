@@ -558,7 +558,12 @@
       }
       return;
     }
+    // The view is put back over two frames and two timers: the page owes it till then.
+    var release = global.CryoPagePending
+      ? global.CryoPagePending.hold("camera restore")
+      : function() {};
     function finish() {
+      release();
       var live = snapshot(gd);
       if (snapHasCamera(live)) {
         setPinnedSnap(gd, live);

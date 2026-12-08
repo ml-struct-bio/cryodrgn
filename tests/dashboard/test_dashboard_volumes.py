@@ -440,16 +440,24 @@ _TRAJECTORY_JS = """() => {
 }"""
 
 # No slot is waiting for its image.
-_TRAJECTORY_AT_REST_JS = (
-    "() => !document.querySelector('.cryo-vslice-volume-slider-tick--pending')"
-)
+# No slot is waiting for its image, the plot is drawn, and the page has no work
+# scheduled (cryo_page_pending.js): a colour change, say, draws the volumes again
+# 180 ms after the plot shows its new colours.
+_TRAJECTORY_AT_REST_JS = """() => {
+  var overlay = document.getElementById('scatter-rendering-overlay');
+  var pending = window.CryoPagePending;
+  return !document.querySelector('.cryo-vslice-volume-slider-tick--pending')
+    && !(overlay && overlay.classList.contains('cryo-plot-rendering-overlay--show'))
+    && !(pending && pending.count());
+}"""
 
 # The image of slider position ``at``, once it has been the same for two frames.
 _SLOT_IMAGE_JS = """(at) => {
   var tick = document.querySelectorAll('.cryo-vslice-volume-slider-tick')[at];
   var img = document.getElementById('vslice-chimerax-preview');
   var there = tick && tick.classList.contains('cryo-vslice-volume-slider-tick--active')
-    && img && !img.hidden && img.src.indexOf('data:image/png') === 0;
+    && img && !img.hidden && !img.dataset.cropOwed
+    && img.src.indexOf('data:image/png') === 0;
   var seen = there ? at + ':' + img.src.length + ':' + img.src.slice(-48) : null;
   var steady = there && window.__volumesSlotSeen === seen;
   window.__volumesSlotSeen = seen;
@@ -459,10 +467,15 @@ _SLOT_IMAGE_JS = """(at) => {
 
 def at_rest(page) -> dict:
     """The trajectory creator once its requests are answered and nothing is pending."""
-    page.requests.wait_until_quiet()
-    page.wait_for_function(_TRAJECTORY_AT_REST_JS)
-    page.requests.wait_until_quiet(300)
-    return page.evaluate(_TRAJECTORY_JS)
+    for _ in range(20):
+        page.requests.wait_until_quiet()
+        page.wait_for_function(_TRAJECTORY_AT_REST_JS)
+        page.requests.wait_until_quiet(300)
+        # Work scheduled during the quiet (a request it sends, say) starts over.
+        if page.evaluate(_TRAJECTORY_AT_REST_JS):
+            return page.evaluate(_TRAJECTORY_JS)
+
+    raise AssertionError("the trajectory creator never came to rest")
 
 
 def white_frame_warning(state: dict, slot: int) -> str:
@@ -646,7 +659,15 @@ class TestTrajectoryCatalogVolumes:
         state = rendered(page)
         images = slot_images(page)
         assert shown(images) == pc1
-        assert [i["fit"] for i in images] == [0.05] * 10
+        # One scale and position, that of the maps' grid: the volumes were drawn in
+        # several requests, and the viewer shows them all cut to one box.
+        assert len({tuple(np.round(i["camera"], 2)) for i in images}) == 1
+        assert [i["fit"] for i in images] == [None] * 10
+        # Drawn whole (700 px square), each is shown cut to the one box of them all:
+        # the drawing and a margin of 3% of the frame, one size for all.
+        ((side, high),) = {tuple(i["pixels"]) for i in images}
+        assert side == high < 700
+        assert {tuple(i["box"]) for i in images} == {(0.035, 0.035, 0.965, 0.965)}
         assert same_direction(images, np.eye(3))
         assert {i["color"] for i in images} == {"#6495ed"}
         assert (state["can_decode"], state["error"]) == (False, "")
@@ -686,8 +707,8 @@ class TestTrajectoryCatalogVolumes:
     def test_the_view_matrix_field_shows_the_camera_of_the_first_volume(
         self, trajectory_page, points_between
     ):
-        """The ten volumes are drawn in several requests, each volume fitted in its
-        frame, and each request reports the camera of its own first volume. The field
+        """The ten volumes are drawn in several requests, each volume framed on the
+        maps' grid, and each request reports the camera of its own first volume. The field
         used to keep the camera of the last request's first volume, and then that of a
         volume added to the path and drawn alone. A point added along the line between
         each two waypoints is decoded, and drawn from the decode's files after the
@@ -1147,8 +1168,8 @@ class TestTrajectoryDecodedPath:
     def test_the_view_matrix_field_keeps_the_first_volumes_camera(
         self, trajectory_page, monkeypatch
     ):
-        """Each volume is fitted in its frame; a reply reports the camera of the first
-        volume it drew. A particle added at the end of a decoded path is decoded and
+        """Each volume is framed on the maps' grid; a reply reports the camera of the
+        first volume it drew. A particle added at the end of a decoded path is decoded and
         drawn alone: the field used to take its camera, while the first volume stayed as
         drawn. (Typed again, the path is a new one and decoded whole: the particle is
         added with "Add 10 random indices", whose server here picks one row, 5.)

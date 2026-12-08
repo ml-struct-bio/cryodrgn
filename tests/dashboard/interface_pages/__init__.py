@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
-from tests.dashboard.browser_support import RequestActivity
+from tests.dashboard.browser_support import PageStuck, RequestActivity
 
 #: A page the size of a laptop screen; the layouts are checked at this size.
 VIEWPORT = {"width": 1400, "height": 900}
@@ -26,6 +26,11 @@ _PLOT_DRAWN_JS = """([plotId, minTraces]) => {
 }"""
 
 # Resolves two animation frames from now.
+#: Nothing the page has scheduled is still to be done (``cryo_page_pending.js``).
+PAGE_AT_REST_JS = (
+    "() => !window.CryoPagePending || window.CryoPagePending.count() === 0"
+)
+
 _TWO_FRAMES_JS = """() => new Promise(function (done) {
   requestAnimationFrame(function () { requestAnimationFrame(done); });
 })"""
@@ -90,9 +95,20 @@ class DashboardPage:
             timeout=self.timeout_ms,
         )
 
-    def settle(self, quiet_ms: int = 300) -> None:
-        """Wait until the page has received whatever it asked the server for."""
-        self.requests.wait_until_quiet(quiet_ms, timeout_ms=self.timeout_ms)
+    def settle(self, quiet_ms: int = 100) -> None:
+        """Wait until the page has received whatever it asked the server for, and has
+        done the work it scheduled (which may ask for more: then wait again).
+
+        The page says what it has scheduled (``cryo_page_pending.js``), so ``quiet_ms``
+        is only a margin, not a time long enough for that work."""
+        for _ in range(50):
+            self.requests.wait_until_quiet(quiet_ms, timeout_ms=self.timeout_ms)
+            quiet_since = self.requests.last_change
+            self.wait_until(PAGE_AT_REST_JS)
+            if self.requests.last_change == quiet_since:
+                return
+
+        raise PageStuck("the page went on starting work and did not come to rest")
 
     def wait_until(self, condition_js: str, arg=None) -> None:
         """Wait for something the user would see; never sleep for a fixed time instead."""

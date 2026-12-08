@@ -998,8 +998,10 @@ def analyze_volumes_chimerax_batch_payload(
             colors.append(None)
         colors = colors[: len(entries)]
 
-    # Turns from the standard view, or the page's camera. Each volume is then fitted in
-    # its frame (``view pad``), so that the camera cannot miss it.
+    # Turns from the standard view, or the page's camera. The frames of a trajectory
+    # share one scale and position, also with those of its other requests and of its
+    # decoded points: each volume is framed on its grid's box (``shared_framing``),
+    # and the page crops them all to one box.
     turns = list(view_turns) if view_turns else None
     camera = None if turns else view_matrix_camera
     with tempfile.TemporaryDirectory(
@@ -1018,7 +1020,7 @@ def analyze_volumes_chimerax_batch_payload(
             for i, entry in enumerate(entries)
         ]
         paths, view_matrix_text = render_landscape_cycle_static_views(
-            views, chimerax_cpus=cc
+            views, chimerax_cpus=cc, shared_framing=True
         )
         pngs: list[bytes] = []
         for pth in paths:

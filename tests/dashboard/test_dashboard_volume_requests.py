@@ -211,6 +211,23 @@ def frames_of(item: dict) -> list:
     return read_render_frames(item["gif_b64"])
 
 
+def shared_framing(images: list) -> bool:
+    """Whether the images of a trajectory share one scale and position: one camera,
+    none fitted to its own volume (``view pad``), and each left whole, the drawing at
+    the same place in images of one size (the page crops them all to one box)."""
+    cameras = [np.asarray(i["camera"]) for i in images]
+
+    return (
+        all(same_camera(cameras[0], c) for c in cameras[1:])
+        and all(i["fit"] is None for i in images)
+        and len({tuple(i["pixels"]) for i in images}) == 1
+        # Where the fake ChimeraX draws in a whole image: its middle 80%.
+        and all(
+            i["box"] == pytest.approx([0.1, 0.1, 0.9, 0.9], abs=0.01) for i in images
+        )
+    )
+
+
 def commands_of(launch: dict, start: str) -> list:
     return [c for c in launch["commands"] if c.startswith(start)]
 
@@ -509,6 +526,7 @@ class TestDecodedPathRequests:
         assert latents(images) == pytest.approx(np.array(reply["z_traj"]), abs=1e-5)
         assert [i["color"] for i in images] == reply["traj_marker_colors"]
         assert same_direction(images, np.eye(3))
+        assert shared_framing(images)
         kept = particle_explorer._mrc_cache.entries[reply["volume_cache_id"]]
         assert (reply["render_backend"], kept["rows"]) == ("chimerax", (0, 1, 2, 3))
         # The job is forgotten once it is answered.
@@ -651,8 +669,9 @@ class TestDecodedPathRequests:
             [0, 1, 2, 3],
             token,
         )
-        # Unlike the first images, each volume is now fitted in its frame by itself.
-        assert [i["fit"] for i in images] == [0.05] * 4
+        # As the first images, one frame for all: the first volume's camera, no
+        # volume fitted in its frame by itself and no image cut to its own drawing.
+        assert shared_framing(images)
 
         # The view of that reply, sent back by the page with its next request.
         pinned = images_of(
@@ -664,6 +683,10 @@ class TestDecodedPathRequests:
         dragged = [{"axis": "0.4,0.8,0.4472", "degrees": 27}]
         about = images_of(self.again(client, token, view_turns=dragged)[1])
         assert same_direction(about, after_turns(((0.4, 0.8, 0.4472), 27.0)))
+        # Seen askew, the grid's box is fitted from further away: the images are
+        # drawn larger, all alike (``trajectory_frame_dpi``).
+        assert {tuple(i["size"]) for i in images} == {(700, 700)}
+        assert {tuple(i["size"]) for i in about} == {(895, 895)}
 
         levelled = self.again(client, token, iso_level=0.42)[1]
         assert [i["level"] for i in images_of(levelled)] == [{"level": 0.42}] * 4
@@ -1519,16 +1542,18 @@ class TestCatalogVolumeRequests:
     """The trajectory creator's waypoint tab shows the volumes ``cryodrgn analyze`` left
     behind (k-means centres, PC traversals): files, drawn without decoding."""
 
-    def test_each_volume_is_drawn_from_its_own_file_fitted_from_one_direction(
+    def test_each_volume_is_drawn_from_its_own_file_in_one_frame(
         self, client, stand_ins, catalog
     ):
+        """One direction, and one scale and position: the frame of the maps' grid, the
+        same in every request (the page asks for the volumes of a path a few at a time,
+        and crops all their images to one box)."""
         ids = ["kmeans:0", "kmeans:3", "pc1:0", "pc2:9"]
         reply = ask(client, CATALOG, ids=ids)
         images = images_of(reply)
         assert shown(images) == [catalog[i] for i in ids] and reply["ids"] == ids
-        assert [i["fit"] for i in images] == [0.05] * 4
         assert same_direction(images, np.eye(3))
-        assert len({tuple(position(i).round(2)) for i in images}) == 4
+        assert shared_framing(images)
         assert same_camera(camera_of(reply["view_matrix"]), images[0]["camera"])
         assert (
             reply["iso_range"]["min"] < reply["iso_level"] < reply["iso_range"]["max"]
@@ -1536,6 +1561,17 @@ class TestCatalogVolumeRequests:
         # The run's folder has a space in its name.
         starts = stand_ins.chimerax.launches()
         assert [c["commands"][0][:6] for c in starts] == ["open '"] * 4
+        # The box's outline frames the view, and is hidden before the image is saved.
+        for start in starts:
+            outline = commands_of(start, "volume #1 showOutlineBox")
+            assert outline == [
+                "volume #1 showOutlineBox true",
+                "volume #1 showOutlineBox false",
+            ]
+            (save,) = commands_of(start, "save ")
+            assert start["commands"].index(outline[1]) < start["commands"].index(save)
+        others = images_of(ask(client, CATALOG, ids=["kmeans:1", "pc1:5"]))
+        assert shared_framing(images + others)
 
     def test_kmeans_volumes_take_their_clusters_colours_from_the_legend(self, client):
         ids = [f"kmeans:{k}" for k in range(5)]
@@ -1576,6 +1612,9 @@ class TestCatalogVolumeRequests:
         pinned = images_of(ask(client, CATALOG, ids=ids, view_matrix=matrix))
         assert {i["view"] for i in pinned} == {"matrix"}
         assert same_direction(pinned, direction({"camera": camera_of(matrix)}))
+        # Moved back from that direction until the grid's box fits: the camera cannot
+        # miss the maps, and they share it.
+        assert shared_framing(pinned)
         # Turns start from the standard view: they are not added to a pinned camera.
         turns = [{"axis": "z", "degrees": 90}, {"axis": "x", "degrees": 0}]
         reply = ask(client, CATALOG, ids=ids, view_matrix=matrix, view_turns=turns)

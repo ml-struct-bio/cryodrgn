@@ -235,6 +235,13 @@
    */
   function latent3dStabilizeSceneAfterOverlay(pin, onDone, opts) {
     opts = opts || {};
+    // Resizes and view restores over several frames: the page owes them till onDone.
+    var release = CryoPagePending.hold("scene settles");
+    var done = onDone;
+    onDone = function() {
+      release();
+      if (typeof done === "function") done();
+    };
     syncControlsAlignment();
     syncLatent3dAsideLayout();
     if (opts.light) {
@@ -317,11 +324,11 @@
   P3S.trackUserInput(gd);
   gd.addEventListener("pointerup", function() {
     if (overlay.classList.contains("cryo-plot-rendering-overlay--show")) return;
-    setTimeout(latent3dPersistSceneAfterUserOrbit, 40);
+    CryoPagePending.later(latent3dPersistSceneAfterUserOrbit, 40, "view kept");
   }, true);
   gd.addEventListener("mouseup", function() {
     if (overlay.classList.contains("cryo-plot-rendering-overlay--show")) return;
-    setTimeout(latent3dPersistSceneAfterUserOrbit, 40);
+    CryoPagePending.later(latent3dPersistSceneAfterUserOrbit, 40, "view kept");
   }, true);
 
   var latent3dResizeRestoreTimer = null;
@@ -1014,11 +1021,11 @@
       if (overlay.classList.contains("cryo-plot-rendering-overlay--show")) return;
       var pin = latent3dLoadScenePin || latent3dGetScenePin();
       if (!pin) return;
-      if (latent3dResizeRestoreTimer) clearTimeout(latent3dResizeRestoreTimer);
-      latent3dResizeRestoreTimer = setTimeout(function() {
+      if (latent3dResizeRestoreTimer) latent3dResizeRestoreTimer.cancel();
+      latent3dResizeRestoreTimer = CryoPagePending.later(function() {
         latent3dResizeRestoreTimer = null;
         latent3dEnforceScenePin(pin);
-      }, 80);
+      }, 80, "view after resize");
     });
   }
   syncLatent3dPaletteFieldset();

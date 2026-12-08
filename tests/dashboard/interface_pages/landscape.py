@@ -272,9 +272,10 @@ class VolumeLandscapePage(VolumePanel, NeedsWebGL, PlotWatch, DashboardPage):
         "answer the pointer"
     )
 
-    def settle(self, quiet_ms: int = 400) -> None:
-        """Nothing in flight, and nothing asked of the plot for ``quiet_ms`` from now
-        (the page acts on a click or a lasso up to a third of a second later)."""
+    def settle(self, quiet_ms: int = 100) -> None:
+        """Nothing in flight, nothing the page has scheduled still to do (a lasso is
+        acted on a moment after it is let go), and nothing asked of the plot for
+        ``quiet_ms`` from now."""
         with self._plot_at_rest(quiet_ms):
             super().settle()
 

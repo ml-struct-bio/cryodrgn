@@ -93,6 +93,9 @@ _STATE_JS = r"""() => {
   var order = document.querySelector('input[name="traj-anchor-path-order"]:checked');
   if (order && order.disabled) busy.push('visit order');
   if (/^(Decoding|Rendering)/.test(text(decode))) busy.push('volumes');
+  // Work the page has scheduled and not done yet (cryo_page_pending.js).
+  var pending = window.CryoPagePending;
+  if (pending && pending.count()) busy.push('pending: ' + pending.reasons().join(', '));
   var viewerOverlay = $('vslice-rendering-overlay');
 
   var dialogs = [];
@@ -227,7 +230,8 @@ _SHOWN_IMAGE_JS = """(j) => new Promise(function (resolve) {
     var tick = document.querySelectorAll('.cryo-vslice-volume-slider-tick')[j];
     var img = document.getElementById('vslice-chimerax-preview');
     var at = !!(tick && tick.classList.contains('cryo-vslice-volume-slider-tick--active'));
-    var src = at && img && !img.hidden && /^data:image/.test(img.src || '') ? img.src : null;
+    var src = at && img && !img.hidden && !img.dataset.cropOwed
+      && /^data:image/.test(img.src || '') ? img.src : null;
     if (src && src === last) return resolve(src);
     last = src;
     if (++frames > 240) return resolve(null);

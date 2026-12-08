@@ -1226,6 +1226,7 @@ class Session:
         self.views = {}  # named views: camera rotation and position
         self.dust, self.lighting, self.background = None, "", [0, 0, 0, 255]
         self.log, self.saved, self.errors = [], [], []
+        self.outline = False  # the map's outline box is shown (never in a picture here)
 
     # -- what ChimeraX says -----------------------------------------------------------
 
@@ -1235,7 +1236,21 @@ class Session:
             sys.stdout.write("INFO:\n%s\n" % text)
 
     def something_shown(self):
-        return self.volume is not None and self.volume.shows_something()
+        return self.volume is not None and (
+            self.outline or self.volume.shows_something()
+        )
+
+    def extent(self):
+        """Where what is shown sits: centre, half its width, and how many times as long
+        along z. The map's surface (``Volume``), or, with its outline box shown, the
+        whole box of its grid: the same for every map of one grid."""
+        vol = self.volume
+        if self.outline:
+            sides = [n * vol.pixel for n in vol.grid]
+
+            return [s / 2.0 for s in sides], 0.5 * math.sqrt(sum(s * s for s in sides)), 1.0
+
+        return vol.centre, vol.radius, LONG
 
     def shown(self):
         """The volume, when anything of it is shown: else ChimeraX's words."""
@@ -1253,9 +1268,10 @@ class Session:
 
     def fit(self, pad):
         """Fit what is shown in the window."""
-        vol = self.shown()
-        back = apply(self.rotation, [0.0, 0.0, vol.radius * (1.0 + pad) / FIT_SLOPE])
-        self.position = [c + b for c, b in zip(vol.centre, back)]
+        self.shown()
+        centre, radius, _ = self.extent()
+        back = apply(self.rotation, [0.0, 0.0, radius * (1.0 + pad) / FIT_SLOPE])
+        self.position = [c + b for c, b in zip(centre, back)]
         if self.pivot_method in ("front center", "center of view"):
             self.stale = True
 
@@ -1277,13 +1293,13 @@ class Session:
         if not self.something_shown():
             return None
 
-        vol, ahead = self.volume, self.view_direction()
-        half = [vol.radius, vol.radius, LONG * vol.radius]
-        if 2.0 * self.depth(vol.centre) * FIT_SLOPE >= 2.0 * max(half):
-            return list(vol.centre)
+        (centre, radius, long), ahead = self.extent(), self.view_direction()
+        half = [radius, radius, long * radius]
+        if 2.0 * self.depth(centre) * FIT_SLOPE >= 2.0 * max(half):
+            return list(centre)
 
         reach = min(h / abs(a) for h, a in zip(half, ahead) if abs(a) > 1e-9)
-        at = self.depth(vol.centre) - reach
+        at = self.depth(centre) - reach
 
         return [c + at * a for c, a in zip(self.position, ahead)]
 
@@ -1293,7 +1309,7 @@ class Session:
             if self.pivot_method == "front center":
                 self.pivot = self.front_centre() or self.pivot
             elif self.pivot_method == "center of view" and self.something_shown():
-                self.pivot = list(self.volume.centre)  # between its clip planes
+                self.pivot = list(self.extent()[0])  # between its clip planes
 
         return self.pivot
 
@@ -1330,6 +1346,7 @@ class Session:
             raise UserError("this stand-in shows one map at a time: close #1 first")
         self.volume = vol = Volume(args[0], args[2] if len(args) == 3 else "")
         self.dust = None  # the specks of a map opened since are shown
+        self.outline = False
         self.say(
             "Opened %s as #1, grid size %d,%d,%d, pixel %.3g, step 1, values float32"
             % ((vol.name or os.path.basename(args[0]),) + vol.grid + (vol.pixel,))
@@ -1359,6 +1376,13 @@ class Session:
             self.volume.sd_level = args[1] == "sdLevel"
             self.volume.opening = False
             self.stale = True  # another surface
+        elif (
+            len(args) == 3
+            and args[:2] == ["#1", "showOutlineBox"]
+            and args[2] in ("true", "false")
+        ):
+            self.outline = args[2] == "true"
+            self.stale = True  # another extent of what is shown
         elif args == ["center", "#1"]:
             # Its centre is used only with ``symmetry``; it is the centre of what is
             # shown, and there is none when nothing is.
@@ -1380,7 +1404,10 @@ class Session:
         self.lighting = args[0]
 
     def cmd_view(self, args, text):
-        if args == ["matrix"]:
+        if not args:
+            # A fit of what is shown, if anything is, in the direction it is seen from.
+            self.view(False, 0.05)
+        elif args == ["matrix"]:
             numbers = ",".join("%.5g" % v for v in self.camera())
             models = "#1,1,0,0,0,0,1,0,0,0,0,1,0" if self.volume else ""
             self.say("view matrix camera %s\nview matrix models %s\n" % (numbers, models))

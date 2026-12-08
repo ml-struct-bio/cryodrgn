@@ -1337,6 +1337,92 @@ def _chimerax_volume_display_polish(mrc_path: str) -> list[str]:
 # ChimeraX opens it at (a map of zeros): "Center argument has no object bounds".
 _LANDSCAPE_CYCLE_VIEW_PAD = 0.05
 
+# The DPI of a trajectory's frames seen from the standard view (five inches square:
+# 700 px). They are framed on the map's whole box (``fit_grid``) and cropped by the
+# page to the density of all of them, which keeps about as many pixels of a map as a
+# 500 px frame zoomed to it. From another direction the box's fit is further away
+# (up to 1.41 times, along a diagonal): the frames are drawn larger by as much
+# (``trajectory_frame_dpi``), up to ``TRAJECTORY_FRAME_MAX_DPI`` (1000 px).
+TRAJECTORY_FRAME_DPI = 140
+TRAJECTORY_FRAME_MAX_DPI = 200
+
+# ChimeraX's field of view, across the window: 30 degrees.
+_CHIMERAX_HALF_FIELD_TAN = math.tan(math.radians(15.0))
+
+
+def _turns_rotation(turns: Sequence[ChimeraxViewTurn]) -> np.ndarray:
+    """The rotation of ChimeraX's camera after ``turn`` commands from its standard
+    view: ChimeraX turns the scene by moving the camera the other way."""
+    out = np.eye(3)
+    for axis, degrees in turns:
+        names = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
+        vec = np.asarray(
+            names.get(axis) or [float(v) for v in re.split(r"[,\s]+", axis) if v],
+            dtype=float,
+        )
+        norm = float(np.linalg.norm(vec))
+        if norm < 1e-12:
+            continue
+        x, y, z = vec / norm
+        k = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+        angle = -math.radians(float(degrees))
+        step = np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
+        out = out @ step
+
+    return out
+
+
+def _box_fit_reach(rotation: np.ndarray, sides: Sequence[float]) -> float:
+    """How far from its centre ChimeraX's ``view`` puts the camera to fit a box of
+    ``sides`` seen with camera ``rotation`` (its axes as columns), but for a factor of
+    its padding: the reach that keeps every corner inside the field of view."""
+    half = 0.5 * np.asarray(sides, dtype=float)
+    reach = -math.inf
+    for signs in itertools.product((-1.0, 1.0), repeat=3):
+        x, y, z = rotation.T @ (half * np.asarray(signs))
+        reach = max(reach, max(abs(x), abs(y)) / _CHIMERAX_HALF_FIELD_TAN + z)
+
+    return reach
+
+
+def trajectory_frame_dpi(
+    mrc_path: str,
+    *,
+    view_turns: Sequence[tuple[str, float]] | None = None,
+    view_matrix_camera: str | None = None,
+) -> int:
+    """The DPI of a trajectory frame of ``mrc_path`` drawn from the camera asked for,
+    else from the standard view turned by ``view_turns``: ``TRAJECTORY_FRAME_DPI`` as
+    many times larger as its grid's box is further away than from the standard view
+    (``fit_grid``), so that the map keeps as many pixels. One for all the maps of one
+    grid seen from one direction; ``TRAJECTORY_FRAME_DPI`` for a file it cannot read.
+    """
+    from cryodrgn.mrcfile import MRCHeader
+
+    try:
+        header = MRCHeader.parse(mrc_path).fields
+        sides = []
+        for axis in "xyz":
+            count, cells = header[f"n{axis}"], header[f"m{axis}"]
+            size = header[f"{axis}len"]
+            pixel = size / cells if cells > 0 and 0 < size < 1e30 else 1.0
+            sides.append(float(count) * pixel)
+        if min(sides) <= 0 or not all(np.isfinite(sides)):
+            return TRAJECTORY_FRAME_DPI
+        if view_matrix_camera:
+            numbers = [float(v) for v in view_matrix_camera.split(",")]
+            rotation = np.asarray(numbers, dtype=float).reshape(3, 4)[:, :3]
+        else:
+            rotation = _turns_rotation(normalize_chimerax_view_turns(view_turns))
+        further = _box_fit_reach(rotation, sides) / _box_fit_reach(np.eye(3), sides)
+    except (OSError, ValueError, KeyError, struct.error):
+        return TRAJECTORY_FRAME_DPI
+
+    dpi = round(TRAJECTORY_FRAME_DPI * max(1.0, further))
+
+    return int(min(TRAJECTORY_FRAME_MAX_DPI, dpi))
+
+
 # Without a model, ``view orient`` leaves ChimeraX turning the view about its "front
 # center": for a map longer along the line of sight than across it, the front of the
 # map at the middle of the window, so that a turning map swings out of its frames.
@@ -1403,8 +1489,16 @@ def chimerax_render_cmds(
     report_view_matrix: bool = False,
     view_matrix_log_path: str | None = None,
     fit_volume_in_view: bool = False,
+    fit_grid: bool = False,
 ) -> list[str]:
-    """ChimeraX cmd list rendering a single view with optional camera turns."""
+    """ChimeraX cmd list rendering a single view with optional camera turns.
+
+    ``fit_grid`` frames the map's whole box, not what its surface shows: the box's
+    outline is shown while the view is set (the camera asked for, or the standard
+    view and its turns) and fitted from that direction, then hidden. Maps of one grid
+    then get one camera, whatever their density and level, a map that shows nothing
+    gets it too, and a camera asked for cannot miss the map.
+    """
     qvol = shlex.quote(mrc_path)
     qpng = shlex.quote(out_png)
     vc = chimerax_volume_color_spec(volume_color)
@@ -1415,7 +1509,11 @@ def chimerax_render_cmds(
         _chimerax_level_cmd(volume_level),
     ]
     cmds.extend(_chimerax_volume_display_polish(mrc_path))
+    if fit_grid:
+        cmds.append("volume #1 showOutlineBox true ")
     cmds += _chimerax_view_cmds(view_matrix_camera, view_turns)
+    if fit_grid:
+        cmds += ["view ", "volume #1 showOutlineBox false "]
     if turn_y is not None:
         cmds.append(f"turn y {turn_y} ")
     if fit_volume_in_view:
@@ -1440,10 +1538,15 @@ def render_static_png(
     view_matrix_camera: str | None = None,
     report_view_matrix: bool = False,
     fit_volume_in_view: bool = False,
+    fit_grid: bool = False,
+    crop_content: bool = True,
     stop: threading.Event | None = None,
 ) -> str | None:
     """Single ChimeraX view, with optional base-view turns; ``stop`` as for
-    ``run_chimerax_cmds``.
+    ``run_chimerax_cmds``. ``fit_grid`` as for ``_chimerax_render_cmds``.
+    ``crop_content`` trims the background around this one image's density; frames
+    that are to share a scale (a trajectory's) are left whole, at ChimeraX's square
+    size, and cropped together by the page.
     """
     matrix_log = os.path.splitext(out_png)[0] + "_view_matrix.html"
     cmds = _chimerax_render_cmds(
@@ -1459,13 +1562,14 @@ def render_static_png(
         report_view_matrix=report_view_matrix,
         view_matrix_log_path=matrix_log if report_view_matrix else None,
         fit_volume_in_view=fit_volume_in_view,
+        fit_grid=fit_grid,
     )
     out, err = run_chimerax_cmds(cmds, images=[out_png], stop=stop)
     _mpl_retrim_png(
         out_png,
         dpi,
         corner_label=corner_label,
-        crop_content=True,
+        crop_content=crop_content,
         nothing_shown=_frame_of_one_colour(out_png),
     )
     if report_view_matrix:
@@ -2689,12 +2793,19 @@ def render_landscape_cycle_static_views(
     views: Sequence[LandscapeStaticView],
     *,
     chimerax_cpus: int,
+    shared_framing: bool = False,
 ) -> tuple[list[str], str | None]:
     """Render cycle-mode static PNGs in parallel (one ChimeraX process per volume).
 
     Every volume uses the batch view direction (shared ``view_turns`` or pinned
-    camera matrix) and then ``view pad`` so the map fits the image. Zoom is
-    per volume so no frame is clipped when map sizes differ across the cycle.
+    camera matrix). By default each then gets ``view pad`` and its own content crop,
+    so the map fits the image: zoom is per volume, and no frame is clipped when map
+    sizes differ across the cycle.
+
+    With ``shared_framing`` the frames share one scale and position instead, as a
+    trajectory's must, also when drawn in other requests: each volume is framed on
+    its grid's box from the batch direction (``fit_grid``), which gives maps of one
+    grid one camera; no ``view pad``, and no image cut to its own density.
     """
     views = list(views)
     if not views:
@@ -2704,6 +2815,14 @@ def render_landscape_cycle_static_views(
         (v.view_matrix_camera for v in views if v.view_matrix_camera), None
     )
     n_jobs = parallel_jobs(chimerax_cpus, len(views))
+    # One size for the batch: its volumes are seen from one direction.
+    frame_dpi = 100
+    if shared_framing:
+        frame_dpi = trajectory_frame_dpi(
+            views[0].mrc_path,
+            view_turns=None if pinned_camera else views[0].view_turns,
+            view_matrix_camera=pinned_camera,
+        )
 
     def _one(i: int, view: LandscapeStaticView) -> tuple[int, str, str | None]:
         use_camera = view.view_matrix_camera or pinned_camera
@@ -2712,13 +2831,15 @@ def render_landscape_cycle_static_views(
         vm = render_static_png(
             view.mrc_path,
             view.out_png,
-            dpi=100,
+            dpi=frame_dpi,
             volume_color=view.volume_color,
             volume_level=view.volume_level,
             view_turns=use_turns,
             view_matrix_camera=use_camera,
             report_view_matrix=report,
-            fit_volume_in_view=True,
+            fit_volume_in_view=not shared_framing,
+            fit_grid=shared_framing,
+            crop_content=not shared_framing,
         )
         return i, view.out_png, vm
 

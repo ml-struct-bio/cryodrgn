@@ -7657,13 +7657,14 @@
     var nextSig = trajVolumeCovariateColorStateSignature();
     if (nextSig === trajVolumeCovariateColorSignature) return;
     if (trajVolumeCovariateColorRerenderTimer != null) {
-      window.clearTimeout(trajVolumeCovariateColorRerenderTimer);
+      trajVolumeCovariateColorRerenderTimer.cancel();
       trajVolumeCovariateColorRerenderTimer = null;
     }
-    trajVolumeCovariateColorRerenderTimer = window.setTimeout(function() {
+    // Pending work until it runs: the volumes are drawn again in the new colours.
+    trajVolumeCovariateColorRerenderTimer = CryoPagePending.later(function() {
       trajVolumeCovariateColorRerenderTimer = null;
       maybeRerenderTrajVolumesForCovariateColor(nextSig);
-    }, 180);
+    }, 180, "volume colours");
   }
 
   function maybeRerenderTrajVolumesForCovariateColor(pendingSig) {
@@ -21636,7 +21637,7 @@
   function cancelTrajGifPreview() {
     trajGifPreviewGen++;
     if (trajGifPreviewDebounceTimer) {
-      clearTimeout(trajGifPreviewDebounceTimer);
+      trajGifPreviewDebounceTimer.cancel();
       trajGifPreviewDebounceTimer = 0;
     }
   }
@@ -21745,11 +21746,11 @@
   }
 
   function scheduleTrajGifPreviewRefresh() {
-    if (trajGifPreviewDebounceTimer) clearTimeout(trajGifPreviewDebounceTimer);
-    trajGifPreviewDebounceTimer = setTimeout(function() {
+    if (trajGifPreviewDebounceTimer) trajGifPreviewDebounceTimer.cancel();
+    trajGifPreviewDebounceTimer = CryoPagePending.later(function() {
       trajGifPreviewDebounceTimer = 0;
       refreshTrajGifPreview();
-    }, 400);
+    }, 400, "GIF preview");
   }
 
   function openTrajGifRecordModal() {
@@ -21796,6 +21797,13 @@
     });
   }
 
+  // The GIF's frames cut to their one box, as the volume viewer shows them.
+  function cropChimeraxFramesForGif(imgs) {
+    return window.CryoTrajectoryFrameCrop
+      ? window.CryoTrajectoryFrameCrop.cropAll(imgs)
+      : Promise.resolve(imgs);
+  }
+
   function fetchChimeraxImagesForGif() {
     var payloads = [
       activeVolumePayload(),
@@ -21803,7 +21811,7 @@
     ];
     for (var i = 0; i < payloads.length; i++) {
       var imgs = chimeraxImagesFromPayload(payloads[i]);
-      if (imgs.length >= 2) return Promise.resolve(imgs);
+      if (imgs.length >= 2) return cropChimeraxFramesForGif(imgs);
     }
     if (!lastTrajectoryVolumeCacheId) {
       return Promise.reject(new Error("No rendered volume frames available."));
@@ -21830,7 +21838,7 @@
         if (fresh.length < 2) {
           throw new Error("Need at least two ChimeraX frames to build a GIF.");
         }
-        return fresh;
+        return cropChimeraxFramesForGif(fresh);
       });
   }
 
@@ -23648,22 +23656,9 @@
 
   function scheduleTrajScatterglPaintFlush() {
     if (!gd.data || !gd.data[0] || gd.data[0].type !== "scattergl") return;
-    var dm = gd.layout && gd.layout.dragmode != null ? gd.layout.dragmode : "pan";
     holdTrajScatterPaint();
-    requestAnimationFrame(function() {
-      requestAnimationFrame(function() {
-        try {
-          Plotly.relayout(gd, { dragmode: false });
-          Plotly.relayout(gd, { dragmode: dm });
-        } catch (e) {
-          try {
-            Plotly.relayout(gd, { dragmode: "pan" });
-            Plotly.relayout(gd, { dragmode: dm });
-          } catch (e2) { /* ignore */ }
-        }
-        releaseTrajScatterPaint();
-      });
-    });
+    CryoPagePending.scatterglPaintFlush(gd, { dragmode: "pan" })
+      .then(releaseTrajScatterPaint, releaseTrajScatterPaint);
   }
 
   function applyVolumeFocusScatterHighlight(restyle) {

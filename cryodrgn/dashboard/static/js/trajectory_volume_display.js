@@ -26,6 +26,175 @@
   var VTK_BUNDLE_URL = null;
   var TRAJ_VSLICE_PAN_STEP = 3;
 
+  /**
+   * One crop box for all the ChimeraX frames of a trajectory. The server leaves each
+   * frame whole (the camera, and so the scale and position, shared across the batch);
+   * here the density box of each frame is measured once, the union over the frames
+   * the slider holds is made square, and every frame is shown cut to that one square,
+   * at its own resolution. A frame that is added or replaced makes a new union.
+   *
+   * Density is any pixel darker than ``DENSITY_BELOW`` (ChimeraX draws on white); a
+   * white frame (its volume shows nothing at this level) counts for nothing. No crop
+   * (``null``) when frames differ in size, when the square would not fit inside the
+   * image, or when it would keep almost all of it.
+   */
+  var FrameCrop = {
+    DENSITY_BELOW: 250,
+    MARGIN_FRAC: 0.03,
+    // Below this share of the image cut away, frames are left whole.
+    MIN_CUT: 0.03,
+    _measures: new Map(),
+    _MEASURES_KEPT: 512
+  };
+
+  FrameCrop.src = function (b64) {
+    var s = String(b64 || "").trim();
+    if (!s) return "";
+    return s.indexOf("data:image") === 0 ? s : "data:image/png;base64," + s;
+  };
+
+  FrameCrop.bare = function (dataUrl) {
+    var s = String(dataUrl || "");
+    var comma = s.indexOf(",");
+    return s.indexOf("data:") === 0 && comma >= 0 ? s.slice(comma + 1) : s;
+  };
+
+  FrameCrop.canDraw = function () {
+    return typeof Image !== "undefined" && typeof document !== "undefined";
+  };
+
+  /** The density box of RGBA ``data`` (``w`` × ``h``): ``{x0, y0, x1, y1}`` (ends
+   * excluded), or null when no pixel is dark enough. */
+  FrameCrop.densityBox = function (data, w, h) {
+    var below = FrameCrop.DENSITY_BELOW * 3;
+    var x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (var y = 0; y < h; y++) {
+      var row = y * w * 4;
+      for (var x = 0; x < w; x++) {
+        var k = row + x * 4;
+        if (data[k] + data[k + 1] + data[k + 2] < below) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+      }
+    }
+    if (x1 < 0) return null;
+    return { x0: x0, y0: y0, x1: x1 + 1, y1: y1 + 1 };
+  };
+
+  /** The one square box for frames measured as ``measures`` (each ``{w, h, box}``,
+   * ``box`` null for a white frame; a null entry is a frame not measured): ``{x, y,
+   * side}``, or null for frames shown whole. */
+  FrameCrop.sharedBox = function (measures) {
+    var w = null, h = null, u = null;
+    for (var i = 0; i < measures.length; i++) {
+      var m = measures[i];
+      if (!m) return null;
+      if (w === null) { w = m.w; h = m.h; }
+      if (m.w !== w || m.h !== h) return null;
+      var b = m.box;
+      if (!b) continue;
+      if (!u) {
+        u = { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 };
+      } else {
+        u.x0 = Math.min(u.x0, b.x0);
+        u.y0 = Math.min(u.y0, b.y0);
+        u.x1 = Math.max(u.x1, b.x1);
+        u.y1 = Math.max(u.y1, b.y1);
+      }
+    }
+    if (!u || !w || !h) return null;
+    var padX = Math.max(1, Math.round(FrameCrop.MARGIN_FRAC * w));
+    var padY = Math.max(1, Math.round(FrameCrop.MARGIN_FRAC * h));
+    var x0 = Math.max(0, u.x0 - padX), x1 = Math.min(w, u.x1 + padX);
+    var y0 = Math.max(0, u.y0 - padY), y1 = Math.min(h, u.y1 + padY);
+    var side = Math.max(x1 - x0, y1 - y0);
+    if (side > Math.min(w, h)) return null;
+    if (side * side >= (1 - FrameCrop.MIN_CUT) * w * h) return null;
+    // Centred on the density, then moved back inside the image.
+    var x = Math.round((x0 + x1 - side) / 2);
+    var y = Math.round((y0 + y1 - side) / 2);
+    x = Math.min(Math.max(0, x), w - side);
+    y = Math.min(Math.max(0, y), h - side);
+    return { x: x, y: y, side: side };
+  };
+
+  FrameCrop.boxKey = function (box) {
+    return box ? box.x + "," + box.y + "," + box.side : "whole";
+  };
+
+  FrameCrop._load = function (b64) {
+    return new Promise(function (resolve) {
+      var img = new Image();
+      img.onload = function () { resolve(img); };
+      img.onerror = function () { resolve(null); };
+      img.src = FrameCrop.src(b64);
+    });
+  };
+
+  /** ``{w, h, box}`` of one frame, measured once; null for one that does not load. */
+  FrameCrop.measure = function (b64) {
+    var kept = FrameCrop._measures.get(b64);
+    if (kept) return kept;
+    var p = FrameCrop._load(b64).then(function (img) {
+      if (!img || !img.naturalWidth || !img.naturalHeight) return null;
+      var w = img.naturalWidth, h = img.naturalHeight;
+      var canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      var ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0);
+      var data = ctx.getImageData(0, 0, w, h).data;
+      return { w: w, h: h, box: FrameCrop.densityBox(data, w, h) };
+    }).catch(function () { return null; });
+    if (FrameCrop._measures.size >= FrameCrop._MEASURES_KEPT) FrameCrop._measures.clear();
+    FrameCrop._measures.set(b64, p);
+    return p;
+  };
+
+  /** ``b64`` cut to ``box`` at its own resolution, as a PNG data URL. */
+  FrameCrop.crop = function (b64, box) {
+    if (!box) return Promise.resolve(FrameCrop.src(b64));
+    return FrameCrop._load(b64).then(function (img) {
+      if (!img) return FrameCrop.src(b64);
+      var canvas = document.createElement("canvas");
+      canvas.width = box.side;
+      canvas.height = box.side;
+      var ctx = canvas.getContext("2d");
+      if (!ctx) return FrameCrop.src(b64);
+      ctx.drawImage(img, box.x, box.y, box.side, box.side, 0, 0, box.side, box.side);
+      return canvas.toDataURL("image/png");
+    });
+  };
+
+  /** The box for ``frames`` (base64 or data URLs; empty slots skipped). */
+  FrameCrop.boxFor = function (frames) {
+    var held = [];
+    for (var i = 0; i < frames.length; i++) if (frames[i]) held.push(frames[i]);
+    if (!held.length || !FrameCrop.canDraw()) return Promise.resolve(null);
+    return Promise.all(held.map(FrameCrop.measure)).then(FrameCrop.sharedBox);
+  };
+
+  /** ``frames`` all cut to their one box, in the form they came in (base64 or data
+   * URL); empty slots stay empty. For the GIF: the same frames the viewer shows. */
+  FrameCrop.cropAll = function (frames) {
+    var list = Array.prototype.slice.call(frames || []);
+    return FrameCrop.boxFor(list).then(function (box) {
+      if (!box) return list;
+      return Promise.all(list.map(function (f) {
+        if (!f) return f;
+        return FrameCrop.crop(f, box).then(function (url) {
+          return String(f).trim().indexOf("data:") === 0 ? url : FrameCrop.bare(url);
+        });
+      }));
+    });
+  };
+
+  global.CryoTrajectoryFrameCrop = FrameCrop;
+
   function TrajectoryVolumeDisplay(options) {
     this.asideHostEl = options.asideHostEl;
     this.viewportEl = options.viewportEl;
@@ -58,6 +227,8 @@
     this.backend = "slice";
     this.volumes = [];
     this.chimeraxImages = [];
+    // The one crop box of the frames in ``chimeraxImages`` (``FrameCrop``).
+    this._frameCrop = { frames: [], gen: 0, box: null, boxKey: "whole", urls: new Map(), owed: false };
     this.sliceViewer = null;
     this.raycastView = null;
     this.vtkModulePromise = null;
@@ -272,11 +443,92 @@
   };
 
   TrajectoryVolumeDisplay.prototype._chimeraxImageSrc = function (b64) {
+    return FrameCrop.src(b64);
+  };
+
+  /**
+   * What the viewer shows for frame ``b64``: the frame cut to the one box of the
+   * frames held now. While that box is worked out, a frame already cut to the box
+   * before is shown so, and a new one whole; the viewer is repainted when it is ready.
+   */
+  TrajectoryVolumeDisplay.prototype._chimeraxShownSrc = function (b64) {
     if (!b64) return "";
-    var s = String(b64).trim();
-    if (!s) return "";
-    if (s.indexOf("data:image") === 0) return s;
-    return "data:image/png;base64," + s;
+    this._syncFrameCrop();
+    var cut = this._frameCrop.urls.get(b64);
+    return cut || FrameCrop.src(b64);
+  };
+
+  /** Whether the frames' one crop box, or a frame cut to it, is still to come. */
+  TrajectoryVolumeDisplay.prototype.frameCropOwed = function () {
+    return !!this._frameCrop.owed;
+  };
+
+  TrajectoryVolumeDisplay.prototype._markFrameCropOwed = function (owed) {
+    this._frameCrop.owed = !!owed;
+    var img = this.chimeraxPreviewEl;
+    if (!img) return;
+    if (owed) img.dataset.cropOwed = "1";
+    else delete img.dataset.cropOwed;
+  };
+
+  /** A new box when the frames held are not those the box was made for. */
+  TrajectoryVolumeDisplay.prototype._syncFrameCrop = function () {
+    var st = this._frameCrop;
+    var frames = this.chimeraxImages || [];
+    var same = st.frames.length === frames.length;
+    for (var i = 0; same && i < frames.length; i++) same = st.frames[i] === frames[i];
+    if (same) return;
+    st.frames = frames.slice();
+    var gen = ++st.gen;
+    var held = [];
+    for (var j = 0; j < frames.length; j++) {
+      if (frames[j] && held.indexOf(frames[j]) < 0) held.push(frames[j]);
+    }
+    if (!held.length || !FrameCrop.canDraw()) {
+      st.box = null;
+      st.boxKey = "whole";
+      st.urls = new Map();
+      this._markFrameCropOwed(false);
+      return;
+    }
+    this._markFrameCropOwed(true);
+    var self = this;
+    var work = FrameCrop.boxFor(held)
+      .then(function (box) {
+        if (gen !== st.gen) return null;
+        var key = FrameCrop.boxKey(box);
+        if (key !== st.boxKey) {
+          st.box = box;
+          st.boxKey = key;
+          st.urls = new Map();
+        }
+        if (!box) return null;
+        var urls = st.urls;
+        return Promise.all(held.map(function (b64) {
+          if (urls.has(b64)) return null;
+          return FrameCrop.crop(b64, box).then(function (url) {
+            if (urls === st.urls) urls.set(b64, url);
+          });
+        }));
+      })
+      .catch(function () { return null; })
+      .then(function () {
+        if (gen !== st.gen) return;
+        self._markFrameCropOwed(false);
+        self._repaintChimeraxFrame();
+      });
+    // Work the page has not done yet, until the frame is shown cut to the box.
+    if (global.CryoPagePending) global.CryoPagePending.until(work, "frame crop");
+  };
+
+  /** The frame on view again, now that its crop is ready. */
+  TrajectoryVolumeDisplay.prototype._repaintChimeraxFrame = function () {
+    var img = this.chimeraxPreviewEl;
+    if (this.backend !== "chimerax" || !img || img.hidden) return;
+    var i = this._lastChimeraxDisplayIndex;
+    if (i == null || !this._chimeraxImageReadyAt(i)) return;
+    var src = this._chimeraxShownSrc(this.chimeraxImages[i]);
+    if (img.src !== src) img.src = src;
   };
 
   /**
@@ -694,6 +946,8 @@
       this.chimeraxPreviewEl = null;
     }
     this._ensureChimeraxPreview();
+    this._syncFrameCrop();
+    this._markFrameCropOwed(this._frameCrop.owed);
     this._destroyRaycast();
     if (this.sliceViewer) this.sliceViewer.setVolumes([], false);
     var hasImages = this._countRenderedChimeraxImages() > 0;
@@ -706,7 +960,7 @@
     if (this.vtkContainerEl) this.vtkContainerEl.hidden = true;
     if (this.chimeraxPreviewEl) {
       if (this._chimeraxImageReadyAt(displayIndex)) {
-        this.chimeraxPreviewEl.src = this._chimeraxImageSrc(
+        this.chimeraxPreviewEl.src = this._chimeraxShownSrc(
           this.chimeraxImages[displayIndex]
         );
         this.chimeraxPreviewEl.hidden = false;

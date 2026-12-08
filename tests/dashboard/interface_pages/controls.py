@@ -364,6 +364,8 @@ _WATCH_PLOT_JS = """(() => {
 
 _PLOT_AT_REST_JS = """(quiet) => {
   var watch = window.__plotWatch;
+  var owed = window.CryoPagePending;
+  if (owed && owed.count()) watch.last = performance.now();
   return watch.pending === 0 && performance.now() - watch.last >= quiet;
 }"""
 

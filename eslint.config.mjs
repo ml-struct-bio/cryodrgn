@@ -72,6 +72,7 @@ const moduleGlobals = {
   CryoDirectTraceUiState: "readonly",
   CryoFigureColumns: "readonly",
   CryoFileBrowser: "readonly",
+  CryoPagePending: "readonly",
   CryoPlotlyArrays: "readonly",
   CryoResizeObserverUtils: "readonly",
   CryoTrajectoryPath: "readonly",

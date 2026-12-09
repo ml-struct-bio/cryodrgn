@@ -4,614 +4,280 @@
 ![grading](https://img.shields.io/codefactor/grade/github/michal-g/cryodrgn-internal/main?style=flat&logo=codefactor&logoColor=%23F44A6A&logoSize=auto&label=CodeFactor%20Grade&labelColor=%23FFF8EC)
 ![ci-test](https://github.com/ml-struct-bio/cryodrgn/actions/workflows/tests.yml/badge.svg)
 
-
 # :snowflake::dragon: cryoDRGN: Deep Reconstructing Generative Networks for cryo-EM and cryo-ET heterogeneous reconstruction
 
 CryoDRGN is a neural network based algorithm for heterogeneous cryo-EM reconstruction. In particular, the method models
 a *continuous* distribution over 3D structures by using a neural network based representation for the volume.
+The package also provides *ab initio* reconstruction (cryoDRGN-AI), subtomogram analysis (cryoDRGN-ET),
+and an interactive dashboard for exploring results.
 
+This page is a quick start; our [user guide](https://ez-lab.gitbook.io/cryodrgn/) has the full documentation and tutorials.
+Every command lists its options with `cryodrgn <command> -h`, and our
+[command builder](https://ml-struct-bio.github.io/cryodrgn/) assembles commands in your browser.
+For any feedback, questions, or bugs, please file a GitHub issue or start a GitHub discussion.
 
-## Documentation
+## What's new in version 4.3
 
-The latest documentation for cryoDRGN is available in our [user guide](https://ez-lab.gitbook.io/cryodrgn/), including
-an overview and walkthrough of cryoDRGN installation, training and analysis. A brief quick start is provided below.
+* [NEW] `cryodrgn dashboard`: an interactive web app for exploring results, selecting particles,
+and generating and viewing volumes along trajectories
+* [NEW] [command builder page](https://ml-struct-bio.github.io/cryodrgn/) for assembling cryoDRGN commands in your browser
+* [NEW] `cryodrgn_utils parse_warptools` to convert WarpTools `.star` files into cryoDRGN inputs
+* [NEW in 4.3.2] *ab initio* subtomogram averaging with `cryodrgn abinit --subtomogram-averaging`
+* [NEW in 4.3.2] support for Python 3.15
 
-For any feedback, questions, or bugs, please file a Github issue or start a Github discussion.
-
-
-### Updates in Version 4.3.x
-
-* [NEW] end-to-end interactive dashboard web application for visualizing cryoDRGN results
-        launched with `cryodrgn dashboard`
-* [NEW] [command builder page](https://ml-struct-bio.github.io/cryodrgn/) for assembling
-        cryoDRGN commands in your browser
-* [NEW] `cryodrgn_utils parse_warptools` command to help process WarpTools `.star` files into cryoDRGN-compatible inputs
-* support for `cryodrgn eval_vol` with `abinit` ab-initio reconstruction outputs
-
-A full list of cryoDRGN version updates can be found at our
-[release notes](https://github.com/ml-struct-bio/cryodrgn/releases).
-
+See our [release notes](https://github.com/ml-struct-bio/cryodrgn/releases) for all changes.
 
 ## Installation
 
-`cryodrgn` may be installed via `pip`, and we recommend installing `cryodrgn` in a clean conda environment.
-Our package is compatible with Python versions 3.10 through 3.14;
-we recommend using the latest available Python version:
+We recommend installing cryoDRGN with `pip` in a clean conda environment; it supports Python 3.10 through 3.15:
 
-    # Create and activate conda environment
-    (base) $ conda create --name cryodrgn python=3.14
-    (cryodrgn) $ conda activate cryodrgn
+```
+(base) $ conda create --name cryodrgn python=3.14
+(base) $ conda activate cryodrgn
+(cryodrgn) $ pip install cryodrgn
+```
 
-    # install cryodrgn
-    (cryodrgn) $ pip install cryodrgn
+To install our latest beta release instead, which is newer but less stable:
 
-You can alternatively install a newer, less stable, development version of `cryodrgn` using our beta release channel:
+```
+(cryodrgn) $ pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ cryodrgn --pre
+```
 
-    (cryodrgn) $ pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ cryodrgn --pre
+See the [installation guide](https://ez-lab.gitbook.io/cryodrgn/installation) for more details.
 
-More installation instructions are found in the [documentation](https://ez-lab.gitbook.io/cryodrgn/installation).
+## Quick start: heterogeneous reconstruction with consensus poses
 
+### 1. Prepare the inputs
 
-## Quickstart: heterogeneous reconstruction with consensus poses
+Downsample the particle images; we recommend D=128 for a first pass, and at most D=256:
 
-### 1. Preprocess image stack
+```
+$ cryodrgn downsample particles.star -D 128 -o particles.128.mrcs
+```
 
-First resize your particle images using the `cryodrgn downsample` command:
+Inputs can be `.mrcs`, `.star`, `.cs`, or `.txt` files (the latter listing `.mrcs` files).
+A `.star` file names each image as `index@stack.mrcs` in `_rlnImageName`; relative stack paths are looked up from the
+current folder and then from the folder of the `.star` file. If you run cryoDRGN outside the RELION project folder,
+give that folder, or the one holding the stacks, with `--datadir`, here and in later steps.
 
-<details><summary><code>$ cryodrgn downsample -h</code></summary>
+Next, extract the poses and CTF parameters of a consensus refinement into `.pkl` files:
 
-    usage: cryodrgn downsample [-h] -D D -o MRCS [--is-vol] [--chunk CHUNK]
-                               [--datadir DATADIR]
-                               mrcs
+```
+# from a RELION .star file, such as the run_data.star of a Refine3D job
+$ cryodrgn parse_star particles.star --poses pose.pkl --ctf ctf.pkl
 
-    Downsample an image stack or volume by clipping fourier frequencies
+# from a cryoSPARC homogeneous refinement
+$ cryodrgn parse_pose_csparc cryosparc_P27_J3_005_particles.cs -o pose.pkl
+$ cryodrgn parse_ctf_csparc cryosparc_P27_J3_005_particles.cs -o ctf.pkl
+```
 
-    positional arguments:
-      mrcs               Input images or volume (.mrc, .mrcs, .star, .cs, or .txt)
+`parse_star` reads both the RELION 3.0 format and the RELION 3.1+ format with a `data_optics` table:
 
-    optional arguments:
-      -h, --help         show this help message and exit
-      -D D               New box size in pixels, must be even
-      -o MRCS            Output image stack (.mrcs) or volume (.mrc)
-      --is-vol           Flag if input .mrc is a volume
-      --chunk CHUNK      Chunksize (in # of images) to split particle stack when
-                         saving
-      --relion31         Flag for relion3.1 star format
-      --datadir DATADIR  Optionally provide path to input .mrcs if loading from a
-                         .star or .cs file
-      --max-threads MAX_THREADS
-                         Maximum number of CPU cores for parallelization (default: 16)
-      --ind PKL          Filter image stack by these indices
+* the box size and pixel size are read for each particle from its optics group (`_rlnImageSize` and
+`_rlnImagePixelSize`); RELION 3.0 files lack these, so give the box size and pixel size of the images that were
+refined (not of the downsampled ones) with `-D` and `--Apix`
+* the poses come from the angles `_rlnAngleRot`, `_rlnAngleTilt` and `_rlnAnglePsi`, and the translations
+`_rlnOriginXAngst` and `_rlnOriginYAngst` (or `_rlnOriginX` and `_rlnOriginY` in pixels); translations are saved as
+a fraction of the box size, so the same `pose.pkl` works for the downsampled images
+* the CTF parameters come from the defocus values (`_rlnDefocusU`, `_rlnDefocusV`, `_rlnDefocusAngle`), voltage,
+spherical aberration, amplitude contrast and phase shift; give any of the last four that the file lacks with `--kv`,
+`--cs`, `-w` and `--ps` (e.g. `--ps 0` for older files without `_rlnPhaseShift`)
 
-</details>
+`parse_pose_star` and `parse_ctf_star` parse only the poses or only the CTF parameters.
+The `.pkl` files list the particles in the order of the `.star` file, as does the stack written by `downsample`;
+if you filter the `.star` file later, parse it again (or select particles with `--ind` instead).
 
-We recommend first downsampling images to 128x128 since larger images can take much longer to train:
+For cryoSPARC, the box size and pixel size are read from the `.cs` file if it has them (otherwise use `-D` and
+`--Apix` as above); for a heterogeneous refinement or *ab initio* job, add `--hetrefine` or `--abinit` to
+`parse_pose_csparc`.
 
-    $ cryodrgn downsample [input particle stack] -D 128 -o particles.128.mrcs
+### 2. (Optional) Check the poses and CTF parameters
 
-The maximum recommended image size is D=256, so we also recommend downsampling your images to D=256 if your images
-are larger than 256x256:
+A quick voxel-based backprojection checks that the poses and CTF parameters were parsed correctly:
 
-    $ cryodrgn downsample [input particle stack] -D 256 -o particles.256.mrcs
+```
+$ cryodrgn backproject_voxel particles.128.mrcs --poses pose.pkl --ctf ctf.pkl \
+                             -o backproject.128 --first 10000
+```
 
-The input file format can be a single `.mrcs` file, a `.txt` file containing paths to multiple `.mrcs` files, a RELION
-`.star` file, or a cryoSPARC `.cs` file. For the latter two options, if the relative paths to the `.mrcs` are broken,
-the argument `--datadir` can be used to supply the path to where the `.mrcs` files are located.
+The volume `backproject.128/backproject.mrc` (saved with half-maps and their FSC curve) should resemble the consensus
+reconstruction; use more images if it is too noisy to interpret. If it does not resemble your structure, try
+`--uninvert-data`, which flips the sign of the data as conventions differ between upstream tools; if that helps,
+use it for training as well.
 
-If there are memory issues with downsampling large particle stacks, add the `--chunk 10000` argument to
-save images as separate `.mrcs` files of 10k images.
+### 3. Train a model
 
-### 2. Parse image poses from a consensus homogeneous reconstruction
+```
+$ cryodrgn train_vae particles.128.mrcs --poses pose.pkl --ctf ctf.pkl \
+                     --zdim 8 -n 25 -o 00_cryodrgn128
+```
 
-CryoDRGN expects image poses to be stored in a binary pickle format (`.pkl`). Use the `parse_pose_star` or
-`parse_pose_csparc` command to extract the poses from a `.star` file or a `.cs` file, respectively.
+The required arguments are the particles, `--poses`, `--ctf` (unless the images are phase-flipped), the latent
+dimension `--zdim`, and a clean output folder `-o`. Common options include the number of epochs `-n` (default 20),
+the batch size `-b` (default 16), `--ind` to train on a subset of the particles, and `--lazy` for datasets too large
+to fit in memory.
 
-Example usage to parse image poses from a RELION 3.1 starfile:
+We recommend training on D=128 images first, to check the results and filter out junk particles, and then on
+the full-resolution images (up to D=256). For very large datasets (>300k particles), start with a subset.
 
-    $ cryodrgn parse_pose_star particles.star -o pose.pkl
+After every epoch, training saves the model weights (`weights.N.pkl`) and the latent embeddings of the particles
+(`z.N.pkl`, in input order); `config.yaml` records the run's settings. To train for longer, rerun with a larger `-n`
+and `--load latest`. Doubling the epochs and checking whether the results change is a good test of convergence:
 
-Example usage to parse image poses from a cryoSPARC homogeneous refinement particles.cs file:
+```
+$ cryodrgn train_vae particles.128.mrcs --poses pose.pkl --ctf ctf.pkl \
+                     --zdim 8 -n 50 -o 00_cryodrgn128 --load latest
+```
 
-    $ cryodrgn parse_pose_csparc cryosparc_P27_J3_005_particles.cs -o pose.pkl -D 300
+`--multigpu` trains on all visible GPUs and helps most for D=256 images; it multiplies the batch size by the number
+of GPUs, so training may need more epochs.
+`--do-pose-sgd` refines the poses locally during training (beta; please contact us for recommended settings);
+for global pose search or *ab initio* reconstruction, see our [cryoDRGN-AI](https://cryodrgnai.cs.princeton.edu/) method.
 
-**Note:** The `-D` argument should be the box size of the consensus refinement (and not the downsampled
-images from step 1) so that the units for translation shifts are parsed correctly.
+### 4. Analyze the results
 
-### 3. Parse CTF parameters from a .star/.cs file
+When training ends, `train_vae` runs `cryodrgn analyze` on the final epoch (unless given `--no-analysis`).
+You can run it again on any saved epoch, for example to generate more volumes:
 
-CryoDRGN expects CTF parameters to be stored in a binary pickle format (`.pkl`).
-Use the `parse_ctf_star` or `parse_ctf_csparc` command to extract the relevant CTF parameters from a `.star` file
-or a `.cs` file, respectively.
+```
+$ cryodrgn analyze 00_cryodrgn128 25 --ksample 50
+```
 
-Example usage for a .star file:
+The results in `00_cryodrgn128/analyze.25/` include:
 
-    $ cryodrgn parse_ctf_star particles.star -o ctf.pkl
+* PCA and UMAP plots of the latent embeddings
+* volumes at the centers of k-means clusters of the latent space (`kmeans20/`; set k with `--ksample`); the clusters
+sample structures from different regions of the latent space rather than identify discrete states
+* volumes along the first two principal components (`pc1/`, `pc2/`)
+* Jupyter notebooks for further analysis, particle filtering, and figures
 
-If the box size and Angstrom/pixel values are not included in the .star file under fields `_rlnImageSize` and
-`_rlnImagePixelSize` respectively, the `-D` and `--Apix` arguments to `parse_ctf_star` should be used instead to
-provide the original parameters of the input file (before any downsampling):
+The volumes' pixel size is taken from the CTF parameters when possible (otherwise give `--Apix`);
+options such as `--flip`, `--invert` and `--low-pass` post-process them.
 
-    $ cryodrgn parse_ctf_star particles.star -D 300 --Apix 1.03 -o ctf.pkl
+### 5. Generate volumes and trajectories
 
-Example usage for a .cs file:
+`cryodrgn eval_vol` generates volumes at a point of the latent space (`-z`), along a line (`--z-start`, `--z-end`,
+`-n`), or at the points listed in a text file (`--zfile`); give their pixel size with `--Apix`:
 
-    $ cryodrgn parse_ctf_csparc cryosparc_P27_J3_005_particles.cs -o ctf.pkl
-
-
-### 4. (Optional) Test pose/CTF parameters parsing
-
-Next, test that pose and CTF parameters were parsed correctly using the voxel-based backprojection script.
-The goal is to quickly verify that there are no major problems with the extracted values and that the output structure
-resembles the structure from the consensus reconstruction before training.
-
-Example usage:
-
-    $ cryodrgn backproject_voxel projections.128.mrcs \
-            --poses pose.pkl \
-            --ctf ctf.pkl \
-            -o backproject.128 \
-            --first 10000
-
-The output structure `backproject.128/backproject.mrc` will not be identical to the consensus reconstruction because we
-only used the first 10k particles images for quicker results.
-If the structure is too noisy to interpret, you can use more images with `--first 25000` or use the
-entire particle stack (by leaving off the `--first` flag).
-
-**Note:** If the volume does not resemble your structure, you may need to use the flag `--uninvert-data`.
-This flips the data sign (e.g. light-on-dark or dark-on-light), which may be needed depending on the
-convention used in upstream processing tools.
-
-
-### 5. Running cryoDRGN heterogeneous reconstruction
-
-When the input images (.mrcs), poses (.pkl), and CTF parameters (.pkl) have been prepared, a cryoDRGN model
-can be trained with following command:
-
-<details><summary><code>$ cryodrgn train_vae -h</code></summary>
-
-	usage: cryodrgn train_vae [-h] -o OUTDIR --zdim ZDIM --poses POSES [--ctf pkl]
-	                          [--load WEIGHTS.PKL] [--checkpoint CHECKPOINT]
-	                          [--log-interval LOG_INTERVAL] [-v] [--seed SEED]
-	                          [--ind PKL] [--uninvert-data] [--no-window]
-	                          [--window-r WINDOW_R] [--datadir DATADIR] [--lazy]
-	                          [--max-threads MAX_THREADS]
-	                          [--tilt TILT] [--tilt-deg TILT_DEG] [-n NUM_EPOCHS]
-	                          [-b BATCH_SIZE] [--wd WD] [--lr LR] [--beta BETA]
-	                          [--beta-control BETA_CONTROL] [--norm NORM NORM]
-	                          [--no-amp] [--multigpu] [--do-pose-sgd]
-	                          [--pretrain PRETRAIN] [--emb-type {s2s2,quat}]
-	                          [--pose-lr POSE_LR] [--enc-layers QLAYERS]
-	                          [--enc-dim QDIM]
-	                          [--encode-mode {conv,resid,mlp,tilt}]
-	                          [--enc-mask ENC_MASK] [--use-real]
-	                          [--dec-layers PLAYERS] [--dec-dim PDIM]
-	                          [--pe-type {geom_ft,geom_full,geom_lowf,geom_nohighf,linear_lowf,gaussian,none}]
-	                          [--feat-sigma FEAT_SIGMA] [--pe-dim PE_DIM]
-	                          [--domain {hartley,fourier}]
-	                          [--activation {relu,leaky_relu}]
-	                          particles
-
-	Train a VAE for heterogeneous reconstruction with known pose
-
-	positional arguments:
-	  particles             Input particles (.mrcs, .star, .cs, or .txt)
-
-	optional arguments:
-	  -h, --help            show this help message and exit
-	  -o OUTDIR, --outdir OUTDIR
-	                        Output directory to save model
-	  --zdim ZDIM           Dimension of latent variable
-	  --poses POSES         Image poses (.pkl)
-	  --ctf pkl             CTF parameters (.pkl)
-	  --load WEIGHTS.PKL    Initialize training from a checkpoint
-	  --checkpoint CHECKPOINT
-	                        Checkpointing interval in N_EPOCHS (default: 1)
-	  --log-interval LOG_INTERVAL
-	                        Logging interval in N_IMGS (default: 1000)
-	  -v, --verbose         Increaes verbosity
-	  --seed SEED           Random seed
-
-	Dataset loading:
-	  --ind PKL             Filter particle stack by these indices
-	  --uninvert-data       Do not invert data sign
-	  --no-window           Turn off real space windowing of dataset
-	  --window-r WINDOW_R   Windowing radius (default: 0.85)
-	  --datadir DATADIR     Path prefix to particle stack if loading relative
-	                        paths from a .star or .cs file
-	  --lazy                Lazy loading if full dataset is too large to fit in
-	                        memory (Should copy dataset to SSD)
-	  --max-threads MAX_THREADS
-	                        Maximum number of CPU cores for FFT parallelization
-	                        (default: 16)
-
-	Tilt series:
-	  --tilt TILT           Particles (.mrcs)
-	  --tilt-deg TILT_DEG   X-axis tilt offset in degrees (default: 45)
-
-	Training parameters:
-	  -n NUM_EPOCHS, --num-epochs NUM_EPOCHS
-	                        Number of training epochs (default: 20)
-	  -b BATCH_SIZE, --batch-size BATCH_SIZE
-	                        Minibatch size (default: 8)
-	  --wd WD               Weight decay in Adam optimizer (default: 0)
-	  --lr LR               Learning rate in Adam optimizer (default: 0.0001)
-	  --beta BETA           Choice of beta schedule or a constant for KLD weight
-	                        (default: 1/zdim)
-	  --beta-control BETA_CONTROL
-	                        KL-Controlled VAE gamma. Beta is KL target. (default:
-	                        None)
-	  --norm NORM NORM      Data normalization as shift, 1/scale (default: 0, std
-	                        of dataset)
-	  --no-amp              Do not use mixed-precision training
-	  --multigpu            Parallelize training across all detected GPUs
-
-	Pose SGD:
-	  --do-pose-sgd         Refine poses with gradient descent
-	  --pretrain PRETRAIN   Number of epochs with fixed poses before pose SGD
-	                        (default: 1)
-	  --emb-type {s2s2,quat}
-	                        SO(3) embedding type for pose SGD (default: quat)
-	  --pose-lr POSE_LR     Learning rate for pose optimizer (default: 0.0003)
-
-	Encoder Network:
-	  --enc-layers QLAYERS  Number of hidden layers (default: 3)
-	  --enc-dim QDIM        Number of nodes in hidden layers (default: 1024)
-	  --encode-mode {conv,resid,mlp,tilt}
-	                        Type of encoder network (default: resid)
-	  --enc-mask ENC_MASK   Circular mask of image for encoder (default: D/2; -1
-	                        for no mask)
-	  --use-real            Use real space image for encoder (for convolutional
-	                        encoder)
-
-	Decoder Network:
-	  --dec-layers PLAYERS  Number of hidden layers (default: 3)
-	  --dec-dim PDIM        Number of nodes in hidden layers (default: 1024)
-	  --pe-type {geom_ft,geom_full,geom_lowf,geom_nohighf,linear_lowf,gaussian,none}
-	                        Type of positional encoding (default: gaussian)
-	  --feat-sigma FEAT_SIGMA
-	                        Scale for random Gaussian features
-	  --pe-dim PE_DIM       Num features in positional encoding (default: image D)
-	  --domain {hartley,fourier}
-	                        Decoder representation domain (default: fourier)
-	  --activation {relu,leaky_relu}
-	                        Activation (default: relu)
-
-</details>
-
-Many of the parameters of this script have sensible defaults. The required arguments are:
-
-* an input image stack (`.mrcs` or other listed file types)
-* `--poses`, image poses (`.pkl`) that correspond to the input images
-* `--ctf`, ctf parameters (`.pkl`), unless phase-flipped images are used
-* `--zdim`, the dimension of the latent variable
-* `-o`, a clean output directory for saving results
-
-Additional parameters that may be adjusted include:
-
-* `-n`, Number of epochs to train
-* `--uninvert-data`, Used if particles are dark on light (negative stain format)
-* Architecture parameters with `--enc-layers`, `--enc-dim`, `--dec-layers`, `--dec-dim`
-* `--multigpu` to enable parallelized training across multiple GPUs
-* `-b`, Minibatch size (affects training speed/dynamics)
-
-### Recommended usage:
-
-1) We highly recommend first training on downsampled images (e.g. D=128) to sanity check results and perform any particle filtering (e.g. of junk particles). If your dataset is very large (>300k particles), we also recommend training on a subset of your dataset.
-
-Example command to train a cryoDRGN model for 25 epochs on an image dataset `particles.128.mrcs`
-with poses `pose.pkl` and ctf parameters `ctf.pkl`:
-
-    # 8-D latent variable model, small images
-    $ cryodrgn train_vae particles.128.mrcs \
-            --poses pose.pkl \
-            --ctf ctf.pkl \
-            --zdim 8 -n 25 \
-            -o 00_cryodrgn128
-
-2) After validating that the initial cryodrgn results are sensible (e.g. after any particle filtering or pose optimization),
-then train on the full resolution images (up to D=256):
-
-Example command to train a cryoDRGN model for 25 epochs on an image dataset `particles.256.mrcs`
-with poses `pose.pkl` and ctf parameters `ctf.pkl`:
-
-    # 8-D latent variable model, larger images
-    $ cryodrgn train_vae particles.256.mrcs \
-            --poses pose.pkl \
-            --ctf ctf.pkl \
-            --zdim 8 -n 25 \
-            -o 01_cryodrgn256
-
-The number of epochs `-n` refers to the number of full passes through the dataset for training, and should be modified
-depending on the number of particles in the dataset. For a 100k particle dataset on 1 V100 GPU,
-the above settings required ~12 min/epoch for D=128 images and ~47 min/epoch for D=256 images.
-
-If you would like to train longer, a training job can be extended with the `--load` argument.
-For example to extend the training of the previous example to 50 epochs:
-
-    $ cryodrgn train_vae particles.256.mrcs \
-            --poses pose.pkl \
-            --ctf ctf.pkl \
-            --zdim 8 -n 50 \
-            -o 01_cryodrgn256 \
-            --load 01_cryodrgn256/weights.25.pkl # 1-based indexing
-
-### Accelerated training with GPU parallelization
-
-Use cryoDRGN's `--multigpu` flag to parallelize training across all detected GPUs on the machine.
-To select specific GPUs for cryoDRGN, use the environmental variable `CUDA_VISIBLE_DEVICES`, e.g.:
-
-    $ cryodrgn train_vae ... # Run on GPU 0
-    $ cryodrgn train_vae ... --multigpu # Run on all GPUs on the machine
-    $ CUDA_VISIBLE_DEVICES=0,3 cryodrgn train_vae ... --multigpu # Run on GPU 0,3
-
-We recommend using `--multigpu` for large images, e.g. D=256.
-Note that GPU computation may not be the training bottleneck for smaller images (D=128).
-In this case, `--multigpu` may not speed up training (while taking up additional compute resources).
-
-With `--multigpu`, the batch size is multiplied by the number of available GPUs to better utilize GPU resources.
-We note that GPU utilization may be further improved by increasing the batch size (e.g. `-b 16`), however,
-faster wall-clock time per epoch does not necessarily lead to faster *convergence* since the training dynamics
-are affected (fewer model updates per epoch with larger `-b`).
-Thus, using `--multigpu` may require increasing the total number of epochs. As a best practice, we recommend
-first training for 25 epochs (or however many is practical for your dataset size), and then doubling to 50 epochs
-to check for model convergence by inspecting if the final results have changed.
-
-### Local pose refinement -- *beta*
-
-Depending on the quality of the consensus reconstruction, image poses may contain errors.
-Image poses may be *locally* refined using the `--do-pose-sgd` flag, however, we recommend reaching out to the
-developers for recommended training settings.
-
-For global pose optimization or *ab initio* reconstruction, please see our [cryoDRGN-AI](https://cryodrgnai.cs.princeton.edu/) method.
-
-## 6. Analysis of results
-
-Once the model has finished training, the output directory will contain a configuration file `config.yaml`,
-neural network weights `weights.pkl`, image poses (if performing pose sgd) `pose.pkl`,
-and the latent embeddings for each image `z.pkl`.
-The latent embeddings are provided in the same order as the input particles.
-To analyze these results, use the `cryodrgn analyze` command to visualize the latent space and generate structures.
-`cryodrgn analyze` will also provide a template jupyter notebook for further interactive visualization and analysis.
-
-
-### cryodrgn analyze
-
-<details><summary><code>$ cryodrgn analyze -h</code></summary>
-
-	usage: cryodrgn analyze [-h] [--device DEVICE] [-o OUTDIR] [--skip-vol]
-	                        [--skip-umap] [--Apix APIX] [--flip] [--invert]
-	                        [-d DOWNSAMPLE] [--pc PC] [--ksample KSAMPLE]
-	                        workdir epoch
-
-	Visualize latent space and generate volumes
-
-	positional arguments:
-	  workdir               Directory with cryoDRGN results
-	  epoch                 Epoch number N to analyze (1-based indexing,
-	                        corresponding to z.N.pkl, weights.N.pkl)
-
-	optional arguments:
-	  -h, --help            show this help message and exit
-	  --device DEVICE       Optionally specify CUDA device
-	  -o OUTDIR, --outdir OUTDIR
-	                        Output directory for analysis results (default:
-	                        [workdir]/analyze.[epoch])
-	  --skip-vol            Skip generation of volumes
-	  --skip-umap           Skip running UMAP
-
-	Extra arguments for volume generation:
-	  --Apix APIX           Pixel size to add to .mrc header (default: 1 A/pix)
-	  --flip                Flip handedness of output volumes
-	  --invert              Invert contrast of output volumes
-	  -d DOWNSAMPLE, --downsample DOWNSAMPLE
-	                        Downsample volumes to this box size (pixels)
-	  --pc PC               Number of principal component traversals to generate
-	                        (default: 2)
-	  --ksample KSAMPLE     Number of kmeans samples to generate (default: 20)
-
-</details>
-
-This script runs a series of standard analyses:
-
-* PCA visualization of the latent embeddings
-* UMAP visualization of the latent embeddings
-* Generation of volumes. See note [1].
-* Generation of trajectories along the first and second principal components of the latent embeddings
-* Generation of template jupyter notebooks that may be used for further interactive analyses, visualization, and volume generation
-
-Example usage to analyze results from the direction `01_cryodrgn256` containing results after 25 epochs of training:
-
-    $ cryodrgn analyze 01_cryodrgn256 25 --Apix 1.31  # 25 for 1-based indexing of epoch numbers
-
-Notes:
-
-[1] Volumes are generated after k-means clustering of the latent embeddings with k=20 by default.
-Note that we use k-means clustering here not to identify clusters, but to segment the latent space and
-generate structures from different regions of the latent space.
-The number of structures that are generated may be increased with the option `--ksample`.
-
-[2] The `cryodrgn analyze` command chains together a series of calls to `cryodrgn eval_vol` and other scripts
-that can be run separately for more flexibility.
-These scripts are located in the `analysis_scripts` directory within the source code.
-
-[3] In particular, you may find it useful to perform filtering of particles separately from other analyses. This can
-done using our interactive interface available from the command line: `cryodrgn filter 01_cryodrgn256`.
-
-[4] `--Apix` only needs to be given if it is not present in the CTF file that was used in training.
-
-
-### Generating additional volumes
-
-A simple way of generating additional volumes is to increase the number of k-means samples in `cryodrgn analyze`
-by using the flag `--ksample 100` (for 100 structures).
-For additional flexibility, `cryodrgn eval_vol` may be called directly:
-
-<details><summary><code>$ cryodrgn eval_vol -h</code></summary>
-
-	usage: cryodrgn eval_vol [-h] -c PKL -o O [--prefix PREFIX] [-v]
-	                         [-z [Z [Z ...]]] [--z-start [Z_START [Z_START ...]]]
-	                         [--z-end [Z_END [Z_END ...]]] [-n N] [--zfile ZFILE]
-	                         [--Apix APIX] [--flip] [-d DOWNSAMPLE]
-	                         [--norm NORM NORM] [-D D] [--enc-layers QLAYERS]
-	                         [--enc-dim QDIM] [--zdim ZDIM]
-	                         [--encode-mode {conv,resid,mlp,tilt}]
-	                         [--dec-layers PLAYERS] [--dec-dim PDIM]
-	                         [--enc-mask ENC_MASK]
-	                         [--pe-type {geom_ft,geom_full,geom_lowf,geom_nohighf,linear_lowf,none}]
-	                         [--pe-dim PE_DIM] [--domain {hartley,fourier}]
-	                         [--l-extent L_EXTENT]
-	                         [--activation {relu,leaky_relu}]
-	                         weights
-
-	Evaluate the decoder at specified values of z
-
-	positional arguments:
-	  weights               Model weights
-
-	optional arguments:
-	  -h, --help             show this help message and exit
-	  -c YAML, --config YAML CryoDRGN config.yaml file
-	  -o O                   Output .mrc or directory
-	  --prefix PREFIX        Prefix when writing out multiple .mrc files (default: vol_)
-	  -v, --verbose          Increase verbosity
-
-	Specify z values:
-	  -z [Z [Z ...]]        Specify one z-value
-	  --z-start [Z_START [Z_START ...]]
-	                        Specify a starting z-value
-	  --z-end [Z_END [Z_END ...]]
-	                        Specify an ending z-value
-	  -n N                  Number of structures between [z_start, z_end]
-	  --zfile ZFILE         Text file with z-values to evaluate
-
-	Volume arguments:
-	  --Apix APIX           Pixel size to add to .mrc header (default: 1 A/pix)
-	  --flip                Flip handedness of output volume
-	  -d DOWNSAMPLE, --downsample DOWNSAMPLE
-	                        Downsample volumes to this box size (pixels)
-
-	Overwrite architecture hyperparameters in config.yaml:
-	  --norm NORM NORM
-	  -D D                  Box size
-	  --enc-layers QLAYERS  Number of hidden layers
-	  --enc-dim QDIM        Number of nodes in hidden layers
-	  --zdim ZDIM           Dimension of latent variable
-	  --encode-mode {conv,resid,mlp,tilt}
-	                        Type of encoder network
-	  --dec-layers PLAYERS  Number of hidden layers
-	  --dec-dim PDIM        Number of nodes in hidden layers
-	  --enc-mask ENC_MASK   Circular mask radius for image encoder
-	  --pe-type {geom_ft,geom_full,geom_lowf,geom_nohighf,linear_lowf,none}
-	                        Type of positional encoding
-	  --pe-dim PE_DIM       Num sinusoid features in positional encoding (default:
-	                        D/2)
-	  --domain {hartley,fourier}
-	  --l-extent L_EXTENT   Coordinate lattice size
-	  --activation {relu,leaky_relu}
-	                        Activation (default: relu)
-
-</details>
-
-**Example usage:**
-
-To generate a volume at a single value of the latent variable:
-
-    $ cryodrgn eval_vol [YOUR_WORKDIR]/weights.pkl --config [YOUR_WORKDIR]/config.yaml -z ZVALUE -o reconstruct.mrc
-
-The number of inputs for `-z` must match the dimension of your latent variable.
-
-Or to generate a trajectory of structures from a defined start and ending point,
-use the `--z-start` and `--z-end` arugments:
-
-    $ cryodrgn eval_vol [YOUR_WORKDIR]/weights.pkl --config [YOUR_WORKDIR]/config.yaml -o [WORKDIR]/trajectory \
-                        --z-start -3 --z-end 3 -n 20
-
-This example generates 20 structures at evenly spaced values between z=[-3,3],
-assuming a 1-dimensional latent variable model.
-
-Finally, a series of structures can be generated using values of z given in a file specified by the arugment `--zfile`:
-
-    $ cryodrgn eval_vol [WORKDIR]/weights.pkl --config [WORKDIR]/config.yaml --zfile zvalues.txt -o [WORKDIR]/trajectory
-
-The input to `--zfile` is expected to be an array of dimension (N_volumes x zdim), loaded with np.loadtxt.
-
-### Making trajectories
-
-Three additional commands can be used in conjunction with `cryodrgn eval_vol` to generate trajectories:
-
-    $ cryodrgn pc_traversal -h
-    $ cryodrgn graph_traversal -h
-	$ cryodrgn direct_traversal -h
-
-These scripts produce a text file of z values that can be input to `cryodrgn eval_vol` to generate a series of
-structures that can be visualized as a trajectory in ChimeraX (https://www.cgl.ucsf.edu/chimerax).
-
-Documentation: https://ez-lab.gitbook.io/cryodrgn/cryodrgn-graph-traversal-for-making-long-trajectories
-
-### cryodrgn analyze_landscape
-
-NEW in version 1.0: There are two additional tools `cryodrgn analyze_landscape` and `cryodrgn analyze_landscape_full`
-for more comprehensive and automated analyses of cryodrgn results.
-
-Documentation: https://ez-lab.gitbook.io/cryodrgn/cryodrgn-conformational-landscape-analysis
-
-## *Ab Initio* Reconstruction
-
-CryoDRGN-AI is currently available through the `cryodrgn abinit` command. Please see the
-[corresponding manuscript](https://cryodrgnai.cs.princeton.edu/) for details on our latest version
-of *ab initio* reconstruction.
-
-An earlier version of *ab initio* reconstruction was developed as cryoDRGN2 and is still available with the
-`cryodrgn abinit_het_old` and `cryodrgn abinit_homo_old` executables.
-CryoDRGN2 documentation: https://ez-lab.gitbook.io/cryodrgn/cryodrgn2-ab-initio-reconstruction
-
-The arguments for all *ab initio* reconstruction commands are similar to `cryodrgn train_vae`,
-but the `--poses` argument is not required.
-
-## CryoDRGN-ET for subtomogram analysis
-
-CryoDRGN-ET for heterogeneous subtomogram averaging is available in cryodrgn version 3.0+. Documentation for getting started can be found
-in the [user guide](https://ez-lab.gitbook.io/cryodrgn/cryodrgn-et-subtomogram-analysis).
-
-## References:
+```
+# a model trained with --zdim 8
+$ cryodrgn eval_vol 00_cryodrgn128/weights.25.pkl -c 00_cryodrgn128/config.yaml \
+                    -z 0 0 0 0 0 0 0 0 -o vol.mrc
+```
+
+`cryodrgn pc_traversal`, `direct_traversal` and `graph_traversal` write such files for paths through the latent space,
+e.g. a path through the particles' embeddings that connects the k-means centers
+([guide](https://ez-lab.gitbook.io/cryodrgn/making-long-trajectories-with-cryodrgn-graph_traversal)):
+
+```
+$ cryodrgn graph_traversal 00_cryodrgn128/z.25.pkl -o z-path.txt \
+                           --anchors 00_cryodrgn128/analyze.25/kmeans20/centers_ind.txt
+$ cryodrgn eval_vol 00_cryodrgn128/weights.25.pkl -c 00_cryodrgn128/config.yaml \
+                    --zfile z-path.txt -o graph_traj/
+```
+
+The volumes can be played as a movie in [ChimeraX](https://www.cgl.ucsf.edu/chimerax).
+
+### 6. Landscape analysis
+
+`cryodrgn analyze_landscape` and `cryodrgn analyze_landscape_full` map the conformational landscape by comparing
+a large sample of generated volumes directly; see the
+[landscape analysis guide](https://ez-lab.gitbook.io/cryodrgn/cryodrgn-conformational-landscape-analysis).
+
+### 7. Explore the results in the dashboard
+
+```
+$ cryodrgn dashboard 00_cryodrgn128
+```
+
+opens an interactive web app in your browser with:
+
+* a particle explorer to plot particles by their latent coordinates, UMAP embedding or other covariates, view their
+images, and lasso-select particles to save as an index `.pkl` file for `--ind`
+* pair plots and a 3D view of the latent space, and views of `analyze_landscape` results
+* a trajectory creator to draw paths through the latent space and view the volumes along them (requires a GPU)
+
+It prints a link that includes an access token; on a remote cluster node, forward the port it reports
+(e.g. `ssh -L 5050:localhost:5050 <node>`) and open the link locally. To render volumes with ChimeraX, set `CHIMERAX_PATH`.
+Particles can also be selected with `cryodrgn filter` or with the `cryoDRGN_filtering.ipynb` notebook.
+To take a selection back to RELION, `cryodrgn_utils filter_star particles.star --ind selected.pkl -o selected.star`
+writes the selected particles to a new `.star` file.
+
+## *Ab initio* reconstruction with cryoDRGN-AI
+
+`cryodrgn abinit` reconstructs volumes from the particles and CTF parameters without input poses:
+
+```
+# heterogeneous reconstruction with an 8-dimensional latent space
+$ cryodrgn abinit particles.128.mrcs --ctf ctf.pkl --zdim 8 -o 01_abinit
+
+# homogeneous reconstruction
+$ cryodrgn abinit particles.128.mrcs --ctf ctf.pkl --zdim 0 -o 02_abinit_homo
+```
+
+Each checkpoint saves the model weights, the estimated poses (`pose.N.pkl`), the latent embeddings (`z.N.pkl`),
+and a volume (`reconstruct.N.mrc`). The final epoch is analyzed when training ends, and `cryodrgn analyze`, `eval_vol`
+and `dashboard` work on the outputs as for `train_vae`.
+See the [cryoDRGN-AI guide](https://ez-lab.gitbook.io/cryodrgn/cryodrgn-ai-ab-initio-reconstruction) and
+[paper](https://cryodrgnai.cs.princeton.edu/) for details.
+The earlier cryoDRGN2 methods remain available as `cryodrgn abinit_het_old` and `cryodrgn abinit_homo_old`.
+
+## Subtomogram analysis with cryoDRGN-ET
+
+CryoDRGN-ET trains on the tilt images of each particle. WarpTools or RELION 5 outputs are first converted to a `.star`
+file of 2D tilt images with `cryodrgn_utils parse_warptools` or `cryodrgn_utils parse_relion`; poses and CTF parameters
+are then parsed as above:
+
+```
+$ cryodrgn_utils parse_warptools -t tomograms.star -p particles.star --tilt-dim 5760 4092 -o particles_2d.star
+$ cryodrgn parse_star particles_2d.star --poses pose.pkl --ctf ctf.pkl
+```
+
+For tilt series, `train_vae` takes `--encode-mode tilt` and `backproject_voxel` takes `--tilt`, along with the
+electron dose per tilt image (`--dose-per-tilt`):
+
+```
+$ cryodrgn train_vae particles_2d.star --datadir particleseries/ --poses pose.pkl --ctf ctf.pkl \
+                     --encode-mode tilt --dose-per-tilt 2.93 --zdim 8 -n 50 -o 03_cryodrgn_et
+```
+
+New in 4.3.2, `cryodrgn abinit --subtomogram-averaging` reconstructs tilt series *ab initio*; it also needs
+`--dose-per-tilt` and `--angle-per-tilt`.
+See the [cryoDRGN-ET guide](https://ez-lab.gitbook.io/cryodrgn/cryodrgn-et-subtomogram-analysis) for more.
+
+## Other tools
+
+`cryodrgn_utils` provides further utilities, for example to filter `.star`, `.cs`, `.mrcs` and `.pkl` files by particle
+indices, write `.star` and `.cs` files, compute FSCs and masks, and make movies of volumes;
+run `cryodrgn_utils -h` for the full list.
+
+## References
 
 For a complete description of the method, see:
 
-* CryoDRGN: reconstruction of heterogeneous cryo-EM structures using neural networks
-Ellen D. Zhong, Tristan Bepler, Bonnie Berger*, Joseph H Davis*
-Nature Methods, 2021, https://doi.org/10.1038/s41592-020-01049-4 [pdf](https://ezlab.princeton.edu/assets/pdf/2021_cryodrgn_nature_methods.pdf)
+* CryoDRGN: reconstruction of heterogeneous cryo-EM structures using neural networks.
+Ellen D. Zhong, Tristan Bepler, Bonnie Berger*, Joseph H Davis*.
+*Nature Methods*, 2021, https://doi.org/10.1038/s41592-020-01049-4 [pdf](https://ezlab.princeton.edu/assets/pdf/2021_cryodrgn_nature_methods.pdf)
 
-For a description of our extension to heterogeneous subtomogram averaging, see:
+For subtomogram analysis (cryoDRGN-ET) and *ab initio* reconstruction (cryoDRGN-AI), see:
 
-* CryoDRGN-ET: deep reconstructing generative networks for visualizing dynamic biomolecules inside cells
-Ramya Rangan*, Ryan Feathers*, Sagar Khavnekar, Adam Lerer, Jake Johnston, Ron Kelley, Martin Obr, Abhay Kotecha, and Ellen D. Zhong
-Nature Methods, 2024, https://doi.org/10.1038/s41592-024-02340-4 [pdf](https://ezlab.cs.princeton.edu/assets/pdf/2024_cryodrgnet.pdf)
+* CryoDRGN-ET: deep reconstructing generative networks for visualizing dynamic biomolecules inside cells.
+Ramya Rangan*, Ryan Feathers*, Sagar Khavnekar, Adam Lerer, Jake Johnston, Ron Kelley, Martin Obr, Abhay Kotecha, and Ellen D. Zhong.
+*Nature Methods*, 2024, https://doi.org/10.1038/s41592-024-02340-4 [pdf](https://ezlab.cs.princeton.edu/assets/pdf/2024_cryodrgnet.pdf)
+* CryoDRGN-AI: neural ab initio reconstruction of challenging cryo-EM and cryo-ET datasets.
+Axel Levy, Rishwanth Raghu, Ryan Feathers, Michal Grzadkowski, Frederic Poitevin, Jake D. Johnston, Francesca Vallese,
+Oliver B. Clarke, Gordon Wetzstein, and Ellen D. Zhong.
+*Nature Methods*, 2025, https://doi.org/10.1038/s41592-025-02720-4
 
-For a description of our *ab initio* reconstruction method, see:
+Preliminary versions of cryoDRGN and of its *ab initio* reconstruction, and a protocol for analyzing the
+EMPIAR-10076 assembling ribosome dataset:
 
-* CryoDRGN-AI: neural ab initio reconstruction of challenging cryo-EM and cryo-ET datasets
-Axel Levy, Rishwanth Raghu, Ryan Feathers, Michal Grzadkowski, Frederic Poitevin, Jake D. Johnston, Francesca Vallese, Oliver B. Clarke, Gordon Wetzstein, and Ellen D. Zhong
-Nature Methods, 2025, https://doi.org/10.1038/s41592-025-02720-4
-
-A preliminary version of cryoDRGN was presented at ICLR 2020:
-
-* Reconstructing continuous distributions of protein structure from cryo-EM images
-Ellen D. Zhong, Tristan Bepler, Joseph H. Davis*, Bonnie Berger*
+* Reconstructing continuous distributions of protein structure from cryo-EM images.
+Ellen D. Zhong, Tristan Bepler, Joseph H. Davis*, Bonnie Berger*.
 ICLR 2020, Spotlight, https://arxiv.org/abs/1909.05215
-
-A preliminary version of *ab initio* reconstruction in cryoDRGN2 was presented at ICCV 2021:
-
-* CryoDRGN2: Ab Initio Neural Reconstruction of 3D Protein Structures From Real Cryo-EM Images
-Ellen D. Zhong, Adam Lerer, Joseph H Davis, and Bonnie Berger
+* CryoDRGN2: Ab Initio Neural Reconstruction of 3D Protein Structures From Real Cryo-EM Images.
+Ellen D. Zhong, Adam Lerer, Joseph H Davis, and Bonnie Berger.
 International Conference on Computer Vision (ICCV) 2021, [paper](https://openaccess.thecvf.com/content/ICCV2021/papers/Zhong_CryoDRGN2_Ab_Initio_Neural_Reconstruction_of_3D_Protein_Structures_From_ICCV_2021_paper.pdf)
-
-A protocols paper that describes the analysis of the EMPIAR-10076 assembling ribosome dataset:
-
-* Uncovering structural ensembles from single particle cryo-EM data using cryoDRGN
-Laurel Kinman, Barrett Powell, Ellen D. Zhong*, Bonnie Berger*, Joseph H Davis*
-Nature Protocols 2023, https://doi.org/10.1038/s41596-022-00763-x
-
-
-## Contact
-
-Please submit any bug reports, feature requests, or general usage feedback as a github issue or discussion! Thank you!
+* Uncovering structural ensembles from single particle cryo-EM data using cryoDRGN.
+Laurel Kinman, Barrett Powell, Ellen D. Zhong*, Bonnie Berger*, Joseph H Davis*.
+*Nature Protocols*, 2023, https://doi.org/10.1038/s41596-022-00763-x

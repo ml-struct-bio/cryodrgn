@@ -28,7 +28,11 @@ import pytest
 from cryodrgn.dashboard import particle_explorer, routes_analysis
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
-from tests.dashboard.browser_support import HeldReplies, RequestActivity
+from tests.dashboard.browser_support import (
+    HeldReplies,
+    RequestActivity,
+    keep_for_the_report,
+)
 from tests.dashboard.interface_pages.explorer import ExplorerPage
 from tests.dashboard.interface_pages.trajectory import TrajectoryPage
 from tests.dashboard.stand_ins import (
@@ -129,10 +133,16 @@ def open_page(page, dashboard: dict, path: str, plot: str) -> None:
 
 
 def answered(page, url: str, action):
-    """Do ``action`` and return the body and the reply of the request it makes."""
+    """Do ``action`` and return the body and the reply of the request it makes. The
+    last of each route are kept for the report, should the test fail on what they drew.
+    """
     with page.expect_response(lambda r: r.url.endswith(url)) as waiting:
         action()
-    return waiting.value.request.post_data_json, waiting.value.json()
+    asked, reply = waiting.value.request.post_data_json, waiting.value.json()
+    keep_for_the_report(
+        f"last-{url.rsplit('/', 1)[-1]}.json", {"asked": asked, "reply": reply}
+    )
+    return asked, reply
 
 
 _LANDSCAPE_JS = """() => {
@@ -174,6 +184,10 @@ class TestVolumeLandscapeAnimations:
             )
         return body, reply, page.evaluate(_LANDSCAPE_JS)
 
+    # Never run again when it fails (``Reruns`` in ``tests/dashboard/run_records.py``):
+    # what failed it at 4.3.2-b6 is not known. Until it is, a failure of it fails its
+    # job, and a second attempt does not pass it.
+    @pytest.mark.flaky(reruns=0)
     def test_a_cycle_a_rotating_grid_another_view_and_colour_and_saving(
         self, browser_page, dashboard, run_folder, browser_problems
     ):
@@ -317,13 +331,16 @@ class TestExplorerVolumePanel:
         assert list(cells) == [int(run.all_indices[row]) for row in rows]
         assert shown(stills) == rows
         assert latents(stills) == pytest.approx(np.asarray(run.z)[rows], abs=1e-5)
-        assert all(same_camera(s["camera"], stills[0]["camera"]) for s in stills)
+        assert all(same_camera(s["camera"], stills[0]["camera"]) for s in stills), [
+            s["camera"] for s in stills
+        ]
         after = explorer.state()["volumes"]
         assert (after["animate"]["enabled"], after["animate_hint"]) == (True, "")
 
         # Animate volumes: one request a cell, in turn; each cell's volume turns once
         # round in thirty-two frames (two per ChimeraX CPU).
         animated = explorer.animate_volumes(timeout_ms=90_000)
+        keep_for_the_report("explorer_volume_media.json", [generated, *animated])
         cache = generated["reply"]["volume_cache_id"]
         assert [
             (
@@ -380,7 +397,9 @@ class TestExplorerVolumePanel:
             labels
         ] * 5
         assert len(animated) == 4
-        assert all(src.startswith("data:image/gif") for src in gifs)
+        assert all(src.startswith("data:image/gif") for src in gifs), [
+            src[:40] for src in gifs
+        ]
         # A GIF keeps one of its frames that are all alike.
         assert [len(f) == 32 for f in frames] == [not w for w in white]
         assert [all(frame is None for frame in f) for f in frames] == white

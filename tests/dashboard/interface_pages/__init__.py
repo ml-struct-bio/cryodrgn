@@ -35,6 +35,31 @@ _TWO_FRAMES_JS = """() => new Promise(function (done) {
   requestAnimationFrame(function () { requestAnimationFrame(done); });
 })"""
 
+# Resolves with whether the page's web fonts are in: no stylesheet is still on its way and
+# no font file is loading. Looks again until then, for ``patience`` ms at most, by a timer:
+# a browser that has stopped drawing frames still runs those.
+_FONTS_IN_JS = """(patience) => new Promise(function (done) {
+  var giveUpAt = performance.now() + patience;
+  // The font stylesheets do not hold the page up (media="print" until they have
+  // loaded). One is on its way until it is in use on the screen, or until the page
+  // has loaded: the load event waits for every stylesheet, answered or refused.
+  function sheetOnItsWay() {
+    if (document.readyState === 'complete') return false;
+    var links = document.querySelectorAll('link[rel~="stylesheet"]');
+    return Array.prototype.some.call(links, function (link) {
+      return !link.sheet || !matchMedia(link.media).matches;
+    });
+  }
+  (function look() {
+    // Asking for ``ready`` has the browser lay the page out, and with that ask for
+    // the font files the text on the page needs.
+    void document.fonts.ready;
+    var fontsIn = !sheetOnItsWay() && document.fonts.status !== 'loading';
+    if (fontsIn || performance.now() >= giveUpAt) return done(fontsIn);
+    setTimeout(look, 20);
+  })();
+})"""
+
 _TRACE_JS = """([plotId, index, keys]) => {
   var gd = document.getElementById(plotId);
   var trace = gd && gd.data ? gd.data[index] : null;
@@ -62,6 +87,8 @@ class DashboardPage:
     plot_id: str | None = None
     #: JavaScript, ``() => ({...})``, returning what the user sees as JSON-able data.
     STATE_JS = "() => ({})"
+    #: How long ``wait_for_fonts`` waits at most, in ms.
+    FONT_PATIENCE_MS = 3_000
 
     def __init__(self, page, base_url: str, *, timeout_ms: int = 30_000) -> None:
         self.page = page
@@ -122,6 +149,18 @@ class DashboardPage:
     def wait_drawn(self) -> None:
         """Wait two animation frames: what the page had queued for drawing is drawn."""
         self.page.evaluate(_TWO_FRAMES_JS)
+
+    def wait_for_fonts(self) -> bool:
+        """Wait until the page's web fonts are in, ``FONT_PATIENCE_MS`` at most; returns
+        whether they are. For a driver method that reads where something is.
+
+        A page is laid out in other fonts first and again when its own arrive, so a
+        place read before that and one read after differ. They come from another host,
+        late or never. They are in when no stylesheet of the page is still on its way
+        and no font file its text needs is loading: at once, too, where the host
+        refuses the browser. Fonts later than that are not waited for.
+        """
+        return self.page.evaluate(_FONTS_IN_JS, self.FONT_PATIENCE_MS)
 
     # -- what the user sees -----------------------------------------------------------
 

@@ -61,6 +61,7 @@ import pytest
 from cryodrgn.dashboard.particle_explorer import (
     _decode_z_values_worker as _dashboards_decode_worker,
 )
+from tests.dashboard.browser_support import keep_for_the_report, kept_for_the_report
 from tests.dashboard.conftest import (
     _patch_explorer_volumes_eligible,
     dashboard_live_server,
@@ -1641,14 +1642,19 @@ def record(fields):
 
 def claim(kind):
     """A token that a test left for the next start (``hang`` or ``hold``), when this
-    start takes one: else None.
+    start takes one: else None. The start that makes the token's ``.taken`` file has
+    it, and it alone removes the token: a file is made once, and whoever else tries is
+    refused. That a removal raised no error did not name one start: macOS jobs of the
+    CI ended with two hung starts and none held for a single ``hang`` token, as if
+    both had been told that their removal of it worked.
     """
     folder = os.path.join(HERE, kind)
     for token in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
         try:
+            open(os.path.join(HERE, "%s_%s.taken" % (kind, token)), "x").close()
             os.remove(os.path.join(folder, token))
         except OSError:
-            continue  # another start took it
+            continue  # another start took it, or the test took it back
 
         return token
 
@@ -1746,6 +1752,7 @@ def main(argv):
         "pid": os.getpid(),
         "ppid": os.getppid(),
         "helpers": [],
+        "started": started,
     }
 
     if parsed is None or not parsed[1] or not fields["exit"]:
@@ -1874,14 +1881,27 @@ class FakeChimeraX:
         self._folder = os.path.dirname(path)
         self._hold = None
 
+    @classmethod
+    def in_use(cls) -> "FakeChimeraX | None":
+        """The fake that ``CHIMERAX_PATH`` names now, as ``fake_chimerax`` sets it: None
+        when it names none, or a program that is not one.
+        """
+        path = os.environ.get("CHIMERAX_PATH")
+        if path and os.path.isdir(os.path.join(os.path.dirname(path), "launches")):
+            return cls(path)
+
+        return None
+
     def launches(self) -> list:
         """One record per start of the program, oldest first: ``argv``, ``offscreen``,
         ``exit`` (started with ``--exit``), ``display``, ``ppid`` (the process that
         started it: the server, or a render process), ``cmds`` (the commands of each
         ``--cmd``), ``commands`` (all of them), ``saved`` (the images it wrote),
         ``errors`` (ChimeraX's words for each failure), ``error`` (the first), exit
-        ``status`` and ``seconds``; a start of ``hanging`` says ``hung``, its ``pid``
-        and its ``helpers``.
+        ``status``, ``started`` (when, as ``time.time()``: with ``seconds`` it tells
+        whether two starts ran at once) and ``seconds``; a start of ``hanging`` says
+        ``hung``, its ``pid`` and its ``helpers``. A test that reads them has them in
+        its report if it fails (``keep_its_starts``).
         """
         folder = os.path.join(self._folder, "launches")
         records = []
@@ -1890,13 +1910,28 @@ class FakeChimeraX:
                 with open(os.path.join(folder, name)) as fh:
                     records.append(json.load(fh))
 
+        self.keep_its_starts(records)
+
         return records
 
+    def keep_its_starts(self, read=None) -> None:
+        """Hand the starts over for the report of the running test, should it fail: as
+        they are by then, or as last ``read`` where the fake has gone with its block.
+        """
+        folder = os.path.join(self._folder, "launches")
+        keep_for_the_report(
+            f"chimerax-starts-{os.path.basename(self._folder)}.json",
+            lambda: self.launches() if os.path.isdir(folder) else read,
+        )
+
     def forget(self) -> None:
-        """Drop the records, to count the launches of what comes next."""
+        """Drop the records, to count the launches of what comes next; a test that
+        fails has those in its report."""
         folder = os.path.join(self._folder, "launches")
         for name in os.listdir(folder):
             os.remove(os.path.join(folder, name))
+
+        self.keep_its_starts()
 
     def set(self, *, opengl: bool) -> None:
         """Whether the program can draw with ``--offscreen`` (see ``write_fake_chimerax``)."""
@@ -2341,7 +2376,8 @@ class StandInXvfb:
                 with open(f"/proc/{pid}/stat") as stat:
                     if stat.read().rsplit(")", 1)[1].split()[0] == "Z":
                         return True
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
+                # ProcessLookupError: it was reaped while its file was opened or read.
                 return True
 
             select.select([], [], [], 0.02)
@@ -2489,21 +2525,54 @@ def read_render_frames(src, *, empty: bool = False) -> list:
     under), ``offscreen``, ``dust`` (the size of the specks hidden, in A: ``surface
     dust``; ``None`` when none are), ``soft_light`` and ``size`` (as asked for). A frame
     that shows nothing (an empty scene) is ``None`` with ``empty``, else an error.
+
+    The image is kept for the report of the running test (``images_read``), before it
+    is read: one that cannot be read is the one to look at afterwards, and the error
+    says which it is, and which of its frames. With it go the starts of the fake
+    ChimeraX in use, which drew it (``FakeChimeraX.keep_its_starts``).
     """
     from PIL import Image, ImageSequence
 
     if isinstance(src, str):
         src = base64.b64decode(src.split(",", 1)[1] if src.startswith("data:") else src)
 
+    read = images_read()
+    name = next((kept_as for kept_as, image in read.items() if image == src), None)
+    if name is None:
+        name = f"render-{len(read) + 1:03d}.{'gif' if src[:3] == b'GIF' else 'png'}"
+        keep_for_the_report(name, src)
+        fake = FakeChimeraX.in_use()
+        if fake is not None:
+            fake.keep_its_starts()
+
     with Image.open(io.BytesIO(src)) as img:
         frames = [
             np.asarray(frame.convert("RGB")) for frame in ImageSequence.Iterator(img)
         ]
 
-    return [
-        None if empty and _shows_nothing(rgb) else _render_from_pixels(rgb)
-        for rgb in frames
-    ]
+    renders = []
+    for n, rgb in enumerate(frames):
+        try:
+            render = None if empty and _shows_nothing(rgb) else _render_from_pixels(rgb)
+        except ValueError as exc:
+            where = f"frame {n}, counted from 0, of the {len(frames)} of {name}"
+            raise ValueError(f"{exc} ({where} in the test's report)") from None
+
+        renders.append(render)
+
+    return renders
+
+
+def images_read() -> dict:
+    """The images the running test has read so far (``read_render_frames``), oldest
+    first, by the names they have in its report should it fail: ``render-001.gif``.
+    One read again keeps its name.
+    """
+    return {
+        name: data
+        for name, data in kept_for_the_report().items()
+        if name.startswith("render-")
+    }
 
 
 def _shows_nothing(rgb: np.ndarray) -> bool:

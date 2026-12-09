@@ -8,6 +8,16 @@ on:
       - '[0-9]+\.[0-9]+\.[0-9]+-*'
   pull_request:
     branches: [ main ]
+  # By hand, on any branch and without a tag: the Actions tab, or
+  # `gh workflow run tests.yml --ref <branch>`.
+  workflow_dispatch:
+    inputs:
+      # `-f rerun_failed_tests=false`: every failure fails its job. One such run before
+      # a tag shows what the reruns would take up.
+      rerun_failed_tests:
+        description: Run a failed dashboard test again, up to twice, as a push does
+        type: boolean
+        default: true
 
 jobs:
   run_tests:
@@ -26,8 +36,18 @@ jobs:
       # runner image losing SwiftShader is reported as a failure.
       CRYODRGN_REQUIRE_WEBGL: 1
       # Each failed browser test leaves here a screenshot and the console messages of its
-      # pages and the browser's GPU report; uploaded below when the run fails.
+      # pages and the browser's GPU report; uploaded below from every job.
       CRYODRGN_TEST_BROWSER_REPORTS: ${{ github.workspace }}/browser-reports
+      # What tells this job from another, whether it fails or passes: the machine and
+      # what pip installed, each test's outcome and time, and which fixture run the
+      # dashboard tests trained (tests/dashboard/run_records.py); uploaded below too.
+      CRYODRGN_TEST_RECORDS: ${{ github.workspace }}/test-records
+      # A dashboard test that fails is run again, up to twice, and none of it goes unseen
+      # (tests/dashboard/rerun_ledger.py): each further attempt is listed at the end of
+      # its step, with the failure before it, and kept in the records; a step that ran
+      # more than three tests again fails; and the last job below fails when one test was
+      # run again in two jobs.
+      CRYODRGN_TEST_RERUNS: ${{ (github.event_name != 'workflow_dispatch' || inputs.rerun_failed_tests) && '2' || '' }}
     strategy:
       matrix:
         python: [ '3.10', '3.11' , '3.12' , '3.13' , '3.14' , '3.15' ]
@@ -74,21 +94,95 @@ jobs:
             -c "${{ runner.temp }}/numpy-constraint.txt"
           python -m playwright install chromium
 
+      # In the log and in the records. No line of it can fail the job: a command that
+      # fails leaves its error in the record, and a browser that does not come up or
+      # close cannot hold the job up either.
+      - name: Record the environment
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set +e
+          mkdir -p "$CRYODRGN_TEST_RECORDS"
+          {
+            echo "job: ${{ matrix.os }}, Python ${{ matrix.python }}, torch ${{ matrix.torch }}, numpy ${{ matrix.numpy }}"
+            echo "run: $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT, $GITHUB_REF at $GITHUB_SHA"
+            echo "recorded: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner image: ImageOS=${ImageOS:-} ImageVersion=${ImageVersion:-} ($RUNNER_OS $RUNNER_ARCH)"
+            echo "uname: $(uname -a)"
+            if [ "$RUNNER_OS" = macOS ]; then
+              echo "CPUs: $(sysctl -n hw.ncpu) ($(sysctl -n machdep.cpu.brand_string))"
+              echo "memory: $(sysctl -n hw.memsize) bytes"
+            else
+              echo "CPUs: $(nproc) ($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-))"
+              echo "memory: $(grep MemTotal /proc/meminfo)"
+            fi
+            python -VV
+            echo "Playwright: $(python -m playwright --version)"
+            python -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = p.chromium.launch(); print('Chromium:', b.version); b.close(); p.stop()"
+            echo "pip freeze:"
+            python -m pip freeze
+          } 2>&1 | tee "$CRYODRGN_TEST_RECORDS/environment.txt"
+          exit 0
+
       # Fails fast with the renderer strings in the log, rather than letting the
       # browser tier degrade into skips later in the run.
       - name: Verify headless WebGL
         run: |
-          pytest -m webgl -v --show-capture=stderr
+          pytest -m webgl -v --show-capture=stderr \
+            --junitxml="$CRYODRGN_TEST_RECORDS/junit-webgl.xml"
 
       - name: Pytest
         run: |
-          pytest -v -n2 --dist=loadscope --show-capture=stderr
+          pytest -v -n2 --dist=loadscope --show-capture=stderr \
+            --junitxml="$CRYODRGN_TEST_RECORDS/junit-pytest.xml"
 
+      # The two uploads run whatever the steps above did, and a failed upload does not
+      # fail a job whose tests passed.
       - name: Upload the failed browser tests' reports
-        if: failure()
+        if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: browser-reports-${{ matrix.os }}-py${{ matrix.python }}
           path: ${{ github.workspace }}/browser-reports
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Upload the job's records
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-records-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ github.workspace }}/test-records
+          if-no-files-found: ignore
+          retention-days: 90
+
+  # After every job above, whatever became of it: the tests that were run again after a
+  # failure, from the ledgers the jobs uploaded with their records. One test run again in
+  # two jobs, or more tests in one job than its budget, fails this job and with it the
+  # run: a test that fails now and then is a defect to find. No other workflow waits for
+  # this one.
+  reruns_across_jobs:
+    needs: run_tests
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the records of the jobs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: test-records-*
+          path: test-records
+
+      # In the log and on the summary page of the run.
+      - name: List the tests that were run again
+        run: |
+          status=0
+          python3 tests/dashboard/rerun_ledger.py test-records > reruns.txt || status=$?
+          cat reruns.txt
+          { echo '```'; cat reruns.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

@@ -12,6 +12,10 @@ from cryodrgn.utils import run_command
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
 DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "tests", "data")
 
+# What a run of the tests leaves for comparing it with another. Loaded from here because
+# with pytest-xdist the main process, which prints and writes it, loads this conftest only.
+pytest_plugins = ["tests.dashboard.run_records"]
+
 
 def pytest_configure():
     pytest.DATADIR = DATA_DIR

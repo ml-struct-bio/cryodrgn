@@ -31,10 +31,12 @@ from tests.dashboard.browser_support import (
     BrowserProblems,
     WatchedBrowser,
     fail_on_unexpected_problems,
+    forget_what_was_kept,
     mark_browser_tests,
     note_browser_test_outcome,
-    report_failed_browser_test,
+    report_failed_test,
 )
+from tests.dashboard.run_records import note_fixture_run
 
 
 # ---------------------------------------------------------------------------
@@ -309,7 +311,7 @@ def dashboard_fixture_run(workdir: str, gpus: int = 0) -> str:
 
 
 @pytest.fixture(scope="session")
-def dashboard_workdir(tmp_path_factory: pytest.TempPathFactory) -> str:
+def dashboard_workdir(request, tmp_path_factory: pytest.TempPathFactory) -> str:
     """Trained VAE + analyze outputs for dashboard tests, built once per run, on the
     CPU unless ``dashboard_fixture_gpus`` says otherwise: the first xdist worker to need
     it builds it, and the others wait for it.
@@ -319,8 +321,11 @@ def dashboard_workdir(tmp_path_factory: pytest.TempPathFactory) -> str:
     """
     gpus = dashboard_fixture_gpus()
     workdir = _dashboard_resolve_fixture_workdir(tmp_path_factory, gpus)
+    workdir = dashboard_fixture_run(workdir, gpus)
+    # Which run this is, for the session's records: each job of CI trains its own.
+    note_fixture_run(request.config, workdir, DASHBOARD_ANALYZE_EPOCH)
 
-    return dashboard_fixture_run(workdir, gpus)
+    return workdir
 
 
 @pytest.fixture(scope="session")
@@ -1096,8 +1101,9 @@ def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
     fail_on_unexpected_problems(item, report)
-    report_failed_browser_test(item, report)
+    report_failed_test(item, report)
     note_browser_test_outcome(item, report)
+    forget_what_was_kept(report)
 
 
 @pytest.fixture(scope="module")

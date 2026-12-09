@@ -87,7 +87,12 @@ Within each file: journeys first, then server replies, then tables. What a file 
   out.
 - `test_dashboard_browser_guard.py`: a browser test fails when its page reports something a user would call broken.
   These tests check that the guard catches such a report, and that it lets through a request cancelled because the test
-  left the page.
+  left the page. They also check the folder a failed test leaves for whoever reads its failure.
+- `test_dashboard_run_records.py`: whoever compares two runs of the tests reads in each which fixture run its tests
+  had. These tests check that the fingerprint names the particles the pages mark, differs when the latents do, and is
+  printed once and kept once by a session, with pytest-xdist or without. Of a failed test that is run again, they check
+  that the output and the ledger say so, that a session past its budget fails, and that the script of CI's last job
+  fails for a test run again in two jobs.
 - `gpu_suite.py`: a script run by hand on a machine with GPUs, in tiers (see [Executing tests](#executing-tests)), and
   not collected by CI. It runs what needs a GPU: the pages a GPU makes available, a real `eval_vol`, a decode shared
   across GPUs, and a 3-D scene drawn with WebGL on a GPU.
@@ -122,7 +127,22 @@ Within each file: journeys first, then server replies, then tables. What a file 
   test decides when and in which order requests are answered, and `release_changed` answers one with the server's reply
   changed) and `RequestActivity` (wait until the page's requests are at rest). Their waits raise `PageStuck` when they
   run out, as the trajectory driver's do, not an `AssertionError`: a strict expected failure must not take a wait for
-  its defect.
+  its defect. Where `CRYODRGN_TEST_BROWSER_REPORTS` names a folder, as in CI, which uploads it, each failed test of
+  this folder leaves a folder of its own there (`report_failed_test`): the failure, the stacks of the threads, the
+  installed versions of the packages that draw and serve (`versions.txt`), and of a browser test a screenshot, the
+  console and the GPU report of its pages. A test or a helper hands over what would explain a failure with
+  `keep_for_the_report(name, data)`: bytes, text, what `json` can write, or a function to ask once the test has
+  failed. It is written under `evidence/` of that folder if the test fails, and dropped if it passes.
+- **`tests/dashboard/run_records.py`**: what a session leaves for comparing it with another, a job of CI with the next
+  or with a developer's machine: the fingerprint of its fixture run (a hash of the latents, the particles at the
+  k-means centres and nearest the PC samples, the session's libraries), printed after the tests and kept in the folder
+  `CRYODRGN_TEST_RECORDS` names. `tests/conftest.py` loads it as a plugin: with pytest-xdist the main process prints
+  and writes, and it loads no conftest below that one. With `CRYODRGN_TEST_RERUNS` it also has the failed tests of this
+  folder run again (`Reruns`; pytest-rerunfailures does the running) and keeps their ledger.
+- **`tests/dashboard/rerun_ledger.py`**: the ledger of the tests that were run again (`reruns.jsonl`: for each further
+  attempt the test, how the attempt ended and the failure before it, in a line and in full) and what it allows: a
+  budget of tests for a session, and no test run again in two jobs of one run of CI. As a script it reads the ledgers
+  of several jobs; it imports the standard library only, as CI's last job installs nothing.
 - **`tests/dashboard/stand_ins.py`**: stand-ins for the GPU and for ChimeraX, at two levels.
   - The decode and the render replaced as wholes, for journeys about which volume is shown where:
     - `stand_in_dashboard` keeps each volume's identity readable in the page (`read_identity`).
@@ -148,7 +168,9 @@ Within each file: journeys first, then server replies, then tables. What a file 
       it by name.
     - The fake ChimeraX saves an image of what it was asked to draw (`read_render`). It sets contour levels as
       ChimeraX 1.9 does, and of a volume that shows nothing, or lies behind the camera, it draws an empty scene
-      (`read_render(..., empty=True)` is `None`).
+      (`read_render(..., empty=True)` is `None`). Every image a test reads is kept for its report (`images_read`:
+      `render-001.gif`, ...). So are the fake's starts, as they are once the test has failed, for a test that read a
+      picture or called `forget` or `launches`.
     - With `--offscreen` the fake's first failure ends it with status 70; in a window a failure ends only that
       `--cmd`, the program ends with 0, and its words are in the log.
     - `nothing_shown_map` shows nothing at any level the dashboard asks for; the rows in `StandInGPU.empty` decode
@@ -177,7 +199,9 @@ Within each file: journeys first, then server replies, then tables. What a file 
   for a while), `Brake` (holds the stand-in decode, in whichever process it runs, and says when a volume has come to
   it) and `drgnai_run` (a run as `cryodrgn abinit` makes it, with a decoder of random weights; the GPU suite's too).
   `JobClock` is the clock by which the server keeps its decode and render jobs, which a test sets ahead instead of
-  waiting (the trajectory files' too).
+  waiting (the trajectory files' too). `turns_once_round` does not answer False: it fails, and the failure says what
+  each image the test has read shows (which pictures its frames are, of which volume, the turn from each frame to the
+  next) and when and what for the fake ChimeraX was started.
 - **Fixtures** (`conftest.py`): `dashboard_workdir` (a small trained and analysed run, built on the CPU once per run and
   shared by its xdist workers), `dashboard_linked_run(src, dst)` (that run as a folder of links, for a test that changes
   or adds files), `dashboard_live_url` and its siblings (a server on the run), `flask_client` and its siblings,
@@ -197,6 +221,11 @@ Within each file: journeys first, then server replies, then tables. What a file 
   truth, compare with it: the rows plotted against the rows the route returned, the file written against the selection.
 - **Never wait for a fixed time.** No `wait_for_timeout`, no `time.sleep`. Wait for what the user would see
   (`driver.wait_state(...)`) or for the requests to rest (`driver.settle()`).
+- **A place on the page is read with the web fonts in, and at rest.** Text is laid out in other fonts until the page's
+  own have come from their host, and again when they have. A driver method that reads where something is first waits for
+  them (`wait_for_fonts()`, which gives up after a few seconds) and then until the place is the same from one animation
+  frame to the next, as `PairPlotPage.legend_box()` does: a page with nothing left to do (`settle()`) may still be
+  fitting the labels of its buttons, frame after frame.
 - **Every test runs alone.** A class may share one page or one server between its tests for speed, but each test brings
   the page to where it starts from: `pytest file::Class::test` must pass by itself.
 - **A known defect is a strict expected failure** with the reason:
@@ -218,6 +247,13 @@ Within each file: journeys first, then server replies, then tables. What a file 
   it, or takes one the system chooses (`--port 0`): 5050 may be another user's dashboard at any time.
   `StandInDashboard`, the GPU suite's `Dashboard` and `DashboardCommand` still name a port that was free a moment
   before, a small race with other programs.
+- **A test that was run again is still to be looked at.** CI runs a failed test of this folder again, so that one rare
+  failure does not cost a tag its twelve green jobs; it then lists the test at the end of the job and on the summary
+  page of the run, and fails the run when the test was run again in two jobs (see
+  [Executing tests](#executing-tests)). A test whose failure a second attempt cannot show again, such as a comparison of
+  a reply's content that does not print what it saw, is to be marked `@pytest.mark.flaky(reruns=0)`: it is then never
+  run again. The rotating-grid test of `test_dashboard_volumes.py` is marked so as well, until what failed it at
+  4.3.2-b6 is known.
 - `black` and `flake8` as for the rest of the repository; lines up to 88 characters.
 
 
@@ -227,6 +263,7 @@ Within each file: journeys first, then server replies, then tables. What a file 
 pytest tests/dashboard -n4 --dist=loadscope      # everything
 pytest tests/dashboard -m browser                # the journeys
 pytest tests/dashboard -m "not browser and not jsunit"
+CRYODRGN_TEST_RERUNS=2 pytest tests/dashboard    # as CI: a failed test is run again, up to twice
 CRYODRGN_TEST_BROWSER_ARGS="--use-angle=vulkan --enable-features=Vulkan --ignore-gpu-blocklist --enable-gpu" \
     pytest tests/dashboard -m browser            # with real WebGL
 python tests/dashboard/gpu_suite.py              # on a machine with GPUs: the normal tier (pytest options after it)
@@ -241,6 +278,29 @@ the first xdist worker to need it builds it and the others wait for it. `CRYODRG
 it between sessions. `gpu_suite.py` trains it instead on as many GPUs as `-n` asks for (one without `-n`; it stops when
 the machine has fewer), the first time, while the suite starts, in `$TMPDIR/cryodrgn_gpu_suite/gpus<N>` (under that
 variable when it is set: set it where `$TMPDIR` is a folder of each session, as the build takes about 25 s).
+
+**What a run leaves.** Each session prints, after its tests, which fixture run they had: a hash of the latents and the
+particles the pages mark. Two runs of the tests whose lines differ did not test the same data, which is the first thing
+to rule out when a journey fails in one of them only. `CRYODRGN_TEST_RECORDS=<folder>` keeps the lines there
+(`fixture-runs.jsonl`); CI sets it, adds the machine and what pip installed (`environment.txt`) and each test's outcome
+and time (`junit-*.xml`), and uploads the folder from every job as `test-records-<os>-py<version>`, whether the job
+passed or failed, beside the reports of its failed browser tests (`browser-reports-<os>-py<version>`).
+
+**Tests that are run again.** Without `CRYODRGN_TEST_RERUNS` a test runs once, and that is how to run the tests while
+working on them. With `CRYODRGN_TEST_RERUNS=2`, which CI sets, a test of this folder that fails is run again, up to
+twice (it needs pytest-rerunfailures, one of the dev extras), and a rerun is never silent:
+- each further attempt is listed after the tests, below the failure before it in full, and has a line in
+  `reruns.jsonl` in the records; a failed attempt of a browser test leaves its report folder as any failure does
+  (`...-attempt2-...` for the second);
+- a session that ran more than three tests again fails, whatever the further attempts did
+  (`CRYODRGN_TEST_RERUN_BUDGET`), and a process that is past the budget runs no test again;
+- CI's last job, `reruns_across_jobs`, puts the tests that were run again on the summary page of the run and fails
+  when the cases of one test function were run again in two jobs, or the steps of one job together ran more tests
+  again than the budget (`python tests/dashboard/rerun_ledger.py <folder of the jobs' records>`).
+
+In the JUnit file a test that was run again has an entry for each attempt, and the entry of a failed attempt that was
+followed by another holds no failure: the ledger is where to look. A run of the workflow started by hand can leave the
+reruns out (`gh workflow run tests.yml --ref <branch> -f rerun_failed_tests=false`); every failure then fails its job.
 
 **The GPU suite's tiers.** Each runs its own tests and those of the smaller ones. Its time is the script's wall time
 with one pytest worker, every GPU of the machine and the fixture run kept from an earlier run (della-rse's two H100s);

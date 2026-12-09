@@ -44,6 +44,7 @@ dev = [
     "pre-commit",
     "pyright==1.1.300",
     "pytest>=6",
+    "pytest-rerunfailures>=16.7",
     "pytest-xdist",
     "twine",
 ]
@@ -53,7 +54,7 @@ cryodrgn = "cryodrgn.command_line:main_commands"
 cryodrgn_utils = "cryodrgn.command_line:util_commands"
 
 [project.urls]
-"Homepage" = "https://github.com/zhonge/cryodrgn"
+"Homepage" = "https://github.com/ml-struct-bio/cryodrgn"
 
 [tool.setuptools_scm]
 write_to = "cryodrgn/_version.py"

@@ -25,16 +25,18 @@ Pages that draw at once:
 - A render pool whose manager thread died while a drawing waited in it. A dashboard
   stopped after a drawing took back its volumes from a full render pool.
 - A render process killed while it draws, whose ChimeraX ends with it, and volumes under
-  way in a pool that broke, drawn again only once its processes have ended, the drawing
-  failing after one wait when they do not end. A drawing that has failed answered only
-  once its volume under way in a pool that broke has ended, leaving no mark of its
-  failure, and a volume's own failure told when it comes back after a broken pool's and
-  a skipped volume's.
+  way in a pool that broke, drawn again only once its processes have ended, also when
+  one of those marked them as failed as it ended, the drawing failing after one wait
+  when they do not end, or once those of the new pool have ended when it breaks too.
+  A drawing that has failed answered only once its volume under way in a pool that
+  broke has ended, leaving no mark of its failure, and a volume's own failure told when
+  it comes back after a broken pool's and a skipped volume's.
 - The next drawing once the dashboard's temporary folder is removed after each render
   process drew in it, or while another page's render runs in it.
 
 The specks hidden of each volume, and the warning of volumes that show nothing at their
-contour level.
+contour level. The images saved again with Matplotlib, on several threads: each from a
+figure of its own, none of pyplot's.
 """
 
 import base64
@@ -59,12 +61,14 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from matplotlib.figure import Figure
 
 from cryodrgn.dashboard import chimerax_animation, decode_workers, particle_explorer
 from cryodrgn.dashboard.app import create_app
 from cryodrgn.dashboard.data import load_experiment
 from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
 from cryodrgn.mrcfile import parse_mrc, write_mrc
+from tests.dashboard.browser_support import keep_for_the_report
 from tests.dashboard.conftest import DASHBOARD_ANALYZE_EPOCH
 from tests.dashboard.stand_ins import (
     HOLD_DECODES,
@@ -76,6 +80,7 @@ from tests.dashboard.stand_ins import (
     decode_marks,
     fails_while,
     fake_chimerax,
+    images_read,
     read_render,
     read_render_frames,
     read_stand_in_volume,
@@ -187,9 +192,15 @@ def client(stand_ins):
 
 def post(flask_client, url: str, /, **body):
     """Status and JSON of a POST. One ChimeraX CPU unless the body says otherwise: the
-    dashboard then renders in this process, one volume after the other."""
-    reply = flask_client.post(url, json={"chimerax_cpus": 1, **body})
-    return reply.status_code, reply.get_json()
+    dashboard then renders in this process, one volume after the other. The last of
+    each route are kept for the report, should the test fail on what they drew."""
+    asked = {"chimerax_cpus": 1, **body}
+    reply = flask_client.post(url, json=asked)
+    answer = reply.status_code, reply.get_json()
+    keep_for_the_report(
+        f"last-{url.rsplit('/', 1)[-1]}.json", {"asked": asked, "reply": answer}
+    )
+    return answer
 
 
 def ask(flask_client, url: str, /, **body) -> dict:
@@ -238,6 +249,22 @@ def gif_loop_ms(src: str) -> int:
 
     with Image.open(io.BytesIO(base64.b64decode(src))) as img:
         return sum(f.info.get("duration", 0) for f in ImageSequence.Iterator(img))
+
+
+def put_together_wrong(src: str, order) -> bytes:
+    """A GIF of the reply's frames in another order, blank where ``order`` has None:
+    as one put together from the wrong pictures would be."""
+    from PIL import Image, ImageSequence
+
+    with Image.open(io.BytesIO(base64.b64decode(src))) as img:
+        frames = [frame.convert("RGB") for frame in ImageSequence.Iterator(img)]
+
+    blank = Image.new("RGB", frames[0].size, "white")
+    frames = [blank if n is None else frames[n] for n in order]
+    out = io.BytesIO()
+    frames[0].save(out, "GIF", save_all=True, append_images=frames[1:])
+
+    return out.getvalue()
 
 
 def read_until(read, wanted, request: threading.Thread, seconds: float = 20.0):
@@ -337,7 +364,9 @@ class TestExplorerVolumeRequests:
         } == {(500, 500, True)}
         # One view for the whole grid: the first volume's, pinned for the others.
         assert [i["view"] for i in stills] == ["orient", "matrix", "matrix"]
-        assert all(same_camera(i["camera"], stills[0]["camera"]) for i in stills)
+        assert all(same_camera(i["camera"], stills[0]["camera"]) for i in stills), [
+            i["camera"] for i in stills
+        ]
         # The decoded files stay on the server, under the id the reply gives.
         kept = particle_explorer._mrc_cache.entries[made["volume_cache_id"]]
         assert kept["rows"] == tuple(rows) and all(
@@ -1814,6 +1843,94 @@ class TestLandscapeAnimationRequests:
         starts = stand_ins.chimerax.launches()
         assert sorted(len(c["saved"]) for c in starts) == [12 // cpus] * cpus
 
+    def test_a_gif_with_two_frames_in_each_others_place_fails_saying_what_it_shows(
+        self, client, stand_ins, run_folder
+    ):
+        """The check the tests make of every rotating GIF (``turns_once_round``), given
+        images as a render in CI may leave them: its failure says what each image the
+        test read shows and what ChimeraX was started for, and the images wait for the
+        test's report under the names it calls them by.
+        """
+        one = dict(mode="rotate_each", gif_frames=8, vol_indices=[2])
+        (item,) = self.animate(client, **one)["items"]
+        assert turns_once_round(frames_of(item))
+        blank = put_together_wrong(item["gif_b64"], [0, 1, None, 3, 4, 5, 6, 7])
+        with pytest.raises(ValueError) as unread:
+            read_render_frames(blank)
+        with pytest.raises(OSError):
+            read_render_frames(b"no image at all")
+
+        swapped = put_together_wrong(item["gif_b64"], [0, 1, 3, 2, 4, 5, 6, 7])
+        with pytest.raises(AssertionError) as failure:
+            turns_once_round(read_render_frames(swapped))
+
+        said = str(failure.value).splitlines()
+        volume = catalog_identity(sketch_volume(run_folder, 2))
+        right, with_blank, no_image, out_of_turn = list(images_read())[-4:]
+        assert str(unread.value) == (
+            "no picture by the fake ChimeraX in this image (frame 2, counted from 0, "
+            f"of the 8 of {with_blank} in the test's report)"
+        )
+        assert "the turn should be y 45." in said[0]
+        assert said[4].startswith(f"  {no_image}: cannot be read (Unidentified")
+        assert said[2:4] + said[5:6] == [
+            f"  {right}: 8 frames, saved as 0 1 2 3 4 5 6 7, of volume {volume}, "
+            "turns 7 times y 45",
+            f"  {with_blank}: 8 frames, saved as 0 1 - 3 4 5 6 7 (-: a frame that "
+            "shows nothing)",
+            f"  {out_of_turn}: 8 frames, saved as 0 1 3 2 4 5 6 7, of volume {volume}, "
+            "turns y 45 | y 90 | y -45 | y 90 | 3 times y 45, off: frames 1>2 2>3 3>4"
+            "  <-- the one checked",
+        ]
+        assert said[6].startswith("The fake ChimeraX's starts since they were last ")
+        # One session drew the eight pictures; how it names its files is its own.
+        its_start = (
+            r"  1: at 0\.00 s for \d+\.\d\d s, 8 pictures saved \(.+\), "
+            r"told to turn .+, status 0"
+        )
+        assert len(said) == 8 and re.fullmatch(its_start, said[7]), said[6:]
+        assert (images_read()[with_blank], images_read()[out_of_turn]) == (
+            blank,
+            swapped,
+        )
+
+    def test_frames_the_check_cannot_describe_still_fail_it_in_words(
+        self, tmp_path, monkeypatch
+    ):
+        """Whatever ``turns_once_round`` is given, its failure has words of its own:
+        frames that no image the test read holds, from cameras that are no rotation,
+        and frames it cannot describe at all. Of a ChimeraX start that drew nothing
+        it says so, and how the start ended.
+        """
+        flat = [
+            {"camera": [0.0] * 12, "frame": n, "volume": {"row": 7}} for n in range(4)
+        ]
+        other = FakeChimeraX(write_fake_chimerax(str(tmp_path), 4))
+        monkeypatch.setenv("CHIMERAX_PATH", other.path)
+        for cmd in ("close", "no such command"):
+            start = [other.path, "--offscreen", "--exit", "--cmd", cmd]
+            subprocess.run(start, capture_output=True, timeout=60)
+
+        with pytest.raises(AssertionError) as failure:
+            turns_once_round(flat)
+
+        said = str(failure.value).splitlines()
+        assert said[2] == (
+            "  the frames checked, of none of them: 4 frames, saved as 0 1 2 3, of "
+            "volume 7, turns 3 times no turn at all: [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], "
+            "[0.0, 0.0, 0.0]], off: frames 0>1 1>2 2>3"
+        )
+        assert said[3].startswith("The fake ChimeraX's starts since they were last ")
+        when = r"at \d+\.\d\d s for \d+\.\d\d s"
+        assert [re.sub(when, "when", line) for line in said[4:]] == [
+            "  1: when, 0 pictures saved, told no turn, status 0",
+            "  2: when, 0 pictures saved, told no turn, status 70 (Unknown command: no "
+            "such command)",
+        ]
+        bare = [{"camera": frame["camera"]} for frame in flat]
+        with pytest.raises(AssertionError, match=r"could not be said \(KeyError: "):
+            turns_once_round(bare)
+
     def test_a_cycle_after_a_rotating_grid_keeps_the_grids_view(
         self, client, stand_ins
     ):
@@ -2406,8 +2523,9 @@ class TestVirtualDisplays:
     def test_a_virtual_display_killed_between_two_drawings_is_started_again(
         self, client, stand_ins, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):
-        """Someone kills the dashboard's Xvfb (SIGKILL: its socket is left): the next
-        drawing starts another, on the display it left.
+        """Someone kills the dashboard's Xvfb (SIGKILL: its socket is left): once the
+        server has seen it end, the next drawing starts another, on the display it
+        left.
         """
         monkeypatch.setenv("CRYODRGN_CHIMERAX_XVFB", "1")
         display = chimerax_animation.xvfb_displays()[0]
@@ -2415,7 +2533,11 @@ class TestVirtualDisplays:
             first = self.drawing(client)
             (server,) = xvfb.ready()
             os.kill(server, signal.SIGKILL)
-            gone = xvfb.ends_within(server, 10.0)
+            # The server learns that its Xvfb has ended from the thread that waits
+            # for it: until that thread has taken the exit status, poll() says that
+            # it runs, and a drawing that begins meanwhile is sent to the display
+            # that is gone, where ChimeraX cannot connect.
+            gone = chimerax_animation._SHARED_XVFB_PROC.wait(10) == -signal.SIGKILL
             stand_ins.chimerax.forget()
             again = self.drawing(client)
             drawn = {c["display"] for c in stand_ins.chimerax.launches()}
@@ -4407,6 +4529,160 @@ class TestPagesThatDrawAtOnce:
             "volumes started again before loky came to each process": [0, 0],
         }
 
+    def test_volumes_marked_failed_by_a_process_of_a_pool_that_broke_are_drawn_again(
+        self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Another render process dies while two catalog volumes draw, their ChimeraX
+        starts held. loky kills each process of the pool after what it started: here a
+        process that draws is left to see its ChimeraX killed before loky kills it, as
+        when loky's thread waits for a CPU between the two kills. It takes that for a
+        failure of its volume and marks the drawing as failed, with a file in the
+        server's folder. The volumes are drawn again all the same: the pool has ended
+        by then, and they have not failed.
+        """
+        from joblib.externals.loky import process_executor
+
+        from cryodrgn.dashboard.tempdirs import session_root
+
+        body = dict(ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
+        kill = process_executor.kill_process_tree
+        root = session_root()
+        before = set(os.listdir(root))
+        starts: dict = {}  # the render processes that draw -> their ChimeraX starts
+        marked: list = []  # whether the drawing was marked as loky killed each
+        replies: dict = {}
+
+        def draw() -> None:
+            with client.application.test_client() as flask_client:
+                replies["drawing"] = post(flask_client, CATALOG, **body)
+
+        def marks() -> list:
+            """The files new in the server's folder, but a volume's leave to begin."""
+            new = sorted(set(os.listdir(root)) - before)
+            files = [name for name in new if os.path.isfile(os.path.join(root, name))]
+
+            return [name for name in files if "_task_" not in name]
+
+        def chimerax_first(process) -> None:
+            if process.pid in starts:
+                os.kill(starts[process.pid], signal.SIGKILL)
+                marked.append(bool(soon(marks, 60)))
+
+            kill(process)
+
+        with stand_ins.chimerax.holding(starts=2) as held:
+            page = threading.Thread(target=draw)
+            page.start()
+            first = read_until(held.held, lambda h: len(h) == 2, page, 60)
+            starts.update((start["ppid"], start["pid"]) for start in first)
+            monkeypatch.setattr(process_executor, "kill_process_tree", chimerax_first)
+            pids = chimerax_animation.render_worker_pids()
+            os.kill([pid for pid in pids if pid not in starts][0], signal.SIGKILL)
+            page.join(60)  # the starts of the volumes sent again are not held
+
+        status, reply = replies["drawing"]
+        assert {
+            "drawing": (status, reply.get("error"), len(reply.get("images") or [])),
+            "marked as failed as loky killed each process that drew": marked,
+        } == {
+            "drawing": (200, None, 2),
+            "marked as failed as loky killed each process that drew": [True, True],
+        }
+
+    def test_volumes_sent_again_to_a_pool_that_breaks_too_fail_once_its_processes_ended(
+        self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Another render process dies while two catalog volumes draw, their ChimeraX
+        starts held, and again in the new pool once the volumes sent again are held
+        there: the drawing fails. loky kills the processes that drew first before what
+        they started, and comes to those of the new pool only once the drawing has
+        been answered, or once it waits for loky's thread, as on a loaded machine: it
+        kills their ChimeraX, which each process takes for a failure of its volume,
+        marking the drawing failed with a file in the server's folder, then kills the
+        process. The drawing is answered only once those processes have ended: nothing
+        of it runs then, and it leaves no mark in the server's folder.
+        """
+        from joblib.externals.loky import process_executor
+
+        from cryodrgn.dashboard.tempdirs import session_root
+
+        body = dict(ids=["kmeans:0", "kmeans:1"], chimerax_cpus=2)
+        kill = process_executor.kill_process_tree
+        root = session_root()
+        before = set(os.listdir(root))
+        first: dict = {}  # the render processes that draw first -> their ChimeraX
+        again: dict = {}  # those that draw the volumes sent again -> their ChimeraX
+        waits = threading.Event()  # the drawing waits for the new pool's loky thread
+        marked: list = []  # whether the drawing was marked as loky came to each
+        replies: dict = {}
+
+        def draw() -> None:
+            with client.application.test_client() as flask_client:
+                answer = post(flask_client, CATALOG, **body)
+
+            replies["running"] = running([*again, *again.values()])
+            replies["drawing"] = answer
+
+        def marks() -> list:
+            """The files new in the server's folder, but a volume's leave to begin."""
+            new = sorted(set(os.listdir(root)) - before)
+            files = [name for name in new if os.path.isfile(os.path.join(root, name))]
+
+            return [name for name in files if "_task_" not in name]
+
+        def joined(timeout=None) -> None:
+            """loky's thread joined: by the drawing, unless only to look whether it
+            ended (no time).
+            """
+            if timeout != 0:
+                waits.set()
+
+            threading.Thread.join(manager, timeout)
+
+        def reached_late(process) -> None:
+            if process.pid in first:  # the process before its ChimeraX: no mark
+                os.kill(process.pid, signal.SIGKILL)
+                try:
+                    os.kill(first[process.pid], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # it ended with the process
+            elif process.pid in again:
+                soon(lambda: "drawing" in replies or waits.is_set(), 60)
+                os.kill(again[process.pid], signal.SIGKILL)
+                marked.append(bool(soon(marks, 10)))
+
+            kill(process)
+
+        with stand_ins.chimerax.holding(starts=4) as held:
+            page = threading.Thread(target=draw)
+            page.start()
+            starts = read_until(held.held, lambda h: len(h) == 2, page, 60)
+            first.update((start["ppid"], start["pid"]) for start in starts)
+            monkeypatch.setattr(process_executor, "kill_process_tree", reached_late)
+            pids = chimerax_animation.render_worker_pids()
+            os.kill([pid for pid in pids if pid not in first][0], signal.SIGKILL)
+            starts = read_until(held.held, lambda h: len(h) == 4, page, 60)[2:]
+            again.update((start["ppid"], start["pid"]) for start in starts)
+            manager = chimerax_animation._RENDER_POOL._executor._executor_manager_thread
+            monkeypatch.setattr(manager, "join", joined)
+            pids = chimerax_animation.render_worker_pids()
+            os.kill([pid for pid in pids if pid not in again][0], signal.SIGKILL)
+            page.join(60)
+            threading.Thread.join(manager, 60)  # what it killed has ended
+
+        status, reply = replies["drawing"]
+        assert {
+            "drawing": (status, reply["error"].split(":")[0]),
+            "marked as loky came to each process of the new pool": marked,
+            "running as it was answered": replies["running"],
+            "left in the server's folder": marks(),
+        } == {
+            "drawing": (500, "A render process ended while it drew"),
+            "marked as loky came to each process of the new pool": [True, True],
+            "running as it was answered": [],
+            "left in the server's folder": [],
+        }
+
     def test_a_drawing_waits_once_for_a_pool_that_broke_and_does_not_end(
         self, client, stand_ins, monkeypatch: pytest.MonkeyPatch
     ):
@@ -5398,4 +5674,52 @@ class TestSpecksHidden:
             "status": 500,
             "specks hidden": ["surface dust all size 10"],
             "ChimeraX's words": True,
+        }
+
+
+class TestFramesSavedAgainOnThreads:
+    """Each image ChimeraX saves is saved again with Matplotlib, at one square size:
+    the frames of a rotating grid on up to eight threads at once, the stills of a path
+    on the server's threads, and all of them beside the plots other pages ask for.
+    """
+
+    @pytest.mark.parametrize("place", DRAWINGS)
+    def test_each_image_is_saved_from_a_figure_of_its_own_not_one_of_pyplots(
+        self, client, monkeypatch: pytest.MonkeyPatch, place
+    ):
+        """pyplot keeps one list of figures for the whole process, and of two threads
+        that ask it for a new figure at the same moment one can be handed the other's.
+        Both frames were then drawn on that figure, and a frame was saved white or with
+        the other's picture. So each image is drawn on a figure made for it alone, which
+        pyplot does not hold. Only what a thread saves while it saves an image again is
+        looked at: a plot another thread draws meanwhile is pyplot's, under the lock.
+        """
+        save_again, savefig = chimerax_animation._mpl_retrim_png, Figure.savefig
+        this_thread = threading.local()
+        saved = []
+
+        def marked(*args, **kwargs):
+            this_thread.saves_again = True
+            try:
+                return save_again(*args, **kwargs)
+            finally:
+                this_thread.saves_again = False
+
+        def noted(figure, *args, **kwargs):
+            if getattr(this_thread, "saves_again", False):
+                saved.append((figure, figure.canvas.manager))
+
+            return savefig(figure, *args, **kwargs)
+
+        monkeypatch.setattr(chimerax_animation, "_mpl_retrim_png", marked)
+        monkeypatch.setattr(Figure, "savefig", noted)
+        assert DRAWINGS[place](client)
+        assert {
+            "images saved again": bool(saved),
+            "from a figure of pyplot's": sum(m is not None for _, m in saved),
+            "from a figure saved before": len(saved) - len({id(f) for f, _ in saved}),
+        } == {
+            "images saved again": True,
+            "from a figure of pyplot's": 0,
+            "from a figure saved before": 0,
         }

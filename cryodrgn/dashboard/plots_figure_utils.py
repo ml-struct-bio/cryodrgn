@@ -220,7 +220,10 @@ EZLAB_SANS_SERIF = [
 # dashboard serves requests on threads. Two renders whose rc contexts overlap each restore
 # their own snapshot on exit, which can leave one render's settings (such as the pair
 # grid's seaborn style) in place for every later figure; ``plt.*`` calls can also act on
-# another thread's current figure. Every dashboard figure is drawn under this lock.
+# another thread's current figure. Every figure made with pyplot is drawn under this
+# lock. The images ChimeraX saves are saved again outside it, on several threads at
+# once: each on a ``Figure`` of its own that pyplot does not list, with no setting
+# changed (``chimerax_animation._mpl_retrim_png``).
 _MATPLOTLIB_LOCK = threading.RLock()
 
 

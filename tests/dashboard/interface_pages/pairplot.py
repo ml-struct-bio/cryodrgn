@@ -133,6 +133,7 @@ class PairPlotPage(ColourLegend, FileDialog, DashboardPage):
         super().__init__(page, base_url, **kwargs)
         #: What the page asked the server to draw, oldest first.
         self.asked: list[dict] = []
+        self._legend_reads = 0
         page.on(
             "request",
             lambda request: self.asked.append(json.loads(request.post_data))
@@ -194,10 +195,32 @@ class PairPlotPage(ColourLegend, FileDialog, DashboardPage):
         return base64.b64decode(encoded) if encoded else None
 
     def legend_box(self) -> dict:
-        """Where the legend is, once the page has laid it out (which it does in frames of
-        its own after the legend is filled)."""
-        self.wait_drawn()
-        return self.page.evaluate(_LEGEND_BOX_JS)
+        """Where the legend is, once the page has laid it out for good: the web fonts
+        are in (``wait_for_fonts``), and the legend is where it was, and the menu as
+        tall as it was, in the animation frames before.
+
+        The page places the legend in frames of its own after the legend is filled,
+        and again whenever the menu changes size, as it does frame after frame while
+        the labels of its buttons are fitted.
+        """
+        self.wait_for_fonts()
+        self._legend_reads += 1
+        box = self.page.wait_for_function(
+            f"""([read, looks]) => {{
+              var box = ({_LEGEND_BOX_JS})();
+              var menu = document.getElementById('pair-controls-card');
+              var seen = JSON.stringify([box, menu.getBoundingClientRect().height]);
+              var last = window.__pairLegendRead;
+              if (!last || last.read !== read || last.seen !== seen) {{
+                window.__pairLegendRead = {{ read: read, seen: seen, looks: 1 }};
+                return null;
+              }}
+              return ++last.looks < looks ? null : box;
+            }}""",
+            arg=[self._legend_reads, 5],
+            timeout=self.timeout_ms,
+        )
+        return box.json_value()
 
     def server_image(self, state: dict, **more) -> str:
         """Digest of the grid the server renders for the controls ``state`` shows.

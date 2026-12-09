@@ -11,6 +11,7 @@ import os
 import uuid
 from pathlib import Path
 
+import matplotlib
 import numpy as np
 import pytest
 
@@ -359,6 +360,27 @@ _TEXT_ABOVE_THE_MENU_SHORTER_JS = """() => {
   text.style.height = (text.getBoundingClientRect().height - 9) + 'px';
   text.style.overflow = 'hidden';
 }"""
+_HEADER_SHORTER_JS = """() => {
+  var header = document.querySelector('header.nav');
+  header.style.height = (header.getBoundingClientRect().height - 9) + 'px';
+  header.style.overflow = 'hidden';
+}"""
+_A_WEB_FONT_ASKED_FOR_AND_A_NOTICE_ABOVE_THE_PAGE_JS = """() => {
+  var font = new FontFace('Late', 'url(/a-late-web-font.ttf)');
+  document.fonts.add(font);
+  font.load();
+  var notice = document.createElement('div');
+  notice.style.height = '9px';
+  document.querySelector('main').before(notice);
+}"""
+
+
+def _answer_with_a_font(route) -> bool:
+    """Answer a request with a font file: one that matplotlib brings along."""
+    font = Path(matplotlib.get_data_path(), "fonts", "ttf", "DejaVuSans.ttf")
+    route.fulfill(content_type="font/ttf", body=font.read_bytes())
+
+    return True
 
 
 class TestPairPlotLegendLayout:
@@ -394,6 +416,38 @@ class TestPairPlotLegendLayout:
         assert abs(before["top"] - before["menu_top"]) <= 2
         assert before["menu_top"] - after["menu_top"] > 5
         assert abs(after["top"] - after["menu_top"]) <= 2
+
+    def test_the_legend_moves_with_the_menu_when_the_header_changes_height(self, pair):
+        """The header is above the whole row. When its text re-wraps shorter (as when
+        the bold web font arrives) the row moves up and nothing in it changes size."""
+        before = pair.legend_box()
+        pair.page.evaluate(_HEADER_SHORTER_JS)
+        pair.wait_at_rest()
+        after = pair.legend_box()
+        assert before["menu_top"] - after["menu_top"] > 5
+        assert abs(after["top"] - after["menu_top"]) <= 2
+        assert abs(after["gap_below"] - after["menu_top"]) <= 2
+
+    def test_the_legend_is_beside_the_menu_again_once_a_late_web_font_is_in(
+        self, browser_page, dashboard_plain_live_url
+    ):
+        """A web font that arrives late re-wraps text wherever it is used, also where
+        the page watches nothing: a notice above the page's content stands for that
+        here, and has moved the menu down. A font's arrival is the page's cue to put
+        the legend where the menu now is. The page's own fonts are refused, so that
+        the late one is the only font on its way."""
+        browser_page.route("https://fonts.g*.com/**", lambda route: route.abort())
+        pair = PairPlotPage(browser_page, dashboard_plain_live_url).open()
+        before = pair.legend_box()
+        with HeldReplies(
+            pair.page, "**/a-late-web-font.ttf", answer=_answer_with_a_font
+        ) as held:
+            pair.page.evaluate(_A_WEB_FONT_ASKED_FOR_AND_A_NOTICE_ABOVE_THE_PAGE_JS)
+            held.wait_for(1)
+        after = pair.legend_box()
+        assert after["menu_top"] - before["menu_top"] > 5
+        assert abs(after["top"] - after["menu_top"]) <= 2
+        assert abs(after["gap_below"] - after["menu_top"]) <= 2
 
     def test_a_continuous_legend_fills_the_screen_above_its_controls(self, pair):
         pair.choose_colour("znorm")

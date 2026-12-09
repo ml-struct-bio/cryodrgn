@@ -5,6 +5,10 @@ a user would call broken. ``HeldReplies`` lets a test decide when, and in which 
 page's requests are answered. ``RequestActivity`` tells a test when a page's requests have
 come to rest. A wait of theirs that runs out raises ``PageStuck``.
 
+A failed test leaves a report where ``$CRYODRGN_TEST_BROWSER_REPORTS`` names a folder
+(``report_failed_test``), with what the test handed over meanwhile to explain a failure
+(``keep_for_the_report``).
+
 Import this module as ``tests.dashboard.browser_support``, in ``conftest.py`` and in the test
 files alike. The record of what the pages reported must exist once, and ``conftest.py``
 itself is loaded twice: by pytest as ``conftest`` and by the test files as
@@ -43,15 +47,35 @@ BROWSER_NOISE: tuple[str, ...] = (
 _browser_events: list[tuple[str, str, int, float]] = []
 _watched_browser_contexts: list = []
 # Every console message of each watched context, the last few hundred, for the report
-# that ``report_failed_browser_test`` writes.
+# that ``report_failed_test`` writes.
 _console_logs: dict[int, collections.deque] = {}
 
 # Browser tests that have failed in this process. A watched browser compares it with the
 # count it last saw and starts afresh when it has grown (see ``WatchedBrowser``).
 _failed_browser_tests = 0
 
-# A folder: when set, each failed browser test leaves there what its pages showed.
+# A folder: when set, each failed test leaves there what explains it, and a browser test
+# what its pages showed as well.
 BROWSER_REPORTS_ENV = "CRYODRGN_TEST_BROWSER_REPORTS"
+
+# What the running test has handed over for its report (``keep_for_the_report``), by the
+# name of the file it becomes if the test fails.
+_kept_for_the_report: dict[str, object] = {}
+
+# The packages whose installed versions a report names: they draw, decode, serve and
+# drive what the tests compare, and CI pins none of them but numpy and torch.
+REPORTED_PACKAGES = (
+    "matplotlib",
+    "Pillow",
+    "numpy",
+    "torch",
+    "plotly",
+    "playwright",
+    "joblib",
+    "flask",
+    "pytest",
+    "pytest-xdist",
+)
 
 # A request the browser cancelled itself, as it does with those of a page that is left or
 # closed. Kept only to explain what such a page may log about it; never reported.
@@ -206,24 +230,89 @@ def _is_a_browser_test(item) -> bool:
     )
 
 
-def report_failed_browser_test(item, report) -> None:
-    """Leave in ``$CRYODRGN_TEST_BROWSER_REPORTS`` what a failed browser test's pages showed.
+def keep_for_the_report(name: str, data) -> None:
+    """Hand over what would explain a failure of the running test: bytes, text, or
+    what ``json`` can write; or a function that returns one of these at once, for what
+    is to be read when the test has failed and not before.
 
-    For ``pytest_runtest_makereport``. One folder per failure: a screenshot and the
-    console messages of every page still open, each browser's GPU report (its renderer,
-    feature status and processes, from Chromium's ``SystemInfo``), the stacks of this
-    process's threads and the failure itself. Every step is bounded in time and none can
-    change the test's outcome.
+    If the test fails, ``report_failed_test`` writes it as ``evidence/<name>`` in the
+    test's report folder (the name changed where no file could have it); if it passes,
+    it is dropped. A later hand-over under the same name takes its place. Nothing is
+    copied or written meanwhile: a test that passes pays for a reference.
+    """
+    _kept_for_the_report[str(name)] = data
+
+
+def kept_for_the_report() -> dict:
+    """What the running test has handed over so far, by name. A copy: a request the
+    test makes on another thread may hand its reply over while this is looked through.
+    """
+    return dict(_kept_for_the_report)
+
+
+def forget_what_was_kept(report) -> None:
+    """Drop what a test handed over, once the last of its reports is made.
+
+    For ``pytest_runtest_makereport``, after ``report_failed_test``.
+    """
+    if report.when == "teardown":
+        _kept_for_the_report.clear()
+
+
+def installed_versions() -> str:
+    """Python, the platform, the CPUs this process may use and the installed version of
+    each of ``REPORTED_PACKAGES``, a line each. A package that is not installed, or
+    whose version cannot be read, says so on its line.
+    """
+    import platform
+    import sys
+    from importlib import metadata
+
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count()
+
+    lines = [
+        f"python {' '.join(sys.version.split())} ({sys.executable})",
+        f"platform {platform.platform()}",
+        f"cpus {cpus}",
+    ]
+    for name in REPORTED_PACKAGES:
+        try:
+            version = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            version = "not installed"
+        except Exception as exc:
+            version = f"unknown ({type(exc).__name__}: {exc})"
+        lines.append(f"{name} {version}")
+
+    return "\n".join(lines) + "\n"
+
+
+def report_failed_test(item, report) -> None:
+    """Leave in ``$CRYODRGN_TEST_BROWSER_REPORTS`` what explains a failed test.
+
+    For ``pytest_runtest_makereport``. One folder per failure: the failure itself, the
+    stacks of this process's threads, the versions installed (``installed_versions``)
+    and what the test handed over (``keep_for_the_report``); of a browser test also a
+    screenshot and the console messages of every page still open and each browser's GPU
+    report (its renderer, feature status and processes, from Chromium's ``SystemInfo``).
+    Every step is bounded in time and none can change the test's outcome.
     """
     root = os.environ.get(BROWSER_REPORTS_ENV)
-    if not root or not report.failed or not _is_a_browser_test(item):
+    if not root or not report.failed:
         return
     worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
     name = re.sub(r"[^A-Za-z0-9_.-]+", "_", item.nodeid)[-150:]
-    folder = Path(root) / f"{worker}-{time.strftime('%H%M%S')}-{report.when}-{name}"
+    # A test that is run again (``CRYODRGN_TEST_RERUNS``) may fail twice within a second:
+    # pytest-rerunfailures counts its attempts, and each that failed keeps its folder.
+    attempt = getattr(item, "execution_count", 1)
+    when = report.when if attempt < 2 else f"{report.when}-attempt{attempt}"
+    folder = Path(root) / f"{worker}-{time.strftime('%H%M%S')}-{when}-{name}"
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        _write_browser_report(folder, item, report)
+        _write_report(folder, item, report)
     except Exception as exc:  # a report must never break the run
         try:
             (folder / "report-error.txt").write_text(f"{type(exc).__name__}: {exc}\n")
@@ -231,7 +320,37 @@ def report_failed_browser_test(item, report) -> None:
             pass
 
 
-def _write_browser_report(folder: Path, item, report) -> None:
+def _write_what_was_kept(folder: Path) -> None:
+    """Each thing the test handed over, in a file of its name. One that cannot be
+    written leaves the reason in its place, and the others are written all the same.
+    A file is there whole or not at all: it is written aside and then renamed, so
+    that one cut short by the end of the run is not taken for what the test saw.
+    """
+    for name, data in kept_for_the_report().items():
+        # A name that a file can have, whatever was handed over: one that cannot be
+        # written would cost the report all that is written after it. Without the
+        # dots at its ends it is not the folder itself or the one above, nor a hidden
+        # file, which an upload of the reports may leave out.
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[-100:].strip(".") or "unnamed"
+        path = folder / name
+        aside = path.with_name(path.name + ".part")
+        try:
+            folder.mkdir(exist_ok=True)
+            if callable(data):
+                data = data()
+            if isinstance(data, (bytes, bytearray)):
+                aside.write_bytes(data)
+            elif isinstance(data, str):
+                aside.write_text(data)
+            else:
+                aside.write_text(json.dumps(data, indent=1, default=repr) + "\n")
+            os.replace(aside, path)
+        except Exception as exc:
+            why = f"{type(exc).__name__}: {exc}\n"
+            path.with_name(path.name + "-error.txt").write_text(why)
+
+
+def _write_report(folder: Path, item, report) -> None:
     import faulthandler
 
     (folder / "failure.txt").write_text(
@@ -239,6 +358,11 @@ def _write_browser_report(folder: Path, item, report) -> None:
     )
     with open(folder / "threads.txt", "w") as out:
         faulthandler.dump_traceback(out, all_threads=True)
+    (folder / "versions.txt").write_text(installed_versions())
+    _write_what_was_kept(folder / "evidence")
+    if not _is_a_browser_test(item):
+        return
+
     browsers: list = []
     for n, context in enumerate(list(_watched_browser_contexts)):
         try:

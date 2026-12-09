@@ -1028,6 +1028,9 @@
       [stack, el, pairTripleRow].concat(sideBlocks),
       syncPairLayout
     );
+    /* The header moves the whole row when its height changes (its text re-wraps when
+       the bold web font arrives), and resizes none of the above. */
+    window.CryoResizeObserverUtils.observePageShift(syncPairLayout);
   }
   requestAnimationFrame(function() {
     requestAnimationFrame(function() {

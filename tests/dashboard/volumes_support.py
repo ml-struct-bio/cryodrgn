@@ -18,12 +18,18 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from cryodrgn import utils
+from tests.dashboard.browser_support import BROWSER_REPORTS_ENV
 from tests.dashboard.conftest import (
     DASHBOARD_ANALYZE_EPOCH,
     _dashboard_write_minimal_landscape_full,
     _dashboard_write_minimal_landscape_volpca,
 )
-from tests.dashboard.stand_ins import nothing_shown_map
+from tests.dashboard.stand_ins import (
+    FakeChimeraX,
+    images_read,
+    nothing_shown_map,
+    read_render_frames,
+)
 
 
 ANALYZE = f"analyze.{DASHBOARD_ANALYZE_EPOCH}"
@@ -211,9 +217,189 @@ def latents(renders) -> np.ndarray:
 
 
 def turns_once_round(frames) -> bool:
-    """Do the frames of a rotating GIF turn about y in equal steps, a full turn in all?"""
+    """Do the frames of a rotating GIF turn about y in equal steps, a full turn in all?
+    If they do not, the test fails here and the failure says what they show instead
+    (``_turning_seen``): a False would leave ``assert False`` and no word of what was
+    drawn.
+    """
     steps = [direction(a).T @ direction(b) for a, b in zip(frames, frames[1:])]
-    return np.allclose(steps, after_turns(("y", 360 / len(frames))), atol=1e-5)
+    if np.allclose(steps, after_turns(("y", 360 / len(frames))), atol=1e-5):
+        return True
+
+    try:
+        seen = _turning_seen(frames)
+    except Exception as exc:  # saying what was seen must not take the failure's place
+        seen = (
+            f"A rotating GIF of {len(frames)} frames does not turn once round; what "
+            f"it shows instead could not be said ({type(exc).__name__}: {exc})."
+        )
+
+    raise AssertionError(seen)
+
+
+def _turn_made(step: np.ndarray) -> str:
+    """A change of the camera's direction as the ``turn`` that makes it ("y 90"), with
+    the axis in full where it is none of ChimeraX's three.
+    """
+    step = np.asarray(step, dtype=float)
+
+    # Asked for the turn of a matrix that is none, scipy fails for some (a mirror, all
+    # zeros) and answers for the rest with that of the nearest one that is (for twice
+    # the identity: no turn). Such a matrix is said as it is.
+    if not np.allclose(step @ step.T, np.eye(3), atol=1e-3) or np.linalg.det(step) < 0:
+        return f"no turn at all: {np.round(step, 6).tolist()}"
+
+    # ChimeraX turns the scene by moving the camera the other way (``after_turns``).
+    turn = -Rotation.from_matrix(step).as_rotvec()
+    degrees = float(np.degrees(np.linalg.norm(turn)))
+
+    if degrees < 1e-4:
+        return "none"
+
+    axis = turn / np.linalg.norm(turn)
+    for name, vec in AXES.items():
+        along = float(axis @ np.asarray(vec))
+
+        if np.abs(axis - along * np.asarray(vec)).max() < 1e-6:
+            # A half turn is the same either way round.
+            half = degrees > 180 - 1e-4
+            return f"{name} {degrees if half else np.sign(along) * degrees:.6g}"
+
+    return "({:.6f}, {:.6f}, {:.6f}) {:.6g}".format(*axis, degrees)
+
+
+def _repeats_counted(words) -> str:
+    """``words`` in a line, a word that comes several times in a row said once, with
+    the count in words: "y 90 x3" would read as a turn about x.
+    """
+    runs: list = []
+    for word in words:
+        if runs and runs[-1][0] == word:
+            runs[-1][1] += 1
+        else:
+            runs.append([word, 1])
+
+    return " | ".join(w if n == 1 else f"{n} times {w}" for w, n in runs)
+
+
+def _image_seen(frames) -> str:
+    """What the frames of one image show, in a line: which picture of its volume each
+    is (ChimeraX counts them from 0 as it saves them), the volume, and the turn from
+    each frame to the next. Of frames that all show one volume, as a rotating GIF's do,
+    it names those whose turn to the next is not the one ``turns_once_round`` expects.
+    """
+    saved = " ".join("-" if frame is None else str(frame["frame"]) for frame in frames)
+    line = f"{len(frames)} frame{'' if len(frames) == 1 else 's'}, saved as {saved}"
+
+    if any(frame is None for frame in frames):
+        return f"{line} (-: a frame that shows nothing)"
+
+    volumes = shown(frames)
+    steps = [direction(a).T @ direction(b) for a, b in zip(frames, frames[1:])]
+    one_volume = len(set(volumes)) == 1
+    line += ", of volume" + (
+        f" {volumes[0]}" if one_volume else "s " + " ".join(map(str, volumes))
+    )
+
+    if steps:
+        line += f", turns {_repeats_counted(_turn_made(step) for step in steps)}"
+
+    if one_volume:
+        expected = after_turns(("y", 360 / len(frames)))
+        off = [
+            f"{n}>{n + 1}"
+            for n, step in enumerate(steps)
+            if not np.allclose(step, expected, atol=1e-5)
+        ]
+        line += f", off: frames {' '.join(off)}" if off else ""
+
+    return line
+
+
+def _start_seen(start: dict, first: float) -> str:
+    """One start of the fake ChimeraX in a line: when it began, counted from the
+    ``first``, and for how long it ran (two that ran at once show here), the pictures
+    it saved, the turns it was told to make, and how it ended, with ChimeraX's words if
+    it failed. A start that a test made to hang has not ended.
+    """
+    saved = [os.path.basename(path) for path in start["saved"]]
+    turns = [c.split(None, 1)[1] for c in start["commands"] if c.startswith("turn ")]
+    when = f"at {start['started'] - first:.2f} s"
+    names = f" ({saved[0]} to {saved[-1]})" if saved else ""
+    told = f"told to turn {_repeats_counted(turns)}" if turns else "told no turn"
+    ended = f"status {start['status']}"
+
+    if start.get("hung"):
+        ended = "made to hang"
+    else:
+        when += f" for {start['seconds']:.2f} s"
+
+        if start.get("error"):
+            ended += f" ({start['error']})"
+
+    return f"{when}, {len(saved)} pictures saved{names}, {told}, {ended}"
+
+
+def _starts_seen(fake) -> list:
+    """What the fake ChimeraX was started for since its records were last forgotten
+    (``FakeChimeraX.forget``), a line a start, in the order they ended.
+    """
+    starts = fake.launches()
+    first = min((start["started"] for start in starts), default=0.0)
+    lines = [
+        "The fake ChimeraX's starts since they were last forgotten, in the order they "
+        'ended ("at": when each began, counted from the first; "for": how long it ran):'
+    ]
+
+    said = [f"  {n}: {_start_seen(start, first)}" for n, start in enumerate(starts, 1)]
+
+    return lines + (said or ["  none on record"])
+
+
+def _turning_seen(frames) -> str:
+    """What a failure of ``turns_once_round`` says: the turn it expected, what every
+    image the test has read shows (``_image_seen``; the test's report keeps them under
+    these names), and what the fake ChimeraX in use was started for (``_starts_seen``).
+    A picture in another one's place (saved as 0 1 3 2, drawn by turns that were right)
+    can then be told from a camera that was set wrong.
+    """
+    expected = _turn_made(after_turns(("y", 360 / len(frames))))
+    lines = [
+        f"A rotating GIF of {len(frames)} frames does not turn once round: from each "
+        f"frame to the next the turn should be {expected}.",
+        "Every image the test has read, oldest first, by its name in evidence/ of the "
+        f"test's report (a folder of its own where ${BROWSER_REPORTS_ENV} names one); "
+        'frames are counted from 0. "saved as": which picture of its volume each frame '
+        'is, by the count ChimeraX kept while it saved them. "off": where the frames '
+        "all show one volume, those whose turn to the next is not a full turn about y "
+        "shared out evenly.",
+    ]
+    checked = None
+    for name, image in images_read().items():
+        try:
+            seen = read_render_frames(image, empty=True)
+        except Exception as exc:  # one of them may be the damaged one
+            lines.append(f"  {name}: cannot be read ({type(exc).__name__}: {exc})")
+            continue
+
+        lines.append(f"  {name}: {_image_seen(seen)}")
+        checked = len(lines) - 1 if seen == frames else checked
+
+    if checked is None:
+        lines.append(f"  the frames checked, of none of them: {_image_seen(frames)}")
+    else:
+        lines[checked] += "  <-- the one checked"
+
+    fake = FakeChimeraX.in_use()
+
+    if fake is not None:
+        try:
+            lines += _starts_seen(fake)
+        except Exception as exc:  # the images are said all the same
+            why = f"{type(exc).__name__}: {exc}"
+            lines.append(f"The fake ChimeraX's starts could not be said ({why}).")
+
+    return "\n".join(lines)
 
 
 @contextmanager

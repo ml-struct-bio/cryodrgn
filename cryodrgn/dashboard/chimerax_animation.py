@@ -1084,10 +1084,11 @@ def _mpl_retrim_png(
     angles and across volumes that share a camera matrix. ``nothing_shown`` is
     kept in the file (``shows_nothing``).
     """
-    import matplotlib.pyplot as plt
     import numpy as np
+    from matplotlib.figure import Figure
+    from matplotlib.image import imread
 
-    img = np.asarray(plt.imread(out_png))
+    img = np.asarray(imread(out_png))
     if img.ndim == 2:
         img = np.stack([img, img, img], axis=-1)
     elif img.shape[2] == 1:
@@ -1112,7 +1113,13 @@ def _mpl_retrim_png(
             canvas[..., 3] = 255
     canvas[pad_y : pad_y + h, pad_x : pad_x + w] = img
 
-    fig, ax = plt.subplots(figsize=(5, 5))
+    # A figure of this call's own, not one of pyplot's: frames are re-saved on several
+    # threads at once, and pyplot can hand two threads that ask it for a new figure at
+    # the same moment one figure. Both frames are then drawn on it, and a frame is saved
+    # white or with the other's picture. No list holds this figure, so there is nothing
+    # to close.
+    fig = Figure(figsize=(5, 5))
+    ax = fig.subplots()
     # Avoid default subplot margins so whitespace is not re-cut differently
     # from frame to frame when the PNG is shown with object-fit: contain.
     ax.set_position([0.0, 0.0, 1.0, 1.0])
@@ -1146,7 +1153,6 @@ def _mpl_retrim_png(
 
     metadata = {"Comment": _NOTHING_SHOWN} if nothing_shown else None
     fig.savefig(out_png, dpi=dpi, bbox_inches=None, pad_inches=0, metadata=metadata)
-    plt.close(fig)
 
 
 _ISO_SLIDER_RANK_LO = 2.0
@@ -2537,8 +2543,14 @@ class _RenderPool:
         when one of its processes ended is sent once more, to a new pool; one that had
         begun there only once that pool's processes have ended (``_ended``), else it
         fails: it may still draw there, into the files of the task sent again. That is
-        waited for once for each pool, by a drawing that has failed too: its tasks
-        under way there end before its failure is raised. While none ends, the pool is
+        waited for once for each pool, by a drawing that has failed too, as when a
+        task sent once more is in a pool that breaks again: its tasks under way there
+        end before its failure is raised. A mark that a process of that pool left is
+        removed then, unless the drawing has failed: loky kills what a process started
+        before the process itself, and one that ran in between took the end of its
+        ChimeraX for a failure of its task. A task's own failure whose outcome the pool
+        lost is not told apart from that: the task is drawn again, and fails again
+        unless its failure has passed. While none ends, the pool is
         looked at every ``RENDER_POOL_CHECK_S``: one whose manager thread died is
         ended, and the tasks in it fail, saying why (``_end_if_manager_ended``).
         """
@@ -2595,11 +2607,20 @@ class _RenderPool:
                     i, args, again, executor, token = running.pop(future)
                     began = not token.take()  # one that never began left its token
                     ok, value = _outcome_of(future)
-                    broke = not ok and value[0] == "broken" and not again
+                    broken = not ok and value[0] == "broken"
+                    broke = broken and not again
 
-                    # Once for each pool, whether or not the drawing has failed.
-                    if broke and began and executor not in ended:
+                    # Once for each pool, whether or not the drawing has failed: also
+                    # for a task sent again whose new pool broke too, which fails.
+                    if broken and began and executor not in ended:
                         ended[executor] = self._ended(executor)
+
+                        # loky kills what a process started before the process: one
+                        # that ran in between marked the end of its ChimeraX as a
+                        # failure. The pool has ended and its tasks are sent again:
+                        # they would be skipped for that mark.
+                        if ended[executor] and failure is None:
+                            stop.clear()
 
                     if ok:
                         values[i] = value

@@ -375,6 +375,14 @@ _A_WEB_FONT_ASKED_FOR_AND_A_NOTICE_ABOVE_THE_PAGE_JS = """() => {
 }"""
 
 
+# A window high enough for the legend's share of it (what is left with the same gap under
+# the legend as above it) to hold five categories whatever font the machine has in the
+# place of the web fonts. In a wider one the text above the menu takes more lines (47 px
+# more in DejaVu Sans than in Barlow), and at the usual height the legend then needs more
+# than its share and grows below it, as it is meant to.
+HIGH_WINDOW = (1400, 1100)
+
+
 def _answer_with_a_font(route) -> bool:
     """Answer a request with a font file: one that matplotlib brings along."""
     font = Path(matplotlib.get_data_path(), "fonts", "ttf", "DejaVuSans.ttf")
@@ -435,9 +443,12 @@ class TestPairPlotLegendLayout:
         the page watches nothing: a notice above the page's content stands for that
         here, and has moved the menu down. A font's arrival is the page's cue to put
         the legend where the menu now is. The page's own fonts are refused, so that
-        the late one is the only font on its way."""
+        the late one is the only font on its way: the page is then in a font of the
+        machine's, so it is opened in a window that is high enough in any of those."""
         browser_page.route("https://fonts.g*.com/**", lambda route: route.abort())
-        pair = PairPlotPage(browser_page, dashboard_plain_live_url).open()
+        pair = PairPlotPage(browser_page, dashboard_plain_live_url)
+        pair.resize_window(*HIGH_WINDOW)
+        pair.open()
         before = pair.legend_box()
         with HeldReplies(
             pair.page, "**/a-late-web-font.ttf", answer=_answer_with_a_font

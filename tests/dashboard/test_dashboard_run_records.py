@@ -143,6 +143,7 @@ class TestTheFixtureRunsFingerprint:
 FAILING = """
 import os
 import pathlib
+import threading
 
 import pytest
 
@@ -178,6 +179,11 @@ def test_is_expected_to_fail_and_passes_once():
 def test_ends_its_process(times):
     if attempt(f"ends its process {times}") <= times:
         os._exit(1)
+
+
+def test_waits_for_ever_in_its_first_attempt():
+    if attempt("waits") == 1:
+        threading.Event().wait()
 """
 HERE, ELSEWHERE = "tests/dashboard/test_failing.py", "tests/test_failing_elsewhere.py"
 
@@ -444,6 +450,27 @@ class TestAFailedTestThatIsRunAgain:
             "outcomes": {"passed": 2, "failed": 1, "rerun": 2},
             "run again": tests[:2],
         }
+
+    @pytest.mark.parametrize(
+        "workers", [[], ["-n", "2"]], ids=["one process", "two workers"]
+    )
+    def test_one_that_passed_the_limit_of_pytest_timeout_is_not_run_again(
+        self, failing, workers
+    ) -> None:
+        """As CI runs the tests (``--timeout``). A test that hung is likely to hang
+        again, and pytest-timeout sets its alarm once for all the attempts of a test:
+        a second attempt would wait with no limit at all.
+        """
+        pytest.importorskip("pytest_timeout")
+        test = f"{HERE}::test_waits_for_ever_in_its_first_attempt"
+        limit = ["--timeout=2", "--timeout-method=signal"]
+        result, ledger = failing(test, reruns=2, args=[*limit, *workers])
+        assert {
+            "status": result.ret,
+            "outcomes": result.parseoutcomes(),
+            "ledger": ledger,
+        } == {"status": 1, "outcomes": {"failed": 1}, "ledger": []}
+        result.stdout.fnmatch_lines(["E*Failed: Timeout (>2.0s) from pytest-timeout."])
 
     def test_without_the_variable_no_test_is_run_again(self, failing) -> None:
         result, ledger = failing(f"{HERE}::test_fails_once[a]")

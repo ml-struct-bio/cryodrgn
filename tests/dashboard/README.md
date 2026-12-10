@@ -284,11 +284,11 @@ particles the pages mark. Two runs of the tests whose lines differ did not test 
 to rule out when a journey fails in one of them only. `CRYODRGN_TEST_RECORDS=<folder>` keeps the lines there
 (`fixture-runs.jsonl`); CI sets it, adds the machine and what pip installed (`environment.txt`) and each test's outcome
 and time (`junit-*.xml`), and uploads the folder from every job as `test-records-<os>-py<version>`, whether the job
-passed or failed, beside the reports of its failed browser tests (`browser-reports-<os>-py<version>`).
+passed or failed, beside the reports of its failed tests of this folder (`browser-reports-<os>-py<version>`).
 
 **Tests that are run again.** Without `CRYODRGN_TEST_RERUNS` a test runs once, and that is how to run the tests while
 working on them. With `CRYODRGN_TEST_RERUNS=2`, which CI sets, a test of this folder that fails is run again, up to
-twice (it needs pytest-rerunfailures, one of the dev extras), and a rerun is never silent:
+twice (it needs pytest-rerunfailures at the one version the dev extras name), and a rerun is never silent:
 - each further attempt is listed after the tests, below the failure before it in full, and has a line in
   `reruns.jsonl` in the records; a failed attempt of a browser test leaves its report folder as any failure does
   (`...-attempt2-...` for the second);
@@ -301,6 +301,22 @@ twice (it needs pytest-rerunfailures, one of the dev extras), and a rerun is nev
 In the JUnit file a test that was run again has an entry for each attempt, and the entry of a failed attempt that was
 followed by another holds no failure: the ledger is where to look. A run of the workflow started by hand can leave the
 reruns out (`gh workflow run tests.yml --ref <branch> -f rerun_failed_tests=false`); every failure then fails its job.
+
+**A test that hangs.** In CI, once a test has taken 30 minutes, set-up and teardown included, pytest prints the stacks
+of all the threads of its process to the log and lets the test go on (`-o faulthandler_timeout=1800`; the longest test
+took 913 s at 4.3.2-b7 and about 1,060 s at any tag). That is the place it waits at; which test it is, the log tells by
+the line of a test's start that no line with its outcome follows. The stacks land on the line the log was at, often the
+start of a test of the other worker, and a wait inside Playwright shows as Playwright's event loop, without the test.
+At 45 minutes the test fails with `Failed: Timeout (>2700.0s) from pytest-timeout.` and the line it waited at, and the
+session goes on (`--timeout=2700 --timeout-method=signal`; pytest-timeout is one of the dev extras). A test that failed
+so is not run again, whatever `CRYODRGN_TEST_RERUNS` says: when it was its first attempt, the ledger has no line for
+it. A set-up that tests share and that hung costs the limit once: the tests after it fail at once, with the same
+failure. Without `--timeout` no test has a limit, as before. Neither the stacks nor the limit outlast a test's first
+failure, of whatever kind: its teardown, another attempt, and the clean-up of a test that was stopped at the limit have
+neither. Those, and one long call into compiled code, which a signal does not end, are left to the limit of each of the
+two pytest steps (`timeout-minutes`, 60 and 240). At it GitHub ends the step's shell and fails the job, but not pytest,
+which runs on with all it started until the job ends (`Terminate orphan process` in the log). So the uploads still run,
+as a rule without the JUnit file of that step, which pytest writes as it ends.
 
 **The GPU suite's tiers.** Each runs its own tests and those of the smaller ones. Its time is the script's wall time
 with one pytest worker, every GPU of the machine and the fixture run kept from an earlier run (della-rse's two H100s);

@@ -680,10 +680,16 @@ class TestTrajectoryPageKeepsTheLastChoice:
             traj.wait_state("s.axes.join() === 'z0,z1' && s.busy.indexOf('plot') < 0")
             traj.wait_drawn()  # and the steps the page takes once it is drawn
 
-            if markers == "answered":
-                held.release(0)
-            else:
-                held.fail(0)
+            # The page asks again as soon as the reply is in. Wait for that request
+            # here, before the block ends and takes the page's last route away:
+            # Playwright may never report a request that starts while it does that.
+            with browser_page.expect_request(
+                lambda r: "/analyze_markers?" in r.url and "x=z0" in r.url
+            ):
+                if markers == "answered":
+                    held.release(0)
+                else:
+                    held.fail(0)
 
         traj.wait_state("s.viewer_message === ''")  # the catalog is in, or refused
         traj.settle()

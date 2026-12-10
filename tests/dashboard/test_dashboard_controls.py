@@ -15,7 +15,9 @@ from tests.dashboard.conftest import (
     BROWSER_ON_A_GPU_ENV,
     playwright_route_volume_viewer_render_stub,
 )
-from tests.dashboard.interface_pages import DashboardPage
+from tests.dashboard.interface_pages import VIEWPORT, DashboardPage
+from tests.dashboard.interface_pages.landscape import VolumeLandscapePage
+from tests.dashboard.interface_pages.pairplot import PairPlotPage
 
 # Every visible, enabled control with the point a click would land on, after scrolling
 # it into view, and whether that point belongs to it. Radio buttons and checkboxes are
@@ -147,3 +149,66 @@ class TestEveryPageAsTheBrowserShowsIt:
         internet access lacks the two web fonts and nothing else."""
         elsewhere = census["hosts"] - {census["dashboard"], ""}
         assert elsewhere <= {"fonts.googleapis.com", "fonts.gstatic.com"}
+
+
+# Pages with buttons that are as high as their label, by the driver that opens each.
+BUTTON_PAGES = {"/landscape-volpca": VolumeLandscapePage, "/pairplot": PairPlotPage}
+# Lower than this, a button's label cannot be read (the buttons are 19.8 px and more).
+LOWEST_BUTTON_PX = 12
+
+
+def _too_low(buttons: dict) -> dict:
+    """The buttons that are too low for a label to be read, with their sizes."""
+    return {name: size for name, size in buttons.items() if size[1] < LOWEST_BUTTON_PX}
+
+
+def _heights_that_differ(before: dict, after: dict) -> list:
+    """The buttons whose height is not the same in both, as ``name: sizes -> sizes``."""
+    return [
+        f"{name}: {before[name]} -> {after[name]}"
+        for name in before
+        if name in after and abs(before[name][1] - after[name][1]) > 0.5
+    ]
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("path", list(BUTTON_PAGES))
+class TestButtonsKeepTheirSize:
+    """The dashboard fits each button's label to the button (``cryo_button_autofit.js``).
+    A button that takes its height from its label must come out of that with a height
+    to read and to press, and keep it; sizes are (width, height, font size) in px.
+
+    Each test opens its page in a new tab, one that has not shown the particle explorer:
+    the least height of a button once came from a height that only that page measures
+    (and keeps for the pages opened after it in its tab), and without it such a button
+    was fitted again on every frame, lower each time, down to a label of 3.5 px."""
+
+    def test_a_tab_new_to_the_dashboard_shows_buttons_high_enough_to_read(
+        self, path, browser_page, dashboard_landscape_volpca_live_url
+    ) -> None:
+        driver = BUTTON_PAGES[path](browser_page, dashboard_landscape_volpca_live_url)
+        shown = driver.open().buttons()
+        assert shown, "the page showed no button with a label"
+        too_low = _too_low(shown)
+        assert not too_low, f"too low to read in a new tab: {too_low}"
+
+    def test_a_window_resize_and_back_leaves_each_button_its_height(
+        self, path, browser_page, dashboard_landscape_volpca_live_url
+    ) -> None:
+        """Fitting a button that has been fitted changes nothing: the page fits every
+        button again when the window changes size. The web fonts are refused, so that
+        every fit here measures its label in the same font: a label fitted before they
+        arrive and again after them is another matter."""
+        browser_page.route("https://fonts.g*.com/**", lambda route: route.abort())
+        driver = BUTTON_PAGES[path](browser_page, dashboard_landscape_volpca_live_url)
+        before = driver.open().buttons()
+        driver.resize_window(1160, 780)
+        driver.settle()
+        smaller = driver.buttons()
+        driver.resize_window(**VIEWPORT)
+        driver.settle()
+        after = driver.buttons()
+        assert smaller, "the page showed no button with a label"
+        too_low = _too_low(smaller)
+        assert not too_low, f"too low to read in a smaller window: {too_low}"
+        assert _heights_that_differ(before, after) == []

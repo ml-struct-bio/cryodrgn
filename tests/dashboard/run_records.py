@@ -50,6 +50,9 @@ RERUNFAILURES = ("rerunfailures", "pytest_rerunfailures")
 
 # The tests a session may run again, as pytest names them from the repository's root.
 DASHBOARD_TESTS = "tests/dashboard/"
+# What a test that passed the limit of pytest-timeout (``--timeout``) fails with, as
+# pytest-rerunfailures reads a failure: the exception's name, then its message.
+TIMED_OUT = r"Failed: Timeout \(>.+\) from pytest-timeout"
 
 
 def fixture_run_fingerprint(workdir: str, epoch: int) -> dict:
@@ -137,7 +140,7 @@ def pytest_configure(config) -> None:
     if not any(map(config.pluginmanager.hasplugin, RERUNFAILURES)):
         raise pytest.UsageError(
             f"{RERUNS_ENV}={reruns} needs pytest-rerunfailures, which runs the tests"
-            " again; it is among the dev extras (pip install pytest-rerunfailures)"
+            " again; it is among the dev extras, at the version pyproject.toml names"
         )
 
     # After the records above: what is registered later prints later, and the tests
@@ -259,7 +262,10 @@ class Reruns:
     no test again, as a commit that breaks many tests would else take three times as
     long to say so.
 
-    A test that must not be run again says so: ``@pytest.mark.flaky(reruns=0)``.
+    A test that must not be run again says so: ``@pytest.mark.flaky(reruns=0)``. One
+    that passed the limit of pytest-timeout (``--timeout``, which CI sets) is not run
+    again either: it would wait as long once more, and with no limit at all, as that
+    plugin sets its alarm once for a test and drops it at the test's first failure.
     """
 
     def __init__(self, config, reruns: int, budget: int) -> None:
@@ -287,7 +293,9 @@ class Reruns:
             and item.get_closest_marker("flaky") is None
             and len(self._again_here) <= self.budget
         ):
-            item.add_marker(pytest.mark.flaky(reruns=self.reruns))
+            item.add_marker(
+                pytest.mark.flaky(reruns=self.reruns, rerun_except=TIMED_OUT)
+            )
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_fixture_setup(self, fixturedef, request):

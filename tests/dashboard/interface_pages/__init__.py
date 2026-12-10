@@ -60,6 +60,38 @@ _FONTS_IN_JS = """(patience) => new Promise(function (done) {
   })();
 })"""
 
+# Resolves with each visible button whose label the page has fitted to it
+# (``cryo_button_autofit.js`` leaves its mark on those): its width, height and font size,
+# once none of them has changed for ``frames`` frames in a row and for 300 ms (after a
+# window resize the page waits 120 ms before it fits the labels again). Resolves with
+# null when ``patience`` ms pass first, by a timer: a browser that has stopped drawing
+# frames still runs those.
+_BUTTONS_AT_REST_JS = """([frames, patience]) => new Promise(function (done) {
+  function look() {
+    var seen = {};
+    Array.prototype.forEach.call(document.querySelectorAll('button'), function (b) {
+      var label = (b.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!label || !b.dataset.cryoFitButtonsLastFont) return;
+      if (!b.checkVisibility({ checkVisibilityCSS: true })) return;
+      var box = b.getBoundingClientRect();
+      var name = b.id ? '#' + b.id : label;
+      while (name in seen) name += ' (another)';
+      seen[name] = [box.width, box.height, parseFloat(getComputedStyle(b).fontSize)]
+        .map(function (px) { return Math.round(px * 10) / 10; });
+    });
+    return JSON.stringify(seen);
+  }
+  var last = look(), unchanged = 0, since = performance.now();
+  setTimeout(function () { done(null); }, patience);
+  (function nextFrame() {
+    var now = look();
+    if (now !== last) { last = now; unchanged = 0; since = performance.now(); }
+    else unchanged += 1;
+    if (unchanged >= frames && performance.now() - since >= 300) return done(JSON.parse(now));
+    requestAnimationFrame(nextFrame);
+  })();
+})"""
+
 _TRACE_JS = """([plotId, index, keys]) => {
   var gd = document.getElementById(plotId);
   var trace = gd && gd.data ? gd.data[index] : null;
@@ -167,6 +199,16 @@ class DashboardPage:
     def state(self) -> dict:
         return self.page.evaluate(self.STATE_JS)
 
+    def buttons(self) -> dict:
+        """Each visible button whose label the page fits to it, by its id or its
+        label: its width, its height and the size of its label, in px, once the page
+        has stopped changing any of them."""
+        self.wait_for_fonts()
+        found = self.page.evaluate(_BUTTONS_AT_REST_JS, [20, self.timeout_ms])
+        if found is None:
+            raise PageStuck("the page went on changing the sizes of its buttons")
+        return {name: tuple(sizes) for name, sizes in found.items()}
+
     def text(self, selector: str) -> str:
         return (self.page.locator(selector).first.text_content() or "").strip()
 
@@ -187,6 +229,10 @@ class DashboardPage:
 
     def click(self, selector: str) -> None:
         self.page.locator(selector).first.click()
+
+    def resize_window(self, width: int, height: int) -> None:
+        """Give the window another size, as a user who drags its edge does."""
+        self.page.set_viewport_size({"width": width, "height": height})
 
     @contextmanager
     def answering(self, text: str | None):

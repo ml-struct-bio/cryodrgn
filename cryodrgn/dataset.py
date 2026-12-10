@@ -28,6 +28,12 @@ from torch.utils.data.sampler import BatchSampler, RandomSampler, SequentialSamp
 
 logger = logging.getLogger(__name__)
 
+#: Orders in which the tilts of a series can be assumed to have been collected
+#: (see ``TiltSeriesData``). The first is the default. The commands write its
+#: name out as the default of ``--tilt-scheme``, because the dashboard's command
+#: builder reads defaults from their source and takes literals only.
+TILT_SCHEMES = ("hagen", "paired")
+
 
 def _ht2_center_numpy(img: np.ndarray) -> np.ndarray:
     """Centered Hartley transform used for drgnai's scale factor.
@@ -203,8 +209,15 @@ class TiltSeriesData(ImageDataset):
         angle_per_tilt=None,
         tilt_axis_angle=0.0,
         stack_tilts=False,
+        tilt_scheme=TILT_SCHEMES[0],
         **kwargs,
     ):
+        if tilt_scheme not in TILT_SCHEMES:
+            raise ValueError(
+                f"Unknown tilt scheme `{tilt_scheme}`: "
+                f"choose one of {', '.join(TILT_SCHEMES)}."
+            )
+
         # Note: ind is the indices of the *tilts*, not the particles
         super().__init__(tiltstar, ind=ind, **kwargs)
 
@@ -261,32 +274,41 @@ class TiltSeriesData(ImageDataset):
         self.stack_tilts = stack_tilts
         self.subtomogram_averaging = bool(stack_tilts)
 
-        # Geometric tilt of dose-rank i. Positive steps come in pairs before the
-        # matching negative pair: 0, +a, +2a, -a, -2a, +3a, +4a, ...
-        # That is the schedule whose magnitudes match _rlnAngleTilt on the
-        # purified-yeast tilt series. The Hagen alternation (0, +a, -a, +2a, -2a)
-        # assigns those images to the wrong projection direction.
+        # Geometric tilt of dose-rank i. It comes from the tilt scheme, not from
+        # the star file. The default, `hagen`, is the dose-symmetric scheme of
+        # Hagen, Wan, Briggs J. Struct. Biol. 2017: 0, +a, -a, -2a, +2a, +3a,
+        # -3a, ... cryoDRGN 4.3.1 and earlier took the sizes of its angles for
+        # dose weighting. In `paired`, positive steps come in pairs before the
+        # matching negative pair: 0, +a, +2a, -a, -2a, +3a, +4a, ... That is the
+        # schedule whose magnitudes match _rlnAngleTilt on the purified-yeast
+        # tilt series. With the wrong scheme, `abinit` assigns images to the
+        # wrong projection direction, and dose weighting takes the cosine of the
+        # wrong angle.
+        self.tilt_scheme = tilt_scheme
         self.tilt_angles = None
         self.tilt_rots = None
         self.tilt_scheme_angles = None
         if angle_per_tilt is not None:
             rank_np = self.tilt_numbers.detach().cpu().numpy().astype(int)
-            full_scheme = self._paired_tilt_scheme(
-                int(rank_np.max()) + 1, angle_per_tilt
+            full_scheme = self.tilt_scheme_degrees(
+                tilt_scheme, int(rank_np.max()) + 1, angle_per_tilt
             )
             self.tilt_angles = torch.tensor(
                 np.abs(full_scheme)[rank_np], dtype=torch.float32, device=self.device
             )
-            tilt_scheme = self._paired_tilt_scheme(self.ntilts, angle_per_tilt)
+            scheme_angles = self.tilt_scheme_degrees(
+                tilt_scheme, self.ntilts, angle_per_tilt
+            )
             logger.info(
-                "Tilt scheme (deg, dose order): %s",
-                np.array2string(np.asarray(tilt_scheme), precision=2),
+                "Tilt scheme `%s` (deg, dose order): %s",
+                tilt_scheme,
+                np.array2string(np.asarray(scheme_angles), precision=2),
             )
             tilt_rots = [
-                self.tilt_rotation_matrix(tilt_axis_angle, t) for t in tilt_scheme
+                self.tilt_rotation_matrix(tilt_axis_angle, t) for t in scheme_angles
             ]
             self.tilt_rots = torch.tensor(np.stack(tilt_rots)).float()
-            self.tilt_scheme_angles = torch.tensor(tilt_scheme).float()
+            self.tilt_scheme_angles = torch.tensor(scheme_angles).float()
 
     @staticmethod
     def tilt_rotation_matrix(tilt_axis_angle_deg: float, tilt_deg: float) -> np.ndarray:
@@ -324,6 +346,38 @@ class TiltSeriesData(ImageDataset):
             "Cannot order tilts: the star file has none of "
             "_rlnMicrographPreExposure, _rlnCtfBfactor, or _rlnCtfScalefactor."
         )
+
+    @classmethod
+    def tilt_scheme_degrees(
+        cls, tilt_scheme: str, n_tilts: int, angle_per_tilt: float
+    ) -> list[float]:
+        """Stage tilt, in degrees, of the first ``n_tilts`` images in dose order."""
+        if tilt_scheme == "hagen":
+            return cls._hagen_tilt_scheme(n_tilts, angle_per_tilt)
+        if tilt_scheme == "paired":
+            return cls._paired_tilt_scheme(n_tilts, angle_per_tilt)
+        raise ValueError(
+            f"Unknown tilt scheme `{tilt_scheme}`: "
+            f"choose one of {', '.join(TILT_SCHEMES)}."
+        )
+
+    @staticmethod
+    def _hagen_tilt_scheme(n_tilts: int, angle_per_tilt: float) -> list[float]:
+        """0, +a, -a, -2a, +2a, +3a, -3a, -4a, +4a, ... truncated to ``n_tilts``.
+
+        The size of the angle at dose rank ``i`` is ``a * ceil(i / 2)``, which is
+        what cryoDRGN 4.3.1 and earlier took from this scheme for dose weighting.
+        """
+        if n_tilts <= 0:
+            return list()
+
+        tilt = [0.0]
+        step = float(angle_per_tilt)
+        for i in range(1, n_tilts):
+            sign = 1.0 if (i // 2) % 2 == 0 else -1.0
+            tilt.append(sign * step * ((i + 1) // 2))
+
+        return tilt
 
     @staticmethod
     def _paired_tilt_scheme(n_tilts: int, angle_per_tilt: float) -> list[float]:
@@ -374,7 +428,7 @@ class TiltSeriesData(ImageDataset):
         }
 
     def get_tilting_func(self):
-        """Expand a particle rotation across the dose-symmetric tilt scheme."""
+        """Expand a particle rotation across the tilts of the tilt scheme."""
         if self.tilt_rots is None:
             raise ValueError(
                 "angle_per_tilt is required to build the subtomogram tilt scheme."

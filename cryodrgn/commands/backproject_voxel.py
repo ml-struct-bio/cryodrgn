@@ -173,6 +173,15 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         default=3,
         help="Tilt angle increment per tilt in degrees (default: %(default)s)",
     )
+    group.add_argument(
+        "--tilt-scheme",
+        choices=dataset.TILT_SCHEMES,
+        default="hagen",
+        help="Tilt scheme, the order in which the tilts of each series were "
+        "collected: `hagen` is the dose-symmetric scheme 0, +a, -a, -2a, +2a, "
+        "+3a, ... and `paired` is 0, +a, +2a, -a, -2a, +3a, +4a, ..., where a is "
+        "--angle-per-tilt (default: %(default)s)",
+    )
 
 
 def add_slice(volume, counts, ff_coord, ff, D, ctf_mul):
@@ -274,6 +283,7 @@ def main(args: argparse.Namespace) -> None:
             lazy=args.lazy,
             dose_per_tilt=args.dose_per_tilt,
             angle_per_tilt=args.angle_per_tilt,
+            tilt_scheme=args.tilt_scheme,
             device=device,
         )
     else:

@@ -566,6 +566,15 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         "Required for subtomogram averaging.",
     )
     group.add_argument(
+        "--tilt-scheme",
+        choices=dataset.TILT_SCHEMES,
+        default="hagen",
+        help="Tilt scheme, the order in which the tilts of each series were "
+        "collected: `hagen` is the dose-symmetric scheme 0, +a, -a, -2a, +2a, "
+        "+3a, ... and `paired` is 0, +a, +2a, -a, -2a, +3a, +4a, ..., where a is "
+        "--angle-per-tilt (default: %(default)s).",
+    )
+    group.add_argument(
         "--ntilts-pose-search",
         type=int,
         default=None,
@@ -823,6 +832,7 @@ class ModelTrainer:
                 ind=self.index,
                 dose_per_tilt=self.configs.dose_per_tilt,
                 angle_per_tilt=self.configs.angle_per_tilt,
+                tilt_scheme=self.configs.tilt_scheme,
                 tilt_axis_angle=self.configs.tilt_axis_angle,
                 stack_tilts=True,
                 norm=data_norm,
@@ -2022,6 +2032,7 @@ def main(args: argparse.Namespace) -> None:
         n_tilts=args.ntilts,
         dose_per_tilt=args.dose_per_tilt,
         angle_per_tilt=args.angle_per_tilt,
+        tilt_scheme=args.tilt_scheme,
         n_tilts_pose_search=args.ntilts_pose_search,
         average_over_tilts=args.average_over_tilts,
         tilt_axis_angle=args.tilt_axis_angle,

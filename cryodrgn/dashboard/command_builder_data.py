@@ -389,6 +389,7 @@ ABINIT_GROUPS: list[Group] = [
             _num("ab_ntilts", ["--ntilts"], "11"),
             _num("ab_dose_per_tilt", ["-d", "--dose-per-tilt"]),
             _num("ab_angle_per_tilt", ["-a", "--angle-per-tilt"]),
+            _select("ab_tilt_scheme", ["--tilt-scheme"], ["hagen", "paired"]),
             _num("ab_ntilts_pose_search", ["--ntilts-pose-search"]),
             _flag("ab_average_over_tilts", ["--average-over-tilts"]),
             _num("ab_tilt_axis_angle", ["--tilt-axis-angle"], "0"),
@@ -445,6 +446,7 @@ TRAIN_VAE_GROUPS: list[Group] = [
             _num("vae_tdim", ["--tdim"], "1024"),
             _num("vae_dose_per_tilt", ["-d", "--dose-per-tilt"]),
             _num("vae_angle_per_tilt", ["-a", "--angle-per-tilt"], "3"),
+            _select("vae_tilt_scheme", ["--tilt-scheme"], ["hagen", "paired"]),
         ],
     ),
     _g(
@@ -707,6 +709,7 @@ BACKPROJECT_VOXEL_GROUPS: list[Group] = [
             _flag("bpv_force_ntilts", ["--force-ntilts"]),
             _num("bpv_dose_per_tilt", ["-d", "--dose-per-tilt"]),
             _num("bpv_angle_per_tilt", ["-a", "--angle-per-tilt"], "3"),
+            _select("bpv_tilt_scheme", ["--tilt-scheme"], ["hagen", "paired"]),
         ],
     ),
 ]

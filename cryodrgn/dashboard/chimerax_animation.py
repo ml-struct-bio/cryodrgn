@@ -2546,7 +2546,9 @@ class _RenderPool:
         waited for once for each pool, by a drawing that has failed too, as when a
         task sent once more is in a pool that breaks again: its tasks under way there
         end before its failure is raised. A mark that a process of that pool left is
-        removed then, unless the drawing has failed: loky kills what a process started
+        removed then, unless the drawing has failed: the tasks that are sent once more
+        would be skipped for it, while one that was sent once more already fails and
+        has its failure marked anew. loky kills what a process started
         before the process itself, and one that ran in between took the end of its
         ChimeraX for a failure of its task. A task's own failure whose outcome the pool
         lost is not told apart from that: the task is drawn again, and fails again
@@ -2617,8 +2619,9 @@ class _RenderPool:
 
                         # loky kills what a process started before the process: one
                         # that ran in between marked the end of its ChimeraX as a
-                        # failure. The pool has ended and its tasks are sent again:
-                        # they would be skipped for that mark.
+                        # failure. The pool has ended, and those of its tasks that
+                        # are sent again would be skipped for that mark. One that
+                        # was sent again already fails below, and sets the mark anew.
                         if ended[executor] and failure is None:
                             stop.clear()
 

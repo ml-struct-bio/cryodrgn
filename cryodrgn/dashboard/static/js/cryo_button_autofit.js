@@ -12,15 +12,40 @@
     //   globalMinBtnHeight = round(max(refHeights) * 0.77)
     var GLOBAL_MIN_BTN_HEIGHT_FRAC = 0.77;
     var GLOBAL_MIN_BTN_SESSION_KEY = "cryoDashGlobalMinBtnHeightPx";
+    // The higher of those two buttons is 2.69rem high (two lines of 0.72rem at 1.2
+    // between 0.48rem of padding). A page without them goes by that, so that its buttons
+    // have the same least heights in a tab that never showed the particle explorer.
+    var GLOBAL_MIN_BTN_REF_HEIGHT_REM = 2.69;
     var globalMinBtnHeightPx = null;
     var globalMinLoadedFromSession = false;
     var FIT_MIN_FONT_PX = 4;
     var FIT_MAX_FONT_PX = 240;
     var FIT_OVERFLOW_TOL_PX = 0.75;
+    // A fit that changes the box it measured is made again at once, this often at most.
+    var FIT_MAX_PASSES = 24;
 
     function parseFinitePx(v) {
       var n = parseFloat(v || "");
       return isFinite(n) && n > 0 ? n : null;
+    }
+
+    function fallbackGlobalMinBtnHeightPx() {
+      var rootFontPx = null;
+      try {
+        rootFontPx = parseFinitePx(window.getComputedStyle(document.documentElement).fontSize);
+      } catch (e) {
+        rootFontPx = null;
+      }
+      return Math.round((rootFontPx || 16) * GLOBAL_MIN_BTN_REF_HEIGHT_REM * GLOBAL_MIN_BTN_HEIGHT_FRAC);
+    }
+
+    // A height far from the one the style sheet leads to was not measured on a page of
+    // this dashboard as it is shown now (a stale or foreign stored value, reference
+    // buttons that were not laid out yet): buttons held to it would be slivers or giants.
+    // The reference buttons are a third higher when their labels take three lines.
+    function plausibleGlobalMinBtnHeightPx(v) {
+      var expected = fallbackGlobalMinBtnHeightPx();
+      return v != null && isFinite(v) && v >= expected / 1.5 && v <= expected * 1.5 ? v : null;
     }
 
     function loadGlobalMinBtnHeightFromSession() {
@@ -28,7 +53,7 @@
       globalMinLoadedFromSession = true;
       try {
         var v = sessionStorage.getItem(GLOBAL_MIN_BTN_SESSION_KEY);
-        globalMinBtnHeightPx = parseFinitePx(v);
+        globalMinBtnHeightPx = plausibleGlobalMinBtnHeightPx(parseFinitePx(v));
       } catch (e) {}
       return globalMinBtnHeightPx;
     }
@@ -58,13 +83,14 @@
       if (globalMinBtnHeightPx != null && isFinite(globalMinBtnHeightPx) && globalMinBtnHeightPx > 0) {
         return globalMinBtnHeightPx;
       }
-      var computed = computeGlobalMinBtnHeightFromParticleExplorerRefs();
+      var computed = plausibleGlobalMinBtnHeightPx(computeGlobalMinBtnHeightFromParticleExplorerRefs());
       if (computed != null && isFinite(computed) && computed > 0) {
         globalMinBtnHeightPx = computed;
         try { sessionStorage.setItem(GLOBAL_MIN_BTN_SESSION_KEY, String(computed)); } catch (e2) {}
         return globalMinBtnHeightPx;
       }
-      return null;
+      // Not kept: the explorer measures its own buttons once they are laid out.
+      return fallbackGlobalMinBtnHeightPx();
     }
 
     function isPlotlyButton(btn) {
@@ -185,7 +211,44 @@
       return !!(btn && btn.closest && btn.closest(".cryo-file-browser-bar"));
     }
 
-    function fitButtonLabel(btn) {
+    // The font size and inset a button had before its first fit.
+    var LABEL_STYLES = ["fontSize", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight"];
+    var labelStylesBeforeFit = window.WeakMap ? new WeakMap() : null;
+
+    // Returns whether the button had been fitted before (and now is as it was before that).
+    function restoreLabelStylesBeforeFit(btn) {
+      if (!labelStylesBeforeFit) return false;
+      var before = labelStylesBeforeFit.get(btn);
+      var known = !!before;
+      if (!known) {
+        before = {};
+        labelStylesBeforeFit.set(btn, before);
+      }
+      for (var i = 0; i < LABEL_STYLES.length; i++) {
+        if (known) btn.style[LABEL_STYLES[i]] = before[LABEL_STYLES[i]];
+        else before[LABEL_STYLES[i]] = btn.style[LABEL_STYLES[i]];
+      }
+      return known;
+    }
+
+    // The label's font size and the room it has: the button's box inside border and
+    // padding, which is what the observer below watches.
+    function measureLabel(btn) {
+      var rect = btn.getBoundingClientRect();
+      var cs = window.getComputedStyle(btn);
+      var px = function(v) { var n = parseFloat(v || ""); return isFinite(n) ? n : 0; };
+      return {
+        font: px(cs.fontSize),
+        height: rect.height - px(cs.paddingTop) - px(cs.paddingBottom)
+          - px(cs.borderTopWidth) - px(cs.borderBottomWidth),
+        width: rect.width - px(cs.paddingLeft) - px(cs.paddingRight)
+          - px(cs.borderLeftWidth) - px(cs.borderRightWidth)
+      };
+    }
+
+    // One pass: fits the label into the box the button has now. Returns the label as it
+    // was before, or nothing when the button is not one to fit or is as the last pass left it.
+    function fitButtonLabelOnce(btn, isFirstPass) {
       if (!btn || btn.nodeType !== 1) return;
       if (btn.classList && btn.classList.contains("btn-copy")) return;
       if (isVolumeSliderTickButton(btn)) return;
@@ -264,6 +327,16 @@
       ) {
         return;
       }
+
+      // Start from the label as the style sheet has it, not from what the last fit left:
+      // a button in the same place then ends the same, however it came there.
+      if (isFirstPass && restoreLabelStylesBeforeFit(btn)) {
+        rect = btn.getBoundingClientRect();
+        h = rect.height;
+        w = rect.width;
+        if (!(h > 2 && w > 2)) return;
+      }
+      var labelBefore = measureLabel(btn);
 
       btn.dataset.cryoFitButtonsBusy = "1";
 
@@ -393,6 +466,36 @@
         btn.style.width = origWidth;
         btn.style.boxSizing = origBoxSizing;
       }
+      return labelBefore;
+    }
+
+    // A button whose height or width comes from its label has another box after a pass:
+    // the label is smaller, and so is the inset. The observer below saw that and had the
+    // button fitted again in the next frame, and so on, lower each time, down to the
+    // smallest font where no minimum height stopped it. The passes are made here instead,
+    // until one changes nothing, and the box that is left is remembered: fitting the
+    // button again, from the observer or after a window resize, then changes nothing.
+    function fitButtonLabel(btn) {
+      var fitted = false;
+      for (var pass = 0; pass < FIT_MAX_PASSES; pass++) {
+        var before = fitButtonLabelOnce(btn, pass === 0);
+        if (!before) break;
+        fitted = true;
+        var after = measureLabel(btn);
+        // The same font in the same room: the pass changed the inset alone, and another
+        // would only take more of the box away.
+        if (
+          Math.abs(after.font - before.font) < 0.005
+          && Math.abs(after.height - before.height) < 0.5
+          && Math.abs(after.width - before.width) < 0.5
+        ) {
+          break;
+        }
+      }
+      if (!fitted) return;
+      var box = btn.getBoundingClientRect();
+      btn.dataset.cryoFitButtonsLastH = box.height.toFixed(1);
+      btn.dataset.cryoFitButtonsLastW = box.width.toFixed(1);
     }
 
     var pending = new Set();

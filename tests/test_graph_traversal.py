@@ -74,16 +74,15 @@ def test_no_path(tmpdir, ind1, ind2):
     zvals_fl = os.path.join(pytest.DATADIR, "zvals_het-8_4k.pkl")
     outtxt_fl = tmpdir / "z-path.txt"
     outind_fl = tmpdir / "z-path-indices.txt"
-    out, err = run_command(
-        f"cryodrgn graph_traversal {zvals_fl} --anchors {ind1} {ind2} "
-        f"--max-neighbors=7 --avg-neighbors=3 "
-        f"--outtxt {outtxt_fl} --outind {outind_fl} --verbose"
-    )
-    assert err == ""
+    with pytest.raises(ValueError, match=f"Could not find a {ind1}->{ind2} path!"):
+        run_command(
+            f"cryodrgn graph_traversal {zvals_fl} --anchors {ind1} {ind2} "
+            f"--max-neighbors=7 --avg-neighbors=3 "
+            f"--outtxt {outtxt_fl} --outind {outind_fl} --verbose"
+        )
 
     assert not outtxt_fl.isfile()
     assert not outind_fl.isfile()
-    assert out.strip().endswith(f"Could not find a {ind1}->{ind2} path!")
 
 
 def test_fidelity_large(tmpdir):

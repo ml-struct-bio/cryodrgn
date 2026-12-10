@@ -1,7 +1,7 @@
 """Parse contrast transfer function values from a RELION .star file into separate file.
 
 This command is often used as a part of preparing inputs for training commands such as
-`train_vae` and `abinit_homo` when particles are coming from a .star file.
+`train_vae` and `abinit` when particles are coming from a .star file.
 
 Example usage
 -------------

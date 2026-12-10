@@ -528,10 +528,10 @@ class _Worker:
             if self.alive():
                 self.process.stopped = "closed" if self.closed else "stopped"
                 self.process.kill()
-                try:  # not for ever: a process stuck in the GPU's driver ends later
+                try:
                     self.process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    pass
+                    pass  # not for ever: a process stuck in the GPU's driver ends later
 
 
 class _Shares:
@@ -547,7 +547,7 @@ class _Shares:
         try:
             result = worker.call(fn, args, kwargs, begin=lambda: self._begin(i))
             self.futures[i].set_result(result)
-        except BaseException as err:
+        except BaseException as err:  # none is lost: results() raises it in the caller
             with self._lock:
                 self._failed = True
             self.futures[i].set_exception(err)

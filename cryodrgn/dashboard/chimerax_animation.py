@@ -2277,7 +2277,7 @@ def _outcome_of(future) -> tuple:
         ok, value, found = future.result()
     except BrokenProcessPool as err:
         return False, ("broken", f"A render process ended while it drew: {err}")
-    except BaseException as err:
+    except BaseException as err:  # also a Ctrl-C that loky sends back from a process
         return False, ("error", f"The render did not run ({type(err).__name__}): {err}")
 
     for cx in found:

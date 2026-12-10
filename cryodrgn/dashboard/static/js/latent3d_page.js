@@ -457,7 +457,7 @@
       panel.style.removeProperty("--pair-legend-middle-w");
     }
     scheduleLatent3dLegendHeadingTitleFit();
-    if (typeof latent3dColorLegend !== "undefined" && latent3dColorLegend) {
+    if (latent3dColorLegend) {
       if (typeof latent3dColorLegend.fitDiscreteSwitchColumnWidths === "function") {
         latent3dColorLegend.fitDiscreteSwitchColumnWidths();
       }

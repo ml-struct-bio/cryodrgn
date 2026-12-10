@@ -229,14 +229,14 @@
     } else {
       panel.style.removeProperty("--pair-legend-middle-w");
     }
-    if (typeof pairColorLegend !== "undefined" && pairColorLegend) {
+    if (pairColorLegend) {
       if (typeof pairColorLegend.fitDiscreteSwitchColumnWidths === "function") {
         pairColorLegend.fitDiscreteSwitchColumnWidths();
       }
       growPairLegendForDiscreteCells();
-      if (sw) void sw.offsetHeight;
+      void sw.offsetHeight;
       growPairLegendForDiscreteCells();
-      if (sw) sw.style.maxHeight = "none";
+      sw.style.maxHeight = "none";
       if (typeof pairColorLegend.scheduleInvertTypographyFit === "function") {
         pairColorLegend.scheduleInvertTypographyFit();
       }

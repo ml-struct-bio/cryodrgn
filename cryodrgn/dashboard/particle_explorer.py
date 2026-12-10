@@ -1178,11 +1178,11 @@ def _chimerax_png_bytes_from_mrc_paths(
 
     level = resolve_chimerax_volume_level(vol_files[0], volume_level)
     if level is None:
-        # Not ChimeraX's sdLevel 2, a level of each volume's own. A first file that
-        # cannot be read is left to ChimeraX, which says why.
+        # Not ChimeraX's sdLevel 2, a level of each volume's own.
         try:
             level = mrc_iso_metadata(vol_files[0])["level"]
         except Exception:
+            # A first file that cannot be read is left to ChimeraX, which says why.
             pass
 
     cc = max(1, min(int(chimerax_cpus), 32))

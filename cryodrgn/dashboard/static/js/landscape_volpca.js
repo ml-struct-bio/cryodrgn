@@ -6,13 +6,8 @@
   }
   var postJson = SHARED.postJson;
   var plotlyTraceLength = SHARED.plotlyTraceLength;
-  var normalizeViewDegrees = SHARED.normalizeViewDegrees;
-  var mat3Identity = SHARED.mat3Identity;
-  var mat3Mul = SHARED.mat3Mul;
-  var mat3ForAxisTurn = SHARED.mat3ForAxisTurn;
   var shufflePick = SHARED.shufflePick;
   var montageLabelAt = SHARED.montageLabelAt;
-  var validateViewMatrixText = SHARED.validateViewMatrixText;
   var attachOverlayClock = SHARED.attachOverlayClock;
 
   var gd = document.getElementById("volsketch");
@@ -354,7 +349,6 @@
   var syncRandomSelButton = viewGifControls.syncRandomSelButton;
   var applyViewMatrixFromField = viewGifControls.applyViewMatrixFromField;
   var applyViewRotation = viewGifControls.applyViewRotation;
-  var clearAppliedViewMatrix = viewGifControls.clearAppliedViewMatrix;
   var syncViewMatrixField = viewGifControls.syncViewMatrixField;
   var animationsEnabled = viewGifControls.animationsEnabled;
   var currentViewRotationPayload = viewGifControls.currentViewRotationPayload;

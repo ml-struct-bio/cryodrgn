@@ -981,11 +981,11 @@ def analyze_volumes_chimerax_batch_payload(
     level = resolve_chimerax_volume_level(entries[0]["path"], volume_level)
     iso_fields: dict = {}
     if level is None:
-        # Not ChimeraX's sdLevel 2, a level of each volume's own. A first file that
-        # cannot be read is left to ChimeraX, which says why.
+        # Not ChimeraX's sdLevel 2, a level of each volume's own.
         try:
             iso_fields = chimerax_iso_response_fields(entries[0]["path"])
         except Exception:
+            # A first file that cannot be read is left to ChimeraX, which says why.
             pass
 
         level = iso_fields.get("iso_level")

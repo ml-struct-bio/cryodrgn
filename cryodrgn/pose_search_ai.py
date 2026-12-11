@@ -79,6 +79,11 @@ def rot_2d_tensor(angles, out_d, device):
     rot[..., 0, 1] = -torch.sin(angles)
     rot[..., 1, 0] = torch.sin(angles)
     rot[..., 1, 1] = torch.cos(angles)
+    if out_d == 3:
+        # A rotation about the beam axis. With 0 here the product with a base
+        # rotation is singular, and the tilt applied afterwards loses the
+        # out-of-plane part of every tilted base-grid slice.
+        rot[..., 2, 2] = 1.0
     return rot
 
 
@@ -449,24 +454,17 @@ def opt_theta_trans(
             :, : ps_params["n_tilts_pose_search"]
         ]  # [batch_size, n_tilts, D, D]
         n_tilts_out = images.shape[1]
-        if ps_params["average_over_tilts"]:
-            tilts = torch.mean(tilts, 1)  # [batch_size, D, D]
-            ctf_selected = ctf_i[:, 0] if ctf_i is not None else None
-            gt_trans_selected = gt_trans[:, 0] if gt_trans is not None else None
-            apply_tilting_scheme = False
-            n_tilts = 1
-        else:
-            n_tilts = tilts.shape[1]
-            tilts = tilts.reshape(-1, *tilts.shape[-2:])  # [batch_size * n_tilts, D, D]
-            ctf_selected = ctf_i[:, : ps_params["n_tilts_pose_search"]].reshape(
-                -1, *ctf_i.shape[-2:]
-            )
-            gt_trans_selected = (
-                gt_trans[:, : ps_params["n_tilts_pose_search"]].reshape(-1, 2)
-                if gt_trans is not None
-                else None
-            )  # [batch_size * n_tilts, 2]
-            apply_tilting_scheme = True
+        n_tilts = tilts.shape[1]
+        tilts = tilts.reshape(-1, *tilts.shape[-2:])  # [batch_size * n_tilts, D, D]
+        ctf_selected = ctf_i[:, : ps_params["n_tilts_pose_search"]].reshape(
+            -1, *ctf_i.shape[-2:]
+        )
+        gt_trans_selected = (
+            gt_trans[:, : ps_params["n_tilts_pose_search"]].reshape(-1, 2)
+            if gt_trans is not None
+            else None
+        )  # [batch_size * n_tilts, 2]
+        apply_tilting_scheme = True
     else:
         tilts = images  # [batch_size, D, D]
         subtomogram_averaging = False
@@ -501,7 +499,7 @@ def opt_theta_trans(
 
     # On the tilt path the base grid's coordinates stay shared by the batch (not copied per particle): compute_err
     # evaluates them with HyperVolume.forward_shared, one positional encoding for the batch and z per particle.
-    # Single-particle images and --average-over-tilts keep one copy of the grid per particle.
+    # Single-particle images keep one copy of the grid per particle.
     if z is not None and not (
         apply_tilting_scheme and hasattr(model.hypervolume, "forward_shared")
     ):

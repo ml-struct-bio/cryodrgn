@@ -391,7 +391,6 @@ ABINIT_GROUPS: list[Group] = [
             _num("ab_angle_per_tilt", ["-a", "--angle-per-tilt"]),
             _select("ab_tilt_scheme", ["--tilt-scheme"], ["hagen", "paired"]),
             _num("ab_ntilts_pose_search", ["--ntilts-pose-search"]),
-            _flag("ab_average_over_tilts", ["--average-over-tilts"]),
             _num("ab_tilt_axis_angle", ["--tilt-axis-angle"], "0"),
             _flag_false(
                 "ab_dose_exposure_correction", ["--no-dose-exposure-correction"]

@@ -581,11 +581,6 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         help="Number of tilts used during pose search " "(default: --ntilts).",
     )
     group.add_argument(
-        "--average-over-tilts",
-        action="store_true",
-        help="Average the kept tilts before pose search.",
-    )
-    group.add_argument(
         "--tilt-axis-angle",
         type=float,
         default=0.0,
@@ -648,6 +643,13 @@ class ModelTrainer:
 
     # options for optimizers to use
     optim_types = {"adam": torch.optim.Adam, "lbfgs": torch.optim.LBFGS}
+    # The options that set the learning rate of each group of each optimizer.
+    lr_options = {
+        "hypervolume": ["--lr"],
+        "pose_table": ["--lr-rot-table", "--lr-trans-table"],
+        "conf_encoder": ["--lr-conf-encoder"],
+        "conf_table": ["--lr-conf-table"],
+    }
 
     # placeholders for runtimes
     run_phases = [
@@ -813,14 +815,6 @@ class ModelTrainer:
                     "n_tilts_pose_search must be smaller than or equal to n_tilts."
                 )
 
-            if (
-                self.configs.average_over_tilts
-                and self.configs.n_tilts_pose_search % 2 == 0
-            ):
-                raise ValueError(
-                    "n_tilts_pose_search must be odd to use --average-over-tilts."
-                )
-
             self.logger.info(
                 "Subtomogram averaging with "
                 f"{self.configs.n_tilts} tilts "
@@ -950,7 +944,6 @@ class ModelTrainer:
                 if self.configs.subtomogram_averaging
                 else None
             ),
-            "average_over_tilts": self.configs.average_over_tilts,
             "tilt_scheme_angles": (
                 self.data.tilt_scheme_angles
                 if self.configs.subtomogram_averaging
@@ -1136,10 +1129,49 @@ class ModelTrainer:
         if self.configs.load:
             checkpoint = torch.load(self.configs.load, weights_only=False)
 
+            saved_optimizers = checkpoint["optimizers_state_dict"]
             for key in self.optimizers:
-                self.optimizers[key].load_state_dict(
-                    checkpoint["optimizers_state_dict"][key]
-                )
+                if key not in saved_optimizers:
+                    # A run without SGD epochs had no optimizer for the pose table.
+                    if key == "pose_table":
+                        continue
+                    raise ValueError(
+                        f"Cannot continue from {self.configs.load}: it holds no "
+                        f"state of the `{key}` optimizer, which this run uses. "
+                        "Continue a run with the settings it was started with, "
+                        "such as --zdim and --use-conf-encoder."
+                    )
+                # The saved state holds the learning rates of the run that wrote
+                # it. Like every other setting, they are this command's.
+                param_groups = self.optimizers[key].param_groups
+                learning_rates = [group["lr"] for group in param_groups]
+                self.optimizers[key].load_state_dict(saved_optimizers[key])
+                param_groups = self.optimizers[key].param_groups
+                options = list(self.lr_options.get(key, []))
+                if key == "pose_table" and not self.configs.subtomogram_averaging:
+                    # unless given, both rates follow --lr-pose-table (see main())
+                    table_rates = [
+                        self.configs.lr_rot_table,
+                        self.configs.lr_trans_table,
+                    ]
+                    options = [
+                        "--lr-pose-table"
+                        if rate == self.configs.lr_pose_table
+                        else name
+                        for name, rate in zip(options, table_rates)
+                    ]
+                warned = set()
+                for i, (group, lr) in enumerate(zip(param_groups, learning_rates)):
+                    if group["lr"] != lr:
+                        option = options[i] if i < len(options) else f"`{key}`"
+                        message = (
+                            f"Training with {option} {lr}, not with the "
+                            f"{group['lr']} saved in {self.configs.load}."
+                        )
+                        if message not in warned:
+                            self.logger.warning(message)
+                            warned.add(message)
+                        group["lr"] = lr
 
         # The Hartley transform runs in the dataset on this device. CUDA
         # tensors cannot be built inside DataLoader worker processes.
@@ -1203,12 +1235,34 @@ class ModelTrainer:
         self.use_point_estimates = False
         self.first_switch_to_point_estimates = True
         self.first_switch_to_point_estimates_conf = True
+        self.poses_to_load = self.configs.load_poses
 
         if self.configs.load is not None:
-            # A checkpoint saved at the end of pose search still has an
-            # uninitialized pose table. Initialize it on the first SGD epoch.
-            if self.start_epoch > self.epochs_pose_search:
-                self.first_switch_to_point_estimates = False
+            # The first SGD epoch copies the poses found by pose search into the
+            # pose table. A checkpoint saved before that has the table as it was
+            # created, and the poses in the pose file saved with it: a run that
+            # goes on with SGD from there takes them from that file. Poses given
+            # with --load-poses go into the table in any case, and replace those
+            # that it holds.
+            if self.start_epoch > self.epochs_pose_search and hasattr(
+                self.model, "pose_table"
+            ):
+                if self.poses_to_load is not None:
+                    if self.model.pose_table.is_initialized():
+                        self.logger.warning(
+                            f"Replacing the poses in the pose table of "
+                            f"{self.configs.load} with those in {self.poses_to_load}."
+                        )
+                elif self.model.pose_table.is_initialized():
+                    self.first_switch_to_point_estimates = False
+                else:
+                    self.poses_to_load = self.checkpoint_pose_file()
+            elif hasattr(self.model, "pose_table"):
+                # This run searches poses again, and its first SGD epoch fills the
+                # table from that search. Until then the table holds no poses, so
+                # that a run continued from a checkpoint of this search does not
+                # take older ones for them.
+                self.model.pose_table.reset()
             self.first_switch_to_point_estimates_conf = False
 
         self.use_kl_divergence = (
@@ -1244,6 +1298,10 @@ class ModelTrainer:
             if self.configs.zdim > 0
             else None
         )
+        # Poses read from a file, kept for the pose table: every epoch, pretraining
+        # included, writes the poses it uses into predicted_rots and predicted_trans.
+        self.loaded_rots = None
+        self.loaded_trans = None
 
         self.predicted_logvar = (
             np.empty((self.n_particles_dataset, self.configs.zdim))
@@ -1308,20 +1366,97 @@ class ModelTrainer:
         else:
             self.scaler = None
 
+    def checkpoint_pose_file(self) -> str:
+        """The pose file saved with the checkpoint that this run continues from."""
+        pose_file = os.path.join(
+            os.path.dirname(self.configs.load), f"pose.{self.start_epoch - 1}.pkl"
+        )
+        if not os.path.exists(pose_file):
+            raise ValueError(
+                f"Cannot continue from {self.configs.load}: it was saved before "
+                "the poses found by pose search were copied into its pose table, "
+                f"and they were not found at {pose_file}. "
+                "Pass the pose file of that epoch with --load-poses."
+            )
+        self.logger.info(
+            f"The pose table in {self.configs.load} was not filled yet: "
+            f"taking the poses of that epoch from {pose_file}"
+        )
+        return pose_file
+
+    def read_poses(
+        self, pose_file: str, warn_units: bool = True
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """The rotation and the shift in pixels of every image, from a pose file.
+
+        A run without shifts (--no-trans) saves the rotations alone.
+        """
+        poses = utils.load_pkl(pose_file)
+        if not isinstance(poses, (tuple, list)):
+            poses = (poses,)
+        rots = np.asarray(poses[0])
+        trans = poses[1] if len(poses) > 1 else None
+        if rots.shape != (self.n_tilts_dataset, 3, 3):
+            raise ValueError(
+                f"{pose_file} has rotations of shape {rots.shape}, "
+                f"not {(self.n_tilts_dataset, 3, 3)} as for these images."
+            )
+        if self.configs.no_trans:
+            return rots, None
+        if trans is None:
+            raise ValueError(
+                f"{pose_file} has no shifts, as a pose file saved with --no-trans: "
+                "this run needs them."
+            )
+        trans = np.asarray(trans)
+        if trans.shape != (self.n_tilts_dataset, 2):
+            raise ValueError(
+                f"{pose_file} has shifts of shape {trans.shape}, "
+                f"not {(self.n_tilts_dataset, 2)} as for these images."
+            )
+        # Pose files store shifts as a fraction of the box. The pose table
+        # and the Hartley phase ramp use pixels.
+        largest = float(np.abs(trans).max()) if trans.size else 0.0
+        if largest > 1:
+            raise ValueError(
+                f"{pose_file} has shifts of up to {largest:.4g}, but pose files "
+                "hold shifts as fractions of the box, which cannot be larger "
+                "than 1. Pose files of `abinit` in cryoDRGN 4.3.1 and earlier "
+                f"hold pixels: divide their shifts by {self.resolution} first."
+            )
+        if warn_units and largest > 0:
+            self.logger.warning(
+                f"Taking the shifts in {pose_file} as fractions of the box: the "
+                f"largest, {largest:.4g}, is {largest * self.resolution:.4g} pixels. "
+                "Pose files of `abinit` in cryoDRGN 4.3.1 and earlier hold pixels: "
+                "if this one comes from such a run, divide its shifts by "
+                f"{self.resolution} and give the result with --load-poses."
+            )
+        return rots, trans * self.resolution
+
     def train(self):
         self.logger.info("--- Training Starts Now ---")
         t_0 = dt.now()
 
-        if self.configs.load_poses is not None:
-            self.logger.info(f"Loading poses from {self.configs.load_poses}")
-            self.predicted_rots, self.predicted_trans = utils.load_pkl(
-                self.configs.load_poses
+        if self.poses_to_load is not None:
+            self.logger.info(f"Loading poses from {self.poses_to_load}")
+            first_search_epoch = max(self.start_epoch, 1)
+            searched = first_search_epoch <= self.epochs_pose_search
+            # The pose file beside a checkpoint holds fractions: a checkpoint with
+            # shifts can be continued only from 4.3.2a1 on, which saves them so.
+            given = self.poses_to_load == self.configs.load_poses
+            self.predicted_rots, self.predicted_trans = self.read_poses(
+                self.poses_to_load, warn_units=given and not searched
             )
-            # Pose files store shifts as a fraction of the box. The pose table
-            # and the Hartley phase ramp use pixels.
-            if self.predicted_trans is not None:
-                self.predicted_trans = (
-                    np.asarray(self.predicted_trans) * self.resolution
+            self.loaded_rots = self.predicted_rots.copy()
+            self.loaded_trans = (
+                None if self.predicted_trans is None else self.predicted_trans.copy()
+            )
+            if searched:
+                self.logger.warning(
+                    f"Pose search in epochs {first_search_epoch} to "
+                    f"{self.epochs_pose_search} replaces the poses in "
+                    f"{self.poses_to_load}."
                 )
         else:
             self.predicted_rots = (
@@ -1357,6 +1492,8 @@ class ModelTrainer:
             self.pretraining = self.epoch == 0
             self.is_in_pose_search_step = 0 < epoch <= self.epochs_pose_search
             self.use_point_estimates = epoch > self.epochs_pose_search
+            if self.is_in_pose_search_step:
+                self.loaded_rots = self.loaded_trans = None
 
             n_max_particles = self.n_particles_dataset
             data_generator = self.data_generator
@@ -1377,12 +1514,23 @@ class ModelTrainer:
                 if self.first_switch_to_point_estimates:
                     self.first_switch_to_point_estimates = False
                     self.logger.info("Switched to autodecoding poses")
-                    self.logger.info(
-                        "Initializing pose table from " "hierarchical pose search"
-                    )
-                    self.model.pose_table.initialize(
-                        self.predicted_rots, self.predicted_trans
-                    )
+                    if self.loaded_rots is not None:
+                        self.logger.info(
+                            f"Initializing pose table from {self.poses_to_load}"
+                        )
+                        self.model.pose_table.initialize(
+                            self.loaded_rots, self.loaded_trans
+                        )
+                    else:
+                        self.logger.info(
+                            "Initializing pose table from hierarchical pose search"
+                        )
+                        self.model.pose_table.initialize(
+                            self.predicted_rots, self.predicted_trans
+                        )
+                    # As in the first SGD epoch of a run, the optimizer starts on
+                    # these poses without the moments of poses it trained before.
+                    self.optimizers["pose_table"].state.clear()
                     self.model.to(self.device)
 
                 self.logger.info(
@@ -1445,6 +1593,13 @@ class ModelTrainer:
 
                 if self.current_epoch_particles_count > n_max_particles:
                     break
+
+            # Pretraining wrote random poses over the given ones. The pose file of
+            # this epoch holds the given ones, for a run continued from it.
+            if self.pretraining and self.loaded_rots is not None:
+                self.predicted_rots = self.loaded_rots.copy()
+                if self.loaded_trans is not None:
+                    self.predicted_trans = self.loaded_trans.copy()
 
             total_loss = self.cur_loss / self.current_epoch_particles_count
             self.logger.info(
@@ -2034,7 +2189,6 @@ def main(args: argparse.Namespace) -> None:
         angle_per_tilt=args.angle_per_tilt,
         tilt_scheme=args.tilt_scheme,
         n_tilts_pose_search=args.ntilts_pose_search,
-        average_over_tilts=args.average_over_tilts,
         tilt_axis_angle=args.tilt_axis_angle,
         dose_exposure_correction=args.dose_exposure_correction,
         dose_exposure_pose_search=args.dose_exposure_pose_search,
@@ -2056,7 +2210,7 @@ def main(args: argparse.Namespace) -> None:
             if not os.path.exists(cfg["load_poses"]):
                 raise ValueError(
                     f"Invalid load_poses argument which must be a path to "
-                    f"a .pkl file or `latest`: {cfg['load_poses']}"
+                    f"a .pkl file: {cfg['load_poses']}"
                 )
 
     trainer = ModelTrainer(args.outdir, cfg)

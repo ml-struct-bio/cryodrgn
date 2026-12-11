@@ -838,6 +838,26 @@ class PoseTable(nn.Module):
             trans_init = torch.tensor(np.zeros((n_imgs, 2))).float()
             self.table_trans = nn.Parameter(trans_init, requires_grad=True)
 
+    def is_initialized(self) -> bool:
+        """Whether the table holds other poses than the ones it is created with.
+
+        A new table has the identity rotation and no shift for every image.
+        """
+        created = self.table_s2s2.new_tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+        if not torch.equal(self.table_s2s2, created.expand_as(self.table_s2s2)):
+            return True
+        table_trans = getattr(self, "table_trans", None)
+        return table_trans is not None and bool(table_trans.count_nonzero())
+
+    def reset(self) -> None:
+        """Put the table back as it is created, with no poses in it."""
+        with torch.no_grad():
+            self.table_s2s2.copy_(
+                self.table_s2s2.new_tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+            )
+            if getattr(self, "table_trans", None) is not None:
+                self.table_trans.zero_()
+
     def initialize(self, rots, trans):
         """
         rots: [n_imgs, 3, 3] (numpy)

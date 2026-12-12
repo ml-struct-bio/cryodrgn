@@ -580,6 +580,24 @@ class TestPublishedBuilder(_FormsOfEveryCommand):
         builder.open_card("Masking")
         assert builder.state()["cards"][1:] == [t for t in order if t != "Masking"]
 
+    def test_a_short_window_scrolls_to_every_option(self, builder):
+        """In a window 650 px tall (a laptop screen 768 px tall, less the browser's bars)
+        the form scrolls in its box below the header: every option of every command can
+        be brought on screen, those of a card once a click on its title has opened it.
+        The page used to hold the form to the window and squeeze the advanced parameters
+        to nothing there."""
+        builder.open()
+        builder.resize_window(VIEWPORT["width"], 650)
+        out_of_reach = {}
+        try:
+            for command in COMMANDS:
+                builder.choose_command(command)
+                missed = builder.out_of_reach()
+                out_of_reach.update({command: missed} if missed else {})
+        finally:
+            builder.resize_window(VIEWPORT["width"], VIEWPORT["height"])
+        assert out_of_reach == {}
+
     def test_the_batch_size_buttons_scale_every_batch_size(self, builder):
         """``abinit`` has three batch sizes on screen; those of ``analyze_landscape_full``
         are in a card. A size that was never typed starts from its default."""

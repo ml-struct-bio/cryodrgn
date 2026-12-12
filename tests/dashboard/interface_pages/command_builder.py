@@ -7,6 +7,7 @@ on screen, and the other groups are cards a user opens one at a time.
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 
@@ -65,6 +66,144 @@ _FIELDS_JS = r"""() => {
     out.push(field);
   });
   return out;
+}"""
+
+# Installs ``window.__reach``: whether a user can bring an option on screen by scrolling what
+# scrolls (a box whose overflow is auto or scroll and that has something to scroll, and the
+# page unless its overflow is hidden) and nothing else. Playwright's checks and clicks do not
+# answer that: they scroll boxes whose overflow is hidden, and take a field those boxes cut
+# off for visible. An option is on screen when its control(s) and the option name in its label
+# lie inside the window and every box that clips them (at most 1.5 px or 2% cut off) and the
+# middle of each is not covered.
+_REACH_JS = r"""() => {
+  if (window.__reach) return;
+  var root = document.documentElement;
+  var clean = function (s) { return String(s || '').replace(/\s+/g, ' ').trim(); };
+  var panel = function () { return document.querySelector('.cmd-panel.cmd-panel--active'); };
+  function seen(el) {
+    var r = el.getBoundingClientRect();
+    var x0 = Math.max(r.left, 0), y0 = Math.max(r.top, 0);
+    var x1 = Math.min(r.right, root.clientWidth), y1 = Math.min(r.bottom, root.clientHeight);
+    for (var a = el.parentElement; a && a !== document.body; a = a.parentElement) {
+      var s = getComputedStyle(a);
+      if (s.overflowX === 'visible' && s.overflowY === 'visible') continue;
+      var b = a.getBoundingClientRect(), left = b.left + a.clientLeft, top = b.top + a.clientTop;
+      if (s.overflowX !== 'visible') { x0 = Math.max(x0, left); x1 = Math.min(x1, left + a.clientWidth); }
+      if (s.overflowY !== 'visible') { y0 = Math.max(y0, top); y1 = Math.min(y1, top + a.clientHeight); }
+    }
+    var w = Math.max(0, x1 - x0), h = Math.max(0, y1 - y0);
+    return {
+      x: (x0 + x1) / 2, y: (y0 + y1) / 2, w: w, h: h,
+      whole: r.width > 0 && r.height > 0 && r.width - w <= Math.max(1.5, 0.02 * r.width) &&
+        r.height - h <= Math.max(1.5, 0.02 * r.height)
+    };
+  }
+  function covers(near, at) {
+    var hit = document.elementFromPoint(at.x, at.y);
+    return !!hit && near.some(function (n) { return n && (n === hit || n.contains(hit)); });
+  }
+  function pageScrolls() {
+    var se = document.scrollingElement, s = getComputedStyle(root);
+    if (s.overflowY === 'visible') s = getComputedStyle(document.body);
+    return !/hidden|clip/.test(s.overflowY) && se.scrollHeight > se.clientHeight + 1;
+  }
+  function scrollers(els) {  // innermost first
+    var out = [];
+    function add(box, axis) {
+      if (!out.some(function (o) { return o.box === box && o.axis === axis; }))
+        out.push({box: box, axis: axis});
+    }
+    els.forEach(function (el) {
+      for (var a = el.parentElement; a && a !== document.body; a = a.parentElement) {
+        var s = getComputedStyle(a);
+        if (/auto|scroll/.test(s.overflowY) && a.scrollHeight > a.clientHeight + 1) add(a, 'y');
+        if (/auto|scroll/.test(s.overflowX) && a.scrollWidth > a.clientWidth + 1) add(a, 'x');
+      }
+    });
+    if (pageScrolls()) add(document.scrollingElement, 'y');
+    return out;
+  }
+  function align(o, els, mode) {
+    var y = o.axis === 'y', lo = Infinity, hi = -Infinity, w0 = 0, w1;
+    els.forEach(function (el) {
+      var r = el.getBoundingClientRect();
+      lo = Math.min(lo, y ? r.top : r.left);
+      hi = Math.max(hi, y ? r.bottom : r.right);
+    });
+    if (o.box === document.scrollingElement) {
+      w1 = y ? root.clientHeight : root.clientWidth;
+    } else {
+      var b = o.box.getBoundingClientRect();
+      w0 = y ? b.top + o.box.clientTop : b.left + o.box.clientLeft;
+      w1 = w0 + (y ? o.box.clientHeight : o.box.clientWidth);
+    }
+    var by = mode === 'start' ? lo - w0 : mode === 'end' ? hi - w1 : (lo + hi - w0 - w1) / 2;
+    if (y) o.box.scrollTop += by; else o.box.scrollLeft += by;
+  }
+  function bring(els, onScreen) {
+    if (onScreen()) return true;
+    var list = scrollers(els), modes = ['center', 'start', 'end'];
+    for (var m = 0; m < modes.length; m++) {
+      for (var pass = 0; pass < 2; pass++)
+        list.forEach(function (o) { align(o, els, modes[m]); });
+      if (onScreen()) return true;
+    }
+    return false;
+  }
+  function options(box) {  // as _FIELDS_JS reads them: a set of radio buttons is one
+    var p = panel(), out = [], byName = {};
+    box.querySelectorAll('input, select, textarea').forEach(function (el) {
+      if (el.type === 'hidden' || !el.getClientRects().length) return;
+      var radio = el.type === 'radio', check = el.type === 'checkbox';
+      if (radio && byName[el.name]) { byName[el.name].controls.push(el); return; }
+      var label = radio
+        ? el.closest('.choice-options').previousElementSibling
+        : (check ? el.closest('label') : p.querySelector('label[for="' + el.id + '"]'));
+      var pair = !label && el.closest('.cmd-arg-norm2-inputs');
+      if (pair) label = p.querySelector('label[for="' + pair.querySelector('input').id + '"]');
+      var code = label && label.querySelector('code');
+      var option = {controls: [el], label: label, code: code,
+                    name: code ? clean(code.textContent) : (el.id || el.name)};
+      if (radio) byName[el.name] = option;
+      out.push(option);
+    });
+    return out;
+  }
+  function onScreen(option) {
+    return option.controls.concat(option.code ? [option.code] : []).every(function (el) {
+      var s = seen(el);
+      return s.whole && covers([el, option.label, el.closest(
+        '.cmd-arg-value-row, .check-line, .choice-line, .choice-options,' +
+        ' .cmd-group-card-arg-slot, label')], s);
+    });
+  }
+  window.__reach = {
+    // The options of the open card (inCard), or of the form outside the cards, that a user
+    // cannot bring on screen.
+    missed: function (inCard) {
+      var box = inCard ? panel().querySelector('.cmd-group-card--open .cmd-group-card-body')
+        : panel();
+      return options(box).filter(function (option) {
+        if (!inCard && option.controls[0].closest('.cmd-group-card')) return false;
+        var parts = option.controls.concat(option.code ? [option.code] : []);
+        return !bring(parts, function () { return onScreen(option); });
+      }).map(function (option) { return option.name; });
+    },
+    // Where to click the card titled ``title`` once a user has scrolled to it, or null.
+    title: function (title) {
+      var card = Array.from(panel().querySelectorAll('.cmd-group-card')).filter(function (c) {
+        return clean(c.querySelector('.cmd-group-card-title').innerText) === title;
+      })[0];
+      var name = card.querySelector('.cmd-group-card-title');
+      var trigger = card.querySelector('.cmd-group-card-trigger'), at = null;
+      bring([name], function () {
+        var s = seen(name);
+        at = s.w > 0 && s.h > 0 && covers([trigger], s) ? [s.x, s.y] : null;
+        return !!at;
+      });
+      return at;
+    }
+  };
 }"""
 
 _PLACEHOLDER = "…"  # the command box ends in an ellipsis until the page's script ran
@@ -158,6 +297,26 @@ class CommandBuilderPage(DashboardPage):
 
     def value(self, field_id: str) -> str:
         return self.page.input_value(f"#{field_id}")
+
+    def out_of_reach(self) -> dict[str, list[str]]:
+        """The options of the chosen command a user cannot bring on screen (``_REACH_JS``),
+        under ``"outside the cards"`` or the title of their card; the static site's cards
+        are opened by a click where their title shows, and a card whose title cannot be
+        reached is listed as ``["its title"]``. Leaves every card closed."""
+        self.page.evaluate(_REACH_JS)
+        missed_js = "(inCard) => window.__reach.missed(inCard)"
+        missed = {"outside the cards": self.page.evaluate(missed_js, False)}
+        for title in self.state()["cards"]:
+            at = self.page.evaluate("(title) => window.__reach.title(title)", title)
+            if at is None:
+                missed[title] = ["its title"]
+                continue
+            self.page.mouse.click(*at)
+            self.wait_state(f"s.open_card === {json.dumps(title)}")
+            missed[title] = self.page.evaluate(missed_js, True)
+            self.close_card("×")
+            self.wait_state("s.open_card === null")
+        return {where: names for where, names in missed.items() if names}
 
     # -- what the user does -----------------------------------------------------------
 

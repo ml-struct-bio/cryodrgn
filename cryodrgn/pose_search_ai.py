@@ -61,7 +61,6 @@ def translate_images(images, shifts, l_current, lattice, freqs2d):
     batch_size = images.shape[0]
     mask = lattice.get_circular_mask(radius=l_current).to(images.device)
     images = images.reshape(batch_size, -1)[:, mask]
-
     return lattice.translate_ht(images, shifts, mask=mask)
 
 
@@ -80,6 +79,11 @@ def rot_2d_tensor(angles, out_d, device):
     rot[..., 0, 1] = -torch.sin(angles)
     rot[..., 1, 0] = torch.sin(angles)
     rot[..., 1, 1] = torch.cos(angles)
+    if out_d == 3:
+        # A rotation about the beam axis. With 0 here the product with a base
+        # rotation is singular, and the tilt applied afterwards loses the
+        # out-of-plane part of every tilted base-grid slice.
+        rot[..., 2, 2] = 1.0
     return rot
 
 
@@ -178,8 +182,15 @@ def compute_err(
             y_hat = []
             if n_in_planes > 1:  # first step
                 x = x.reshape(-1, nq, n_in_planes * n_tilts, *x.shape[-2:])
+                shared = z is not None and x.shape[0] == 1 and z.shape[0] > 1
                 for chunk_idx in range(n_in_planes * n_tilts):
-                    y = model.eval_on_slice(x[:, :, chunk_idx], z=z)
+                    if shared:  # one positional encoding for the batch, z per particle
+                        xc = x[0, :, chunk_idx]  # [nq, npts, 3]
+                        y = model.hypervolume.forward_shared(
+                            xc.reshape(-1, 3), z
+                        ).reshape(z.shape[0], nq, -1)
+                    else:
+                        y = model.eval_on_slice(x[:, :, chunk_idx], z=z)
                     y = y.float()  # [b, nq, npts]
                     if z is None:
                         y = y.expand(batch_size, -1, -1)
@@ -437,31 +448,23 @@ def opt_theta_trans(
     apply_tilting_scheme = False
     if images.ndim == 4:
         subtomogram_averaging = True
-        assert (
-            ps_params["t_extent"] == 0.0
-        )  # translations cannot be searched over when tilts are jointly optimized
+        # One in-plane shift is searched per particle and projected onto the
+        # tilt scheme. Independent per-tilt shifts are refined later by SGD.
         tilts = images[
             :, : ps_params["n_tilts_pose_search"]
         ]  # [batch_size, n_tilts, D, D]
         n_tilts_out = images.shape[1]
-        if ps_params["average_over_tilts"]:
-            tilts = torch.mean(tilts, 1)  # [batch_size, D, D]
-            ctf_selected = ctf_i[:, 0] if ctf_i is not None else None
-            gt_trans_selected = gt_trans[:, 0] if gt_trans is not None else None
-            apply_tilting_scheme = False
-            n_tilts = 1
-        else:
-            n_tilts = tilts.shape[1]
-            tilts = tilts.reshape(-1, *tilts.shape[-2:])  # [batch_size * n_tilts, D, D]
-            ctf_selected = ctf_i[:, : ps_params["n_tilts_pose_search"]].reshape(
-                -1, *ctf_i.shape[-2:]
-            )
-            gt_trans_selected = (
-                gt_trans[:, : ps_params["n_tilts_pose_search"]].reshape(-1, 2)
-                if gt_trans is not None
-                else None
-            )  # [batch_size * n_tilts, 2]
-            apply_tilting_scheme = True
+        n_tilts = tilts.shape[1]
+        tilts = tilts.reshape(-1, *tilts.shape[-2:])  # [batch_size * n_tilts, D, D]
+        ctf_selected = ctf_i[:, : ps_params["n_tilts_pose_search"]].reshape(
+            -1, *ctf_i.shape[-2:]
+        )
+        gt_trans_selected = (
+            gt_trans[:, : ps_params["n_tilts_pose_search"]].reshape(-1, 2)
+            if gt_trans is not None
+            else None
+        )  # [batch_size * n_tilts, 2]
+        apply_tilting_scheme = True
     else:
         tilts = images  # [batch_size, D, D]
         subtomogram_averaging = False
@@ -494,11 +497,25 @@ def opt_theta_trans(
     l_current = get_l(0, res, ps_params)
     rot = None
 
-    if z is not None:
+    # On the tilt path the base grid's coordinates stay shared by the batch (not copied per particle): compute_err
+    # evaluates them with HyperVolume.forward_shared, one positional encoding for the batch and z per particle.
+    # Single-particle images keep one copy of the grid per particle.
+    if z is not None and not (
+        apply_tilting_scheme and hasattr(model.hypervolume, "forward_shared")
+    ):
         base_rot = base_rot.expand(batch_size, *base_rot.shape)
+    search_shared_shift = (
+        subtomogram_averaging
+        and apply_tilting_scheme
+        and ps_params["t_extent"] > 1e-6
+        and gt_trans_selected is None
+    )
+    # One (tx, ty) is scored against every tilt and then copied. Do not
+    # foreshorten tx by cos(alpha): that is a different shift on each image.
+    init_shifts = base_shifts
     loss = eval_grid(
         model,
-        translate_images(tilts, base_shifts, l_current, lattice, freqs2d),
+        translate_images(tilts, init_shifts, l_current, lattice, freqs2d),
         base_rot,
         lattice,
         coords,
@@ -553,6 +570,9 @@ def opt_theta_trans(
         tiltsb = tilts.reshape(-1, n_tilts, *tilts.shape[-2:])[keep_b].reshape(
             -1, *tilts.shape[-2:]
         )
+        trans_img = trans
+        if search_shared_shift and n_tilts > 1:
+            trans_img = torch.repeat_interleave(trans, n_tilts, dim=0)
         ctfb = (
             ctf_selected.reshape(-1, n_tilts, *ctf_selected.shape[-2:])[keep_b].reshape(
                 -1, *ctf_selected.shape[-2:]
@@ -562,7 +582,7 @@ def opt_theta_trans(
         )
         loss = eval_grid(
             model,
-            translate_images(tiltsb, trans, l_current, lattice, freqs2d),
+            translate_images(tiltsb, trans_img, l_current, lattice, freqs2d),
             rot,
             lattice,
             coords,
@@ -606,6 +626,11 @@ def opt_theta_trans(
         # which is a property of the dataset for now.
         # We should instead create a TiltingScheme object from the dataset,
         # make it an attribute of the model and pass it as an argument to the pose search function.
-        best_trans = best_trans.reshape(-1, n_tilts_out, 2)
+        if search_shared_shift:
+            best_trans = best_trans.reshape(batch_size, 2)[:, None, :].repeat(
+                1, n_tilts_out, 1
+            )
+        else:
+            best_trans = best_trans.reshape(-1, n_tilts_out, 2)
 
     return best_rot, best_trans

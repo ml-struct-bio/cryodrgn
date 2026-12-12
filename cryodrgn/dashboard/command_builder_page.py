@@ -28,6 +28,7 @@ from cryodrgn.dashboard.command_builder_data import (
     COMMAND_BUILDER_SCHEMA,
     arg_is_batch_size_denominated,
     arg_is_epoch_denominated,
+    arg_is_image_count,
     arg_is_num_epochs,
     arg_show_display_name,
     default_outdir_for_command,
@@ -201,6 +202,7 @@ def render_command_builder_html(
         "arg_is_batch_size_denominated"
     ] = arg_is_batch_size_denominated
     app.jinja_env.filters["arg_is_num_epochs"] = arg_is_num_epochs
+    app.jinja_env.filters["arg_is_image_count"] = arg_is_image_count
     app.jinja_env.filters["arg_display_name"] = jinja_arg_display_name
     app.jinja_env.filters["arg_show_display_name"] = arg_show_display_name
     app.config["COMMAND_BUILDER_ONLY"] = True

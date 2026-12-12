@@ -205,12 +205,12 @@
     if (flat) {
       var cols = shapeColCount(matrix);
       if (cols > 0) {
+        // A table of known width: past its last row there is no row.
         var start = rowIdx * cols;
-        if (start + cols <= flat.length) {
-          var row = [];
-          for (var c = 0; c < cols; c++) row.push(numericFromTyped(flat[start + c]));
-          return row;
-        }
+        if (start + cols > flat.length) return [];
+        var row = [];
+        for (var c = 0; c < cols; c++) row.push(numericFromTyped(flat[start + c]));
+        return row;
       }
       if (rowIdx < flat.length) return [numericFromTyped(flat[rowIdx])];
     }

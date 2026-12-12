@@ -269,6 +269,7 @@ def _add_direct_anchor_pidx(
         interpolation_points=p["n_points"],
         n_total=int(np.asarray(z_traj).shape[0]),
     )
-    if pidx is not None:
+    # A path of particles (points snapped to particles) is already named in full.
+    if pidx is not None and "traj_particle_indices" not in payload:
         payload["traj_particle_indices"] = pidx
     payload["anchor_path_order"] = p.get("anchor_path_order", "preserve")

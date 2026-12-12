@@ -21,11 +21,12 @@ $ cryodrgn backproject_voxel particles.256.mrcs --ctf ctf.pkl --poses pose.pkl \
 $ cryodrgn backproject_voxel particles.196.mrcs --ctf ctf.pkl --poses pose.pkl \
                              -o backproject-196/ --lazy --first=10000
 
-# `--tilt` is required for subtomogram datasets; you can further control how many tilts
-# are used per particle using `--ntilts`
+# `--tilt` is required for subtomogram datasets, along with the dose per tilt image
+# given by `--dose-per-tilt`; you can further control how many tilts are used per
+# particle using `--ntilts`
 # `--datadir` is generally required when using .star or .cs particle inputs
 $ cryodrgn backproject_voxel particles_from_M.star --datadir subtilts/128/ \
-                             --ctf ctf.pkl --poses pose.pkl \
+                             --ctf ctf.pkl --poses pose.pkl --dose-per-tilt 2.93 \
                              -o backproject-tilt/ --lazy --tilt --ntilts 5
 
 """
@@ -93,17 +94,16 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         "--reg-weight",
         type=float,
         default=1.0,
-        help="Add this value times the mean weight to the weight map to regularize the"
-        "volume, reducing noise.\nAlternatively, you can set --output-sumcount, and "
-        "then use `cryodrgn_utils regularize_backproject` on the"
-        ".sums and .counts files to try different regularization constants post hoc.\n"
+        help="Add this value times the mean weight to the weight map to regularize the "
+        "volume, reducing noise.\nTo try other values post hoc, see --output-sumcount.\n"
         "(default: %(default)s)",
     )
     parser.add_argument(
         "--output-sumcount",
         action="store_true",
-        help="Output voxel sums and counts so that different regularization weights "
-        "can be applied post hoc, with `cryodrgn_utils regularize_backproject`.",
+        help="Also save the voxel sums and counts as `backproject.sums` and "
+        "`backproject.counts`, so that\nother regularization weights can be applied "
+        "post hoc with `regularize_volume()` from\n`cryodrgn.commands.backproject_voxel`",
     )
 
     group = parser.add_argument_group("Dataset loading options")
@@ -172,6 +172,15 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=3,
         help="Tilt angle increment per tilt in degrees (default: %(default)s)",
+    )
+    group.add_argument(
+        "--tilt-scheme",
+        choices=dataset.TILT_SCHEMES,
+        default="hagen",
+        help="Tilt scheme, the order in which the tilts of each series were "
+        "collected: `hagen` is the dose-symmetric scheme 0, +a, -a, -2a, +2a, "
+        "+3a, ... and `paired` is 0, +a, +2a, -a, -2a, +3a, +4a, ..., where a is "
+        "--angle-per-tilt (default: %(default)s)",
     )
 
 
@@ -274,6 +283,7 @@ def main(args: argparse.Namespace) -> None:
             lazy=args.lazy,
             dose_per_tilt=args.dose_per_tilt,
             angle_per_tilt=args.angle_per_tilt,
+            tilt_scheme=args.tilt_scheme,
             device=device,
         )
     else:

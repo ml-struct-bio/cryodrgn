@@ -26,6 +26,175 @@
   var VTK_BUNDLE_URL = null;
   var TRAJ_VSLICE_PAN_STEP = 3;
 
+  /**
+   * One crop box for all the ChimeraX frames of a trajectory. The server leaves each
+   * frame whole (the camera, and so the scale and position, shared across the batch);
+   * here the density box of each frame is measured once, the union over the frames
+   * the slider holds is made square, and every frame is shown cut to that one square,
+   * at its own resolution. A frame that is added or replaced makes a new union.
+   *
+   * Density is any pixel darker than ``DENSITY_BELOW`` (ChimeraX draws on white); a
+   * white frame (its volume shows nothing at this level) counts for nothing. No crop
+   * (``null``) when frames differ in size, when the square would not fit inside the
+   * image, or when it would keep almost all of it.
+   */
+  var FrameCrop = {
+    DENSITY_BELOW: 250,
+    MARGIN_FRAC: 0.03,
+    // Below this share of the image cut away, frames are left whole.
+    MIN_CUT: 0.03,
+    _measures: new Map(),
+    _MEASURES_KEPT: 512
+  };
+
+  FrameCrop.src = function (b64) {
+    var s = String(b64 || "").trim();
+    if (!s) return "";
+    return s.indexOf("data:image") === 0 ? s : "data:image/png;base64," + s;
+  };
+
+  FrameCrop.bare = function (dataUrl) {
+    var s = String(dataUrl || "");
+    var comma = s.indexOf(",");
+    return s.indexOf("data:") === 0 && comma >= 0 ? s.slice(comma + 1) : s;
+  };
+
+  FrameCrop.canDraw = function () {
+    return typeof Image !== "undefined" && typeof document !== "undefined";
+  };
+
+  /** The density box of RGBA ``data`` (``w`` × ``h``): ``{x0, y0, x1, y1}`` (ends
+   * excluded), or null when no pixel is dark enough. */
+  FrameCrop.densityBox = function (data, w, h) {
+    var below = FrameCrop.DENSITY_BELOW * 3;
+    var x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (var y = 0; y < h; y++) {
+      var row = y * w * 4;
+      for (var x = 0; x < w; x++) {
+        var k = row + x * 4;
+        if (data[k] + data[k + 1] + data[k + 2] < below) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+      }
+    }
+    if (x1 < 0) return null;
+    return { x0: x0, y0: y0, x1: x1 + 1, y1: y1 + 1 };
+  };
+
+  /** The one square box for frames measured as ``measures`` (each ``{w, h, box}``,
+   * ``box`` null for a white frame; a null entry is a frame not measured): ``{x, y,
+   * side}``, or null for frames shown whole. */
+  FrameCrop.sharedBox = function (measures) {
+    var w = null, h = null, u = null;
+    for (var i = 0; i < measures.length; i++) {
+      var m = measures[i];
+      if (!m) return null;
+      if (w === null) { w = m.w; h = m.h; }
+      if (m.w !== w || m.h !== h) return null;
+      var b = m.box;
+      if (!b) continue;
+      if (!u) {
+        u = { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 };
+      } else {
+        u.x0 = Math.min(u.x0, b.x0);
+        u.y0 = Math.min(u.y0, b.y0);
+        u.x1 = Math.max(u.x1, b.x1);
+        u.y1 = Math.max(u.y1, b.y1);
+      }
+    }
+    if (!u || !w || !h) return null;
+    var padX = Math.max(1, Math.round(FrameCrop.MARGIN_FRAC * w));
+    var padY = Math.max(1, Math.round(FrameCrop.MARGIN_FRAC * h));
+    var x0 = Math.max(0, u.x0 - padX), x1 = Math.min(w, u.x1 + padX);
+    var y0 = Math.max(0, u.y0 - padY), y1 = Math.min(h, u.y1 + padY);
+    var side = Math.max(x1 - x0, y1 - y0);
+    if (side > Math.min(w, h)) return null;
+    if (side * side >= (1 - FrameCrop.MIN_CUT) * w * h) return null;
+    // Centred on the density, then moved back inside the image.
+    var x = Math.round((x0 + x1 - side) / 2);
+    var y = Math.round((y0 + y1 - side) / 2);
+    x = Math.min(Math.max(0, x), w - side);
+    y = Math.min(Math.max(0, y), h - side);
+    return { x: x, y: y, side: side };
+  };
+
+  FrameCrop.boxKey = function (box) {
+    return box ? box.x + "," + box.y + "," + box.side : "whole";
+  };
+
+  FrameCrop._load = function (b64) {
+    return new Promise(function (resolve) {
+      var img = new Image();
+      img.onload = function () { resolve(img); };
+      img.onerror = function () { resolve(null); };
+      img.src = FrameCrop.src(b64);
+    });
+  };
+
+  /** ``{w, h, box}`` of one frame, measured once; null for one that does not load. */
+  FrameCrop.measure = function (b64) {
+    var kept = FrameCrop._measures.get(b64);
+    if (kept) return kept;
+    var p = FrameCrop._load(b64).then(function (img) {
+      if (!img || !img.naturalWidth || !img.naturalHeight) return null;
+      var w = img.naturalWidth, h = img.naturalHeight;
+      var canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      var ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0);
+      var data = ctx.getImageData(0, 0, w, h).data;
+      return { w: w, h: h, box: FrameCrop.densityBox(data, w, h) };
+    }).catch(function () { return null; });
+    if (FrameCrop._measures.size >= FrameCrop._MEASURES_KEPT) FrameCrop._measures.clear();
+    FrameCrop._measures.set(b64, p);
+    return p;
+  };
+
+  /** ``b64`` cut to ``box`` at its own resolution, as a PNG data URL. */
+  FrameCrop.crop = function (b64, box) {
+    if (!box) return Promise.resolve(FrameCrop.src(b64));
+    return FrameCrop._load(b64).then(function (img) {
+      if (!img) return FrameCrop.src(b64);
+      var canvas = document.createElement("canvas");
+      canvas.width = box.side;
+      canvas.height = box.side;
+      var ctx = canvas.getContext("2d");
+      if (!ctx) return FrameCrop.src(b64);
+      ctx.drawImage(img, box.x, box.y, box.side, box.side, 0, 0, box.side, box.side);
+      return canvas.toDataURL("image/png");
+    });
+  };
+
+  /** The box for ``frames`` (base64 or data URLs; empty slots skipped). */
+  FrameCrop.boxFor = function (frames) {
+    var held = [];
+    for (var i = 0; i < frames.length; i++) if (frames[i]) held.push(frames[i]);
+    if (!held.length || !FrameCrop.canDraw()) return Promise.resolve(null);
+    return Promise.all(held.map(FrameCrop.measure)).then(FrameCrop.sharedBox);
+  };
+
+  /** ``frames`` all cut to their one box, in the form they came in (base64 or data
+   * URL); empty slots stay empty. For the GIF: the same frames the viewer shows. */
+  FrameCrop.cropAll = function (frames) {
+    var list = Array.prototype.slice.call(frames || []);
+    return FrameCrop.boxFor(list).then(function (box) {
+      if (!box) return list;
+      return Promise.all(list.map(function (f) {
+        if (!f) return f;
+        return FrameCrop.crop(f, box).then(function (url) {
+          return String(f).trim().indexOf("data:") === 0 ? url : FrameCrop.bare(url);
+        });
+      }));
+    });
+  };
+
+  global.CryoTrajectoryFrameCrop = FrameCrop;
+
   function TrajectoryVolumeDisplay(options) {
     this.asideHostEl = options.asideHostEl;
     this.viewportEl = options.viewportEl;
@@ -58,22 +227,21 @@
     this.backend = "slice";
     this.volumes = [];
     this.chimeraxImages = [];
+    // The one crop box of the frames in ``chimeraxImages`` (``FrameCrop``).
+    this._frameCrop = { frames: [], gen: 0, box: null, boxKey: "whole", urls: new Map(), owed: false };
     this.sliceViewer = null;
     this.raycastView = null;
     this.vtkModulePromise = null;
     this.lastVtkViewMatrix = "";
     this.sharedViewMatrix = "";
-    this._pendingApplyViewMatrixToVtk = false;
     this._pendingApplyViewTurnsToVtk = null;
     this.vtkCameraUserAdjusted = false;
     this._vtkStickyViewTurns = null;
     this.vtkSessionViewMatrix = "";
     this.chimeraxRenderedViewMatrix = "";
     this.chimeraxRenderedViewTurns = [];
-    this._vtkViewMatrixBeforeChimerax = "";
     this._vtkViewTurnsBeforeChimerax = [];
     this._vtkChimeraxSyncTurns = [];
-    this._vtkChimeraxSyncMatrix = "";
     this._suppressVtkCameraCapture = false;
     this.vtkFocusIndex = 0;
     this.chimeraxFocusIndex = 0;
@@ -87,9 +255,27 @@
     this.volumeGenerationBusy = false;
     this._explicitJobStatusBusy = false;
     this._chimeraxRerenderReadyMask = null;
+    /** What a ChimeraX redraw took off the viewer: ``{list, images, view}`` (the hold). */
+    this._chimeraxHeldForRerender = null;
     this.incompleteVolumeOverlay = false;
     this.expectedVolumeCount = null;
     this.chimeraxIsoLevel = null;
+    /** True while the level was seeded from a volume other than the path's first. */
+    this._isoLevelProvisional = false;
+    /** The volume whose level the level is (its id, or its data); null: not known. */
+    this._isoFirstVolId = null;
+    /** True once the user has set a level with the ChimeraX or 3-D viewer's slider. */
+    this._isoLevelUserSet = false;
+    /**
+     * True while a render asks the server for the level of the path's first volume: its
+     * first request begins with that volume, a catalog volume whose values are not in the
+     * page, and the level is not known to be that volume's. That request carries no
+     * level, and the server suggests that volume's with its reply. Every other render
+     * sends the level.
+     */
+    this._isoLevelStale = false;
+    /** Set by the page: the id of the volume at the path's first point (null: slot 0). */
+    this.pathFirstVolumeId = null;
     /**
      * 2D-slice density floor in map units. Null keeps the full sliceMin–sliceMax
      * window (correct default greyscale). Do not reuse ChimeraX/VTK contour
@@ -99,6 +285,9 @@
     this.isoPercentileSamples = null;
     this.isoSliderRange = null;
     this.onChimeraxIsoChange = options.onChimeraxIsoChange || null;
+    /** Called each time the ChimeraX images are shown again (a new image, another order,
+     *  none). */
+    this.onChimeraxShown = options.onChimeraxShown || null;
     this.onResetViewClick = options.onResetViewClick || null;
     this.canResetView = options.canResetView || null;
     this._chimeraxIsoRerenderTimer = null;
@@ -254,11 +443,92 @@
   };
 
   TrajectoryVolumeDisplay.prototype._chimeraxImageSrc = function (b64) {
+    return FrameCrop.src(b64);
+  };
+
+  /**
+   * What the viewer shows for frame ``b64``: the frame cut to the one box of the
+   * frames held now. While that box is worked out, a frame already cut to the box
+   * before is shown so, and a new one whole; the viewer is repainted when it is ready.
+   */
+  TrajectoryVolumeDisplay.prototype._chimeraxShownSrc = function (b64) {
     if (!b64) return "";
-    var s = String(b64).trim();
-    if (!s) return "";
-    if (s.indexOf("data:image") === 0) return s;
-    return "data:image/png;base64," + s;
+    this._syncFrameCrop();
+    var cut = this._frameCrop.urls.get(b64);
+    return cut || FrameCrop.src(b64);
+  };
+
+  /** Whether the frames' one crop box, or a frame cut to it, is still to come. */
+  TrajectoryVolumeDisplay.prototype.frameCropOwed = function () {
+    return !!this._frameCrop.owed;
+  };
+
+  TrajectoryVolumeDisplay.prototype._markFrameCropOwed = function (owed) {
+    this._frameCrop.owed = !!owed;
+    var img = this.chimeraxPreviewEl;
+    if (!img) return;
+    if (owed) img.dataset.cropOwed = "1";
+    else delete img.dataset.cropOwed;
+  };
+
+  /** A new box when the frames held are not those the box was made for. */
+  TrajectoryVolumeDisplay.prototype._syncFrameCrop = function () {
+    var st = this._frameCrop;
+    var frames = this.chimeraxImages || [];
+    var same = st.frames.length === frames.length;
+    for (var i = 0; same && i < frames.length; i++) same = st.frames[i] === frames[i];
+    if (same) return;
+    st.frames = frames.slice();
+    var gen = ++st.gen;
+    var held = [];
+    for (var j = 0; j < frames.length; j++) {
+      if (frames[j] && held.indexOf(frames[j]) < 0) held.push(frames[j]);
+    }
+    if (!held.length || !FrameCrop.canDraw()) {
+      st.box = null;
+      st.boxKey = "whole";
+      st.urls = new Map();
+      this._markFrameCropOwed(false);
+      return;
+    }
+    this._markFrameCropOwed(true);
+    var self = this;
+    var work = FrameCrop.boxFor(held)
+      .then(function (box) {
+        if (gen !== st.gen) return null;
+        var key = FrameCrop.boxKey(box);
+        if (key !== st.boxKey) {
+          st.box = box;
+          st.boxKey = key;
+          st.urls = new Map();
+        }
+        if (!box) return null;
+        var urls = st.urls;
+        return Promise.all(held.map(function (b64) {
+          if (urls.has(b64)) return null;
+          return FrameCrop.crop(b64, box).then(function (url) {
+            if (urls === st.urls) urls.set(b64, url);
+          });
+        }));
+      })
+      .catch(function () { return null; })
+      .then(function () {
+        if (gen !== st.gen) return;
+        self._markFrameCropOwed(false);
+        self._repaintChimeraxFrame();
+      });
+    // Work the page has not done yet, until the frame is shown cut to the box.
+    if (global.CryoPagePending) global.CryoPagePending.until(work, "frame crop");
+  };
+
+  /** The frame on view again, now that its crop is ready. */
+  TrajectoryVolumeDisplay.prototype._repaintChimeraxFrame = function () {
+    var img = this.chimeraxPreviewEl;
+    if (this.backend !== "chimerax" || !img || img.hidden) return;
+    var i = this._lastChimeraxDisplayIndex;
+    if (i == null || !this._chimeraxImageReadyAt(i)) return;
+    var src = this._chimeraxShownSrc(this.chimeraxImages[i]);
+    if (img.src !== src) img.src = src;
   };
 
   /**
@@ -543,10 +813,23 @@
     }
   };
 
-  TrajectoryVolumeDisplay.prototype._holdChimeraxImagesForRerender = function () {
+  TrajectoryVolumeDisplay.prototype._holdChimeraxImagesForRerender = function (view) {
     var n = this._volumeNavCount();
     if (n < 1) return;
     while (this.chimeraxImages.length < n) this.chimeraxImages.push(null);
+    // Kept for giveBackChimeraxImagesHeldForRerender, with the list they are taken
+    // from and the view of the press that took them (``view``, the page's): a redraw
+    // that holds twice (Rotate, then its request), or another drawn in its stead (a
+    // colour), finds that list emptied, and keeps what the first hold took. A redraw
+    // that succeeds shows its images with loadPayload, which lets go of what was kept.
+    var held = this._chimeraxHeldForRerender;
+    if (!held || held.list !== this.chimeraxImages) {
+      this._chimeraxHeldForRerender = {
+        list: this.chimeraxImages,
+        images: this.chimeraxImages.slice(0, n),
+        view: view || null
+      };
+    }
     this._chimeraxRerenderReadyMask = new Array(n);
     for (var hi = 0; hi < n; hi++) {
       this._chimeraxRerenderReadyMask[hi] = this._chimeraxImageReadyAt(hi);
@@ -561,6 +844,28 @@
       this.chimeraxPreviewEl.src = "";
       this.chimeraxPreviewEl.hidden = true;
     }
+  };
+
+  /**
+   * A ChimeraX redraw that failed: show again the images it took off the viewer, in
+   * the slots they are in now. Nothing comes back once other images replaced them.
+   * Returns the view kept with the images given back, or null.
+   */
+  TrajectoryVolumeDisplay.prototype.giveBackChimeraxImagesHeldForRerender = function () {
+    var held = this._chimeraxHeldForRerender;
+    this._chimeraxHeldForRerender = null;
+    if (!held || held.list !== this.chimeraxImages) return null;
+    for (var i = 0; i < held.images.length && i < this.chimeraxImages.length; i++) {
+      if (!this.chimeraxImages[i]) this.chimeraxImages[i] = held.images[i];
+    }
+    if (this.backend !== "chimerax") return held.view;
+    if (!this._chimeraxImageReadyAt(this.chimeraxFocusIndex)) {
+      this.chimeraxFocusIndex = this._nearestRenderedChimeraxIndex(this.chimeraxFocusIndex);
+    }
+    this._renderChimerax();
+    this._syncChrome();
+    this._syncChimeraxRenderingOverlay();
+    return held.view;
   };
 
   TrajectoryVolumeDisplay.prototype._chimeraxTickReadyAt = function (index) {
@@ -608,6 +913,8 @@
     while (this.chimeraxImages.length < total) this.chimeraxImages.push(null);
     while (this.volumes.length < total) this.volumes.push(null);
     if (i < this.chimeraxImages.length) this.chimeraxImages[i] = null;
+    var held = this._chimeraxHeldForRerender;
+    if (held && i < held.images.length) held.images[i] = null;
     if (i < this.volumes.length) this.volumes[i] = null;
     if (this.backend === "chimerax" && !this._chimeraxImageReadyAt(this.chimeraxFocusIndex)) {
       this.chimeraxFocusIndex = this._nearestRenderedChimeraxIndex(this.chimeraxFocusIndex);
@@ -639,6 +946,8 @@
       this.chimeraxPreviewEl = null;
     }
     this._ensureChimeraxPreview();
+    this._syncFrameCrop();
+    this._markFrameCropOwed(this._frameCrop.owed);
     this._destroyRaycast();
     if (this.sliceViewer) this.sliceViewer.setVolumes([], false);
     var hasImages = this._countRenderedChimeraxImages() > 0;
@@ -651,7 +960,7 @@
     if (this.vtkContainerEl) this.vtkContainerEl.hidden = true;
     if (this.chimeraxPreviewEl) {
       if (this._chimeraxImageReadyAt(displayIndex)) {
-        this.chimeraxPreviewEl.src = this._chimeraxImageSrc(
+        this.chimeraxPreviewEl.src = this._chimeraxShownSrc(
           this.chimeraxImages[displayIndex]
         );
         this.chimeraxPreviewEl.hidden = false;
@@ -662,12 +971,23 @@
     }
     this._syncChrome();
     this._syncChimeraxRenderingOverlay();
+    if (typeof this.onChimeraxShown === "function") this.onChimeraxShown();
   };
 
   TrajectoryVolumeDisplay.prototype.setJobStatus = function (msg, busy) {
     this._explicitJobStatusBusy = !!busy;
+    this._vtkPaintStatusShown = false;
     this.setStatus(msg, busy);
     this._syncChrome();
+  };
+
+  /** The 3-D viewer's own "Loading volume…" while it paints. The status of a job of the
+   *  page (a load of several volumes, a decode) stays: it is not replaced, and the end
+   *  of a paint takes down only the viewer's own. */
+  TrajectoryVolumeDisplay.prototype._setVtkPaintStatus = function (busy) {
+    if (this._explicitJobStatusBusy && !this._vtkPaintStatusShown) return;
+    this.setJobStatus(busy ? "Loading volume…" : "", busy);
+    this._vtkPaintStatusShown = !!busy;
   };
 
   TrajectoryVolumeDisplay.prototype._volumeDisplayPlaceholderActive = function () {
@@ -806,18 +1126,21 @@
     // Nav chrome only — a full `_syncChrome()` here can toggle overlay
     // attributes and re-enter `syncTrajectoryUiBusy()` via MutationObserver.
     this._syncVolumeNavChrome();
+    // The end of a job can sync the "Rendering…" badge while this flag still
+    // says busy; it is often lowered last, so take the badge down with it.
+    // (The observer's next sync finds the flag unchanged and stops there.)
+    if (!on && (this.backend === "chimerax" || this.backend === "vtk")) {
+      this._syncChimeraxRenderingOverlay();
+    }
   };
 
   TrajectoryVolumeDisplay.prototype._volumeNavSuspended = function () {
     if (this.volumeGenerationBusy) return true;
-    // Do not lock the volume slider during VTK paint: disabling the range
-    // input mid-drag aborts the gesture after a single tick. Overlapping
-    // paints are discarded via _vtkPaintGen + vtkFocusIndex checks in
-    // _renderVtk instead.
-    if (this.backend === "chimerax") {
-      if (this.chimeraxRerenderInFlight) return false;
-      if (this.chimeraxRendering) return true;
-    }
+    // A decode and every ChimeraX render, including a re-render of images
+    // already on screen, hold the trajectory slider. A VTK paint of the volume
+    // the user just selected does not: disabling the range input mid-drag
+    // would abort the gesture after one tick.
+    if (this.chimeraxRendering || this.chimeraxRerenderInFlight) return true;
     return false;
   };
 
@@ -831,7 +1154,7 @@
       this.endChimeraxViewBatch();
     } else if (opts.rerender) {
       this.chimeraxRerenderInFlight = true;
-      this._holdChimeraxImagesForRerender();
+      this._holdChimeraxImagesForRerender(opts.viewBefore);
     } else if (opts.rerender === false) {
       this.chimeraxRerenderInFlight = false;
     }
@@ -891,7 +1214,6 @@
   TrajectoryVolumeDisplay.prototype._prepareVtkViewFromChimerax = function () {
     this.raycastVolIndex = null;
     this._pendingApplyViewTurnsToVtk = null;
-    this._pendingApplyViewMatrixToVtk = false;
     var hasCxFrame = this._countRenderedChimeraxImages() > 0;
     var cxTurns = [];
     if (hasCxFrame) {
@@ -915,15 +1237,14 @@
         this._pendingApplyViewTurnsToVtk = cxTurns.slice();
         this.vtkCameraUserAdjusted = true;
       }
-      // Identity / default ChimeraX view → VTK resetCamera (no pending matrix).
+      // Identity / default ChimeraX view → VTK resetCamera.
       return;
     }
-    // No ChimeraX frame: restore last VTK camera if we have a sane stash.
-    if (this._vtkViewMatrixBeforeChimerax
-        && !isDegenerateChimeraxViewMatrix(this._vtkViewMatrixBeforeChimerax)) {
-      this.setSharedViewMatrix(this._vtkViewMatrixBeforeChimerax);
-      this._pendingApplyViewMatrixToVtk = true;
-    } else if (this._vtkViewTurnsBeforeChimerax && this._vtkViewTurnsBeforeChimerax.length) {
+    // No ChimeraX frame: restore the last VTK orbit, as turns from the default view.
+    // Not the VTK view matrix: its translation is zeroed, and as the camera's matrix it
+    // put the eye at a corner of the volume (a nearly empty picture) and held the
+    // camera there through orbits and Reset view.
+    if (this._vtkViewTurnsBeforeChimerax && this._vtkViewTurnsBeforeChimerax.length) {
       this._pendingApplyViewTurnsToVtk = this._vtkViewTurnsBeforeChimerax.slice();
     }
   };
@@ -984,18 +1305,11 @@
    * (preferred) so round-trips share one representation.
    */
   TrajectoryVolumeDisplay.prototype._prepareChimeraxViewFromVtk = function () {
-    this._vtkChimeraxSyncMatrix = "";
     this._vtkChimeraxSyncTurns = [];
     var hasVtkVolume = !!(this.raycastView && this.raycastView.volume
       && this._countReadyVolumes() > 0);
     if (!hasVtkVolume) return;
     this.getChimeraxViewMatrix();
-    var vm = this.getSharedViewMatrix();
-    if (vm && !isDegenerateChimeraxViewMatrix(vm)) {
-      this._vtkViewMatrixBeforeChimerax = vm;
-    } else {
-      this._vtkViewMatrixBeforeChimerax = "";
-    }
     var vtkTurns = [];
     if (typeof this.raycastView.getChimeraxViewTurns === "function") {
       vtkTurns = this.raycastView.getChimeraxViewTurns() || [];
@@ -1006,7 +1320,6 @@
       }
     }
     this._vtkChimeraxSyncTurns = vtkTurns.slice();
-    this._vtkChimeraxSyncMatrix = this._vtkViewMatrixBeforeChimerax;
     var syncPayload = { view_matrix: "", view_turns: [] };
     // Prefer orient-relative ``turn y`` / ``turn x`` for VTK→ChimeraX. ChimeraX
     // runs ``volume center`` then ``view orient`` + turns; a VTK view-matrix with
@@ -1163,19 +1476,11 @@
     }
   };
 
-  TrajectoryVolumeDisplay.prototype._applySharedViewMatrixToVtk = function (view) {
-    var vm = this.sharedViewMatrix || this.lastVtkViewMatrix;
-    if (!view || !vm) return;
-    if (typeof view.setChimeraxViewMatrixCamera === "function") {
-      view.setChimeraxViewMatrixCamera(vm);
-    }
-    this._pendingApplyViewMatrixToVtk = false;
-  };
-
   TrajectoryVolumeDisplay.prototype.loadPayload = function (payload, opts) {
     opts = opts || {};
     this.volumes = (payload && payload.volumes) ? payload.volumes.slice() : [];
     this.chimeraxImages = (payload && payload.images) ? payload.images.slice() : [];
+    this._chimeraxHeldForRerender = null;
     if (payload && payload.expectedVolumeCount != null) {
       this.expectedVolumeCount = Number(payload.expectedVolumeCount);
     } else if (!this.volumes.length && !(payload && payload.images && payload.images.length)) {
@@ -1190,7 +1495,7 @@
     if (this.vtkFocusIndex < 0) this.vtkFocusIndex = 0;
     if (this.chimeraxFocusIndex >= this.chimeraxImages.length) this.chimeraxFocusIndex = 0;
     if (this.chimeraxFocusIndex < 0) this.chimeraxFocusIndex = 0;
-    this._refreshIsoSamplesFromVolumes();
+    this.refreshIsoSamplesFromVolumes();
     if (!opts.deferRender) this._renderCurrent();
     this._syncVolumeNavChrome();
   };
@@ -1205,7 +1510,13 @@
     if (typeof permuteArray !== "function") return;
 
     this.volumes = permuteArray(this.volumes, permutation);
+    var held = this._chimeraxHeldForRerender;
+    var heldHere = !!(held && held.list === this.chimeraxImages);
     this.chimeraxImages = permuteArray(this.chimeraxImages, permutation);
+    if (heldHere) {
+      held.list = this.chimeraxImages;
+      held.images = permuteArray(held.images, permutation);
+    }
     if (Array.isArray(this._chimeraxRerenderReadyMask)) {
       this._chimeraxRerenderReadyMask = permuteArray(this._chimeraxRerenderReadyMask, permutation);
     }
@@ -1237,7 +1548,14 @@
     this._syncVolumeNavChrome();
   };
 
-  TrajectoryVolumeDisplay.prototype._refreshIsoSamplesFromVolumes = function () {
+  /**
+   * Re-read the iso samples from the volumes in the page and settle the contour level.
+   * The page calls it for a render (forRender), with the volume the render's first
+   * request begins with for a catalog render (firstAsked).
+   */
+  TrajectoryVolumeDisplay.prototype.refreshIsoSamplesFromVolumes = function (
+    forRender, firstAsked
+  ) {
     if (!global.CryoVolume3dUtils) return;
     var vol = null;
     for (var i = 0; i < this.volumes.length; i++) {
@@ -1246,10 +1564,74 @@
         break;
       }
     }
+    // The level follows the volume at the path's first point (slider position 1), unless
+    // the user set one with the ChimeraX or 3-D viewer's slider (the slice viewer's sets
+    // only the 2-D floor). When another volume comes to that point, the page suggests the
+    // level from that volume's values if they are in the page; with no level yet, the
+    // first volume whose values come suggests a provisional one. A catalog first point
+    // whose values are not in the page is asked about by a render whose first request
+    // begins with it (firstAsked): that request carries no level and its reply brings the
+    // volume's (setChimeraxIsoRange), unless the level is known to be that volume's. A
+    // decoded first point is not asked about. Every other render sends the level the page
+    // has. While ChimeraX images are kept, a level seeded from values waits for their next
+    // drawing (forRender); the 3-D viewer takes it at once. A volume is known by its id, a
+    // decoded one by its data. The paths this leaves at a level from before a change, or
+    // with images at two levels, are recorded by the strict xfails of
+    // TestTheIsoLevelIsTheFirstVolumes (tests/dashboard/test_dashboard_trajectory_overlaps.py).
+    // Not recorded: a point added along the line that snaps to a k-means centre is left
+    // out of a turn and of the Render after another particle set, so when a Reverse or
+    // another set changes the level, its image keeps the level it was drawn at.
+    var first = this.volumes[0];
+    var firstId = typeof this.pathFirstVolumeId === "function" ? this.pathFirstVolumeId() : null;
+    if (firstId != null) {
+      // Found by the id the page names: after a Reverse these slots can keep the old order.
+      first = null;
+      for (var k = 0; k < this.volumes.length; k++) {
+        var v = this.volumes[k];
+        if (v && v.volume_b64 && String(v.vol_id || v.catalog_id) === String(firstId)) {
+          first = v;
+          break;
+        }
+      }
+    }
+    var firstIn = !!(first && first.volume_b64);
+    var firstKey = firstIn ? (first.vol_id || first.catalog_id || first.volume_b64) : null;
+    // Each render decides afresh whether it asks the server for the level.
+    if (forRender) this._isoLevelStale = false;
+    var pageLevel = !this._isoLevelUserSet && this.chimeraxIsoLevel != null
+      && !this._isoLevelStale && !this._isoLevelProvisional;
+    if (firstIn && pageLevel && this._isoFirstVolId == null && firstId == null) {
+      // A decoded first point: the level of a reply that named no volume (a decoded
+      // path's, whose first decoded volume the server suggests it for) is kept as that
+      // point's when its values come: the page takes the server's suggestion over its
+      // own. After a Reverse that first decoded volume is the old first point, so the
+      // level kept is the old first point's. A catalog first point does not take such
+      // a level: it asks for its own, or its values suggest it.
+      this._isoFirstVolId = firstKey;
+    }
+    if (forRender && firstId != null && firstAsked != null
+        && String(firstAsked) === String(firstId) && !firstIn && !this._isoLevelUserSet
+        && !(pageLevel && this._isoFirstVolId === firstId)) {
+      // This render's first request begins with the path's first volume, whose values
+      // are not in the page and whose level the level is not known to be: that request
+      // carries none (getChimeraxIsoLevel), and its reply brings that volume's
+      // (setChimeraxIsoRange).
+      this._isoLevelStale = true;
+      return;
+    }
     if (!vol) return;
+    var seedLevel = !this._isoLevelUserSet && (this.chimeraxIsoLevel == null
+      || (firstIn && firstKey !== this._isoFirstVolId));
+    if (seedLevel && !forRender && this.chimeraxIsoLevel != null
+        && this.backend !== "vtk" && this._countRenderedChimeraxImages() > 0) {
+      this._syncIsoSliderFromState();
+      return;
+    }
+    if (seedLevel && firstIn) vol = first;
     // Skip full float32 decode when the iso source blob is unchanged (e.g. waypoint
     // append remounts the slider with the same decoded volumes plus empty slots).
-    if (this._isoSampleSourceB64 === vol.volume_b64
+    if (!seedLevel
+        && this._isoSampleSourceB64 === vol.volume_b64
         && this.isoPercentileSamples
         && this.isoPercentileSamples.length) {
       this._syncIsoSliderFromState();
@@ -1261,8 +1643,11 @@
       var values = U.decodeFloat32Volume(vol.volume_b64, vol.D);
       this.isoPercentileSamples = U.volumePercentileSamples(values);
       this.isoSliderRange = U.isoSliderDataRange(this.isoPercentileSamples);
-      if (this.chimeraxIsoLevel == null) {
+      if (seedLevel) {
         this.chimeraxIsoLevel = U.suggestIsoDataValue(this.isoPercentileSamples);
+        this._isoLevelProvisional = !firstIn;
+        this._isoLevelStale = false;
+        this._isoFirstVolId = firstKey;
       }
       this._isoSampleSourceB64 = vol.volume_b64;
       this._syncIsoSliderFromState();
@@ -1272,19 +1657,33 @@
     }
   };
 
-  TrajectoryVolumeDisplay.prototype.setChimeraxIsoRange = function (min, max, level) {
+  TrajectoryVolumeDisplay.prototype.setChimeraxIsoRange = function (min, max, level, forId) {
     min = Number(min);
     max = Number(max);
     if (isFinite(min) && isFinite(max) && max > min) {
       this.isoSliderRange = { min: min, max: max };
     }
-    if (level != null && isFinite(Number(level))) {
-      this.chimeraxIsoLevel = Number(level);
+    // A reply gives back the level its request carried; to a request that carried none,
+    // the server suggests the level of its first volume (forId, when the page knows it).
+    // A reply's level is taken only while the page has none to send, or asked for the
+    // path's first volume's: then only from the reply for that volume. Never over a level
+    // seeded from the volumes or set by the user.
+    level = level != null ? Number(level) : NaN;
+    var askedFor = this._isoLevelStale && forId != null
+      && typeof this.pathFirstVolumeId === "function"
+      && String(forId) === String(this.pathFirstVolumeId());
+    if (isFinite(level) && !this._isoLevelUserSet
+        && (this.chimeraxIsoLevel == null || askedFor)) {
+      this.chimeraxIsoLevel = level;
+      this._isoFirstVolId = forId != null ? String(forId) : null;
+      this._isoLevelProvisional = false;
+      this._isoLevelStale = false;
     }
     this._syncIsoSliderFromState();
   };
 
   TrajectoryVolumeDisplay.prototype.getChimeraxIsoLevel = function () {
+    if (this._isoLevelStale) return null;
     if (this.chimeraxIsoLevel != null && isFinite(this.chimeraxIsoLevel)) {
       return this.chimeraxIsoLevel;
     }
@@ -1730,6 +2129,9 @@
     if (this.btnVolNext) this.btnVolNext.disabled = !navStepEnabled;
     if (this.volumeSliderEl) {
       this.volumeSliderEl.disabled = !active;
+      this.volumeSliderEl.title = navSuspended
+        ? "Unavailable while volumes are decoding or rendering."
+        : "";
       this.volumeSliderEl.min = "0";
       this.volumeSliderEl.max = String(Math.max(0, total - 1));
       this.volumeSliderEl.step = "1";
@@ -2018,6 +2420,7 @@
         return;
       }
       this._syncChrome();
+      if (typeof this.onChimeraxShown === "function") this.onChimeraxShown();
       return;
     }
     if (this.backend === "chimerax") {
@@ -2029,10 +2432,6 @@
       this.chimeraxPreviewEl.src = "";
     }
     this._renderInteractive();
-  };
-
-  TrajectoryVolumeDisplay.prototype._stepChimeraxFocus = function (delta) {
-    this._stepReadyFocus(delta);
   };
 
   TrajectoryVolumeDisplay.prototype._cycleVtkFocus = function (delta) {
@@ -2094,19 +2493,30 @@
     }
   };
 
+  /* Fit the 3-D viewer to its box once the page has laid out, and draw it. Calls made
+     before that draw share it: the page asks for one on every change of its chrome, often
+     tens in a row, and each draw is a whole ray cast (seconds without a GPU). */
   TrajectoryVolumeDisplay.prototype._scheduleVtkResize = function () {
     var self = this;
     if (!this.raycastView || typeof this.raycastView.resize !== "function") return;
+    if (this._vtkResizePending) return;
+    this._vtkResizePending = true;
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
-        if (!self.raycastView) return;
-        self.raycastView.resize();
-        if (self.raycastView.renderWindow
-            && typeof self.raycastView.renderWindow.render === "function") {
-          self.raycastView.renderWindow.render();
-        }
+        self._vtkResizePending = false;
+        if (self.raycastView) self._resizeAndRenderVtk(self.raycastView);
       });
     });
+  };
+
+  /* vtk.js's resize draws the scene as well; a view without a render window to fit only
+     draws. */
+  TrajectoryVolumeDisplay.prototype._resizeAndRenderVtk = function (view) {
+    if (view.grw && typeof view.resize === "function") {
+      view.resize();
+    } else if (view.renderWindow && typeof view.renderWindow.render === "function") {
+      view.renderWindow.render();
+    }
   };
 
   TrajectoryVolumeDisplay.prototype._vtkResizeTarget = function () {
@@ -2162,9 +2572,7 @@
     // One volume at a time: never paint a neighbour while the focused slot
     // is still fetching — keep the loading overlay instead.
     if (!this._volumeReadyAt(focus)) {
-      if (!this._explicitJobStatusBusy && !this.volumeGenerationBusy) {
-        this.setJobStatus("Loading volume\u2026", true);
-      }
+      if (!this.volumeGenerationBusy) this._setVtkPaintStatus(true);
       if (this.viewportEl) this.viewportEl.hidden = false;
       this._syncChrome();
       return Promise.resolve(false);
@@ -2183,7 +2591,7 @@
     // enabled; stale paints abort when vtkFocusIndex / _vtkPaintGen diverge.
     this._vtkPaintGen = (this._vtkPaintGen || 0) + 1;
     var paintGen = this._vtkPaintGen;
-    this.setJobStatus("Loading volume\u2026", true);
+    this._setVtkPaintStatus(true);
     if (this.viewportEl) this.viewportEl.hidden = false;
     this._syncChrome();
     return this._ensureRaycastView().then(function (view) {
@@ -2194,10 +2602,9 @@
       if (self.raycastVolIndex === idx && self.raycastView === view) {
         self._syncIsoSlider(view);
         if (self._pendingApplyViewTurnsToVtk) self._applyPendingViewTurnsToVtk(view);
-        else if (self._pendingApplyViewMatrixToVtk) self._applySharedViewMatrixToVtk(view);
         if (self.vtkContainerEl) self.vtkContainerEl.hidden = false;
         if (self.viewportEl) self.viewportEl.hidden = false;
-        self.setJobStatus("", false);
+        self._setVtkPaintStatus(false);
         self._syncChrome();
         self._scheduleVtkResize();
         return true;
@@ -2218,27 +2625,21 @@
       var preserveView = !!(hadVolume
         && !switchingVolume
         && (self.vtkSessionViewMatrix || self.getSharedViewMatrix()));
+      // A slider step nulls the painted slot, so every hop is a switch. Replaying
+      // the frozen orbit after resetCamera shows the default pose, then the turn.
+      // Once the user has orbited a volume that is already on screen, keep that camera.
+      var keepUserCamera = !!(switchingVolume && hadVolume && self.vtkCameraUserAdjusted);
       var pendingTurns = !!(self._pendingApplyViewTurnsToVtk && self._pendingApplyViewTurnsToVtk.length);
-      var pendingMatrix = !!self._pendingApplyViewMatrixToVtk;
       self._suppressVtkCameraCapture = true;
-      // Always reset the default camera when the focused slot changes —
-      // preserving the prior camera across setVolumeFromB64 left a blank
-      // viewport after the first volume (clipping / framing race).
-      view.setVolumeFromB64(vol.volume_b64, vol.D, { skipDefaultCamera: preserveView });
+      // The first volume still takes the default camera. A later slot keeps a
+      // camera the user has already set; clipping is reset with the new volume.
+      view.setVolumeFromB64(vol.volume_b64, vol.D, {
+        skipDefaultCamera: preserveView || keepUserCamera
+      });
       if (typeof view.setInteractionEnabled === "function") view.setInteractionEnabled(true);
       if (self.vtkContainerEl) self.vtkContainerEl.hidden = false;
       self.raycastVolIndex = idx;
-      if (pendingMatrix && self.sharedViewMatrix
-        && typeof view.setChimeraxViewMatrixCamera === "function") {
-        var matrixOk = view.setChimeraxViewMatrixCamera(self.sharedViewMatrix);
-        self._pendingApplyViewMatrixToVtk = false;
-        if (!matrixOk && self._vtkViewTurnsBeforeChimerax
-          && self._vtkViewTurnsBeforeChimerax.length
-          && typeof view.applyChimeraxViewTurns === "function") {
-          view.applyChimeraxViewTurns(self._vtkViewTurnsBeforeChimerax);
-        }
-        self._captureVtkSessionViewMatrix(view);
-      } else if (pendingTurns) {
+      if (pendingTurns) {
         self._applyPendingViewTurnsToVtk(view);
         self._captureVtkSessionViewMatrix(view);
         // Freeze ChimeraX→VTK pending orbit so later slider hops stay aligned.
@@ -2251,7 +2652,7 @@
             });
           }
         }
-      } else if (switchingVolume && savedTurns && savedTurns.length
+      } else if (!keepUserCamera && switchingVolume && savedTurns && savedTurns.length
           && typeof view.applyChimeraxViewTurns === "function") {
         // Re-apply frozen orbit after this slot's default frame. Full reset
         // inside apply keeps the turn basis identical for every volume.
@@ -2266,13 +2667,10 @@
       if (self.vtkContainerEl) self.vtkContainerEl.hidden = false;
       self.getChimeraxViewMatrix();
       self._syncIsoSlider(view);
-      self.setJobStatus("", false);
+      self._setVtkPaintStatus(false);
       self._syncChrome();
       self._syncVolumeNavChrome();
-      if (typeof view.resize === "function") view.resize();
-      if (view.renderWindow && typeof view.renderWindow.render === "function") {
-        view.renderWindow.render();
-      }
+      self._resizeAndRenderVtk(view);
       self._scheduleVtkResize();
       return true;
     }).catch(function (err) {
@@ -2336,6 +2734,8 @@
     );
     if (this.backend === "chimerax") {
       this.chimeraxIsoLevel = level;
+      this._isoLevelUserSet = true;
+      this._isoLevelStale = false;
       if (typeof this.onChimeraxIsoChange === "function") {
         var self = this;
         if (self._chimeraxIsoRerenderTimer) clearTimeout(self._chimeraxIsoRerenderTimer);
@@ -2354,6 +2754,8 @@
     if (!this.raycastView) return;
     this.raycastView.setIsoLevel(level);
     this.chimeraxIsoLevel = level;
+    this._isoLevelUserSet = true;
+    this._isoLevelStale = false;
   };
 
   TrajectoryVolumeDisplay.prototype._pan = function (dx, dy) {
@@ -2409,12 +2811,6 @@
     this.expandedBelow = false;
     this.expandedHostEl.hidden = true;
   };
-  TrajectoryVolumeDisplay.prototype._rememberViewportHome = function () {
-    if (!this.viewportEl || this._viewportHomeParent) return;
-    this._viewportHomeParent = this.viewportEl.parentElement;
-    this._viewportHomeNext = this.viewportEl.nextSibling;
-  };
-
   TrajectoryVolumeDisplay.prototype._rememberControlsHome = function () {
     if (!this.controlsDockEl || this._controlsHomeParent) return;
     this._controlsHomeParent = this.controlsDockEl.parentElement;

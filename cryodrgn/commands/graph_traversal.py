@@ -4,7 +4,7 @@ Example usage
 -------------
 # Find the path between kmeans cluster centers from cryodrgn analyze
 $ cryodrgn graph_traversal my_workdir/z.50.pkl \
-                           --anchors my_workdir/analyze.50/centers_ind.txt \
+                           --anchors my_workdir/analyze.50/kmeans20/centers_ind.txt \
                            -o graph_traversal/z-path.txt \
                            --outind graph_traversal/z-path.ind.txt
 
@@ -211,58 +211,51 @@ def main(args: argparse.Namespace) -> None:
         anchor_str = f"{anchors[i]}->{anchors[i + 1]}"
         src, dest = anchors[i], anchors[i + 1]
         path, total_distance = graph.find_path(src, dest)
+        if path is None:
+            raise ValueError(
+                f"Could not find a {anchor_str} path! These anchors are not connected "
+                "in the nearest-neighbor graph; try larger values of --max-neighbors "
+                "and --avg-neighbors, or other anchors."
+            )
+
         path_zdata = zdata[path].cpu().numpy()
         dists = ((path_zdata[1:, :] - path_zdata[0:-1, :]) ** 2).sum(axis=1) ** 0.5
-
-        if path is not None:
-            if full_path and full_path[-1] == path[0]:
-                path = path[1:]
-            else:
-                dists = [0] + dists.tolist()
-
-            new_df = pd.DataFrame(
-                zdata_np[path],
-                index=path,
-                columns=[f"z{i + 1}" for i in range(D)],
-            )
-            new_df["dist"] = dists
-            zdata_df = pd.concat([zdata_df, new_df])
-            full_path += path
-
-            euc_dist = ((path_zdata[0] - path_zdata[-1]) ** 2).sum() ** 0.5
-            print(f"Total path distance {anchor_str}: {total_distance:.4g}")
-            print(f" Euclidean distance {anchor_str}: {euc_dist:.4g}")
+        if full_path and full_path[-1] == path[0]:
+            path = path[1:]
         else:
-            logger.warning(f"Could not find a {anchor_str} path!")
-            full_path = None
-            break
+            dists = [0] + dists.tolist()
 
-    if full_path:
-        if args.verbose:
-            zdata_df.index = [
-                f"{i}(a)" if i in anchors else str(i) for i in zdata_df.index
-            ]
-            zdata_df.index.name = "ind"
-            print_data = zdata_df.round(3).to_csv(sep="\t")
-            logger.info(f"Found shortest nearest-neighbor path:\n{print_data}")
+        new_df = pd.DataFrame(
+            zdata_np[path],
+            index=path,
+            columns=[f"z{i + 1}" for i in range(D)],
+        )
+        new_df["dist"] = dists
+        zdata_df = pd.concat([zdata_df, new_df])
+        full_path += path
 
-        if args.outind:
-            if not os.path.exists(os.path.dirname(args.outind)):
-                os.makedirs(os.path.dirname(args.outind))
-            logger.info(
-                f"Saving path indices relative to {args.zfile} to {args.outind}"
-            )
-            np.savetxt(args.outind, full_path, fmt="%d")
+        euc_dist = ((path_zdata[0] - path_zdata[-1]) ** 2).sum() ** 0.5
+        print(f"Total path distance {anchor_str}: {total_distance:.4g}")
+        print(f" Euclidean distance {anchor_str}: {euc_dist:.4g}")
 
-        if args.outtxt:
-            if not os.path.exists(os.path.dirname(args.outtxt)):
-                os.makedirs(os.path.dirname(args.outtxt))
-            logger.info(f"Saving path z-values to {args.outtxt}")
-            np.savetxt(args.outtxt, zdata_np[full_path])
+    if args.verbose:
+        zdata_df.index = [f"{i}(a)" if i in anchors else str(i) for i in zdata_df.index]
+        zdata_df.index.name = "ind"
+        print_data = zdata_df.round(3).to_csv(sep="\t")
+        logger.info(f"Found shortest nearest-neighbor path:\n{print_data}")
 
-        t2 = dt.now()
-        elapsed_time = t2 - t1
-        logger.info(f"Graph traversal completed in {elapsed_time}")
+    if args.outind:
+        if not os.path.exists(os.path.dirname(args.outind)):
+            os.makedirs(os.path.dirname(args.outind))
+        logger.info(f"Saving path indices relative to {args.zfile} to {args.outind}")
+        np.savetxt(args.outind, full_path, fmt="%d")
 
-    elif len(anchors) > 2:
-        logger.warning(f"Could not find a path between {anchors[0]} and {anchors[-1]}!")
+    if args.outtxt:
+        if not os.path.exists(os.path.dirname(args.outtxt)):
+            os.makedirs(os.path.dirname(args.outtxt))
+        logger.info(f"Saving path z-values to {args.outtxt}")
+        np.savetxt(args.outtxt, zdata_np[full_path])
+
+    t2 = dt.now()
+    elapsed_time = t2 - t1
+    logger.info(f"Graph traversal completed in {elapsed_time}")

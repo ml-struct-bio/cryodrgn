@@ -8,6 +8,16 @@ on:
       - '[0-9]+\.[0-9]+\.[0-9]+-*'
   pull_request:
     branches: [ main ]
+  # By hand, on any branch and without a tag: the Actions tab, or
+  # `gh workflow run tests.yml --ref <branch>`.
+  workflow_dispatch:
+    inputs:
+      # `-f rerun_failed_tests=false`: every failure fails its job. One such run before
+      # a tag shows what the reruns would take up.
+      rerun_failed_tests:
+        description: Run a failed dashboard test again, up to twice, as a push does
+        type: boolean
+        default: true
 
 jobs:
   run_tests:
@@ -25,9 +35,24 @@ jobs:
       # which would keep CI green while covering nothing. Require it here so a
       # runner image losing SwiftShader is reported as a failure.
       CRYODRGN_REQUIRE_WEBGL: 1
+      # Each failed test of tests/dashboard leaves a folder here: the failure, the stacks
+      # of its process's threads, the installed versions and what the test handed over;
+      # of a browser test also a screenshot and the console messages of its pages and the
+      # browser's GPU report. Uploaded below from every job.
+      CRYODRGN_TEST_BROWSER_REPORTS: ${{ github.workspace }}/browser-reports
+      # What tells this job from another, whether it fails or passes: the machine and
+      # what pip installed, each test's outcome and time, and which fixture run the
+      # dashboard tests trained (tests/dashboard/run_records.py); uploaded below too.
+      CRYODRGN_TEST_RECORDS: ${{ github.workspace }}/test-records
+      # A dashboard test that fails is run again, up to twice, and none of it goes unseen
+      # (tests/dashboard/rerun_ledger.py): each further attempt is listed at the end of
+      # its step, with the failure before it, and kept in the records; a step that ran
+      # more than three tests again fails; and the last job below fails when one test was
+      # run again in two jobs.
+      CRYODRGN_TEST_RERUNS: ${{ (github.event_name != 'workflow_dispatch' || inputs.rerun_failed_tests) && '2' || '' }}
     strategy:
       matrix:
-        python: [ '3.10', '3.11' , '3.12' , '3.13' , '3.14' ]
+        python: [ '3.10', '3.11' , '3.12' , '3.13' , '3.14' , '3.15' ]
         os: [ macos-latest, ubuntu-latest ]
         include:
           # Each row targets a distinct compatibility corner (floor, NumPy 1.x,
@@ -47,6 +72,9 @@ jobs:
           - python: '3.14'
             torch: '2.12.1'
             numpy: '2.4.6'
+          - python: '3.15'
+            torch: '2.15.0'
+            numpy: '2.5.5'
       fail-fast: false
 
     steps:
@@ -68,12 +96,120 @@ jobs:
             -c "${{ runner.temp }}/numpy-constraint.txt"
           python -m playwright install chromium
 
+      # In the log and in the records. No line of it can fail the job: a command that
+      # fails leaves its error in the record, and a browser that does not come up or
+      # close cannot hold the job up either.
+      - name: Record the environment
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set +e
+          mkdir -p "$CRYODRGN_TEST_RECORDS"
+          {
+            echo "job: ${{ matrix.os }}, Python ${{ matrix.python }}, torch ${{ matrix.torch }}, numpy ${{ matrix.numpy }}"
+            echo "run: $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT, $GITHUB_REF at $GITHUB_SHA"
+            echo "recorded: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner image: ImageOS=${ImageOS:-} ImageVersion=${ImageVersion:-} ($RUNNER_OS $RUNNER_ARCH)"
+            echo "uname: $(uname -a)"
+            if [ "$RUNNER_OS" = macOS ]; then
+              echo "CPUs: $(sysctl -n hw.ncpu) ($(sysctl -n machdep.cpu.brand_string))"
+              echo "memory: $(sysctl -n hw.memsize) bytes"
+            else
+              # Not plain `nproc`: it answers OMP_NUM_THREADS, which this job sets to 1.
+              echo "CPUs: $(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc) ($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-))"
+              echo "memory: $(grep MemTotal /proc/meminfo)"
+            fi
+            python -VV
+            echo "Playwright: $(python -m playwright --version)"
+            python -c "from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = p.chromium.launch(); print('Chromium:', b.version); b.close(); p.stop()"
+            echo "pip freeze:"
+            python -m pip freeze
+          } 2>&1 | tee "$CRYODRGN_TEST_RECORDS/environment.txt"
+          exit 0
+
       # Fails fast with the renderer strings in the log, rather than letting the
       # browser tier degrade into skips later in the run.
+      #
+      # A test that hangs, in this step or the next: once a test has taken 30 minutes,
+      # pytest prints the stacks of all the threads of its process to the log and lets
+      # it go on (faulthandler_timeout): the place it waits at, while the step still
+      # runs. Which test it is, the log tells by the line of a test's start that no
+      # line with its outcome follows: the stacks land on the line the log was at,
+      # often the start of a test of the other worker. At 45 minutes pytest-timeout
+      # fails the test, with the line it waited at, and the session goes on; such a
+      # test is not run again (tests/dashboard/run_records.py). By a signal: the
+      # plugin's other method ends the worker, after which a session of pytest-xdist
+      # was seen to stop for good. The longest test of any job took 913 s at 4.3.2-b7,
+      # its set-up included, and about 1,060 s at any tag. What that limit does not
+      # end (one long call into compiled code; whatever a test does after its first
+      # failure, as its teardown or another attempt, or its own clean-up once it was
+      # stopped) is left to the limit of the step. At it the step's shell is ended,
+      # which fails the job, and the uploads below still run; pytest itself runs on
+      # until the job ends. Without such a limit a test that hung held its job until
+      # GitHub's own limit of six hours (4.3.2-a8). This step took 574 s at most at
+      # any tag, the next one 9,275 s.
       - name: Verify headless WebGL
+        timeout-minutes: 60
         run: |
-          pytest -m webgl -v --show-capture=stderr
+          pytest -m webgl -v --show-capture=stderr -o faulthandler_timeout=1800 \
+            --timeout=2700 --timeout-method=signal \
+            --junitxml="$CRYODRGN_TEST_RECORDS/junit-webgl.xml"
 
       - name: Pytest
+        timeout-minutes: 240
         run: |
-          pytest -v -n2 --dist=loadscope --show-capture=stderr
+          pytest -v -n2 --dist=loadscope --show-capture=stderr \
+            -o faulthandler_timeout=1800 \
+            --timeout=2700 --timeout-method=signal \
+            --junitxml="$CRYODRGN_TEST_RECORDS/junit-pytest.xml"
+
+      # The two uploads run whatever the steps above did, and a failed upload does not
+      # fail a job whose tests passed.
+      - name: Upload the failed dashboard tests' reports
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-reports-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ github.workspace }}/browser-reports
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload the job's records
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-records-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ github.workspace }}/test-records
+          if-no-files-found: ignore
+          retention-days: 90
+
+  # After every job above, whatever became of it: the tests that were run again after a
+  # failure, from the ledgers the jobs uploaded with their records. One test run again in
+  # two jobs, or more tests in one job than its budget, fails this job and with it the
+  # run: a test that fails now and then is a defect to find. No other workflow waits for
+  # this one.
+  reruns_across_jobs:
+    needs: run_tests
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the records of the jobs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: test-records-*
+          path: test-records
+
+      # In the log and on the summary page of the run.
+      - name: List the tests that were run again
+        run: |
+          status=0
+          python3 tests/dashboard/rerun_ledger.py test-records > reruns.txt || status=$?
+          cat reruns.txt
+          { echo '```'; cat reruns.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

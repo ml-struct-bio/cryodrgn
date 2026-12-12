@@ -66,6 +66,7 @@
   }
 
   function CryoColorCovariateLegend(opts) {
+    this._latestRequest = window.CryoDashboardRequests.createLatest();
     this.legendContextUrl = opts.legendContextUrl;
     this.getLegendContextData = opts.getLegendContextData || null;
     this.legendContextBodyExtra = opts.legendContextBodyExtra || null;
@@ -86,20 +87,6 @@
     this.discreteCollapseHeading = opts.discreteCollapseHeading !== false;
     this._discretePanelCollapsed = false;
     this._discreteCollapseToggleBtn = null;
-    /**
-     * When true, category cells wrap in a grid and invert sits in a dedicated right column
-     * (legacy). Ignored when invertHeadingSlotEl is set.
-     */
-    this.discreteInvertAsideColumn =
-      opts.discreteInvertAsideColumn === true && !this.invertHeadingSlotEl;
-    /**
-     * When true, invert sits on its own final row spanning the toggle grid (legacy). Ignored when
-     * invertHeadingSlotEl is set or discreteInvertAsideColumn is true.
-     */
-    this.discreteInvertFooterRow =
-      opts.discreteInvertFooterRow === true
-      && !this.discreteInvertAsideColumn
-      && !this.invertHeadingSlotEl;
     this.invertBtn = opts.invertBtn;
     this.discreteCheckedDefault = opts.discreteCheckedDefault !== false;
     this.allDiscreteSelectedIsNull = opts.allDiscreteSelectedIsNull !== false;
@@ -178,16 +165,6 @@
     }
     if (this.invertBtn) {
       this.invertBtn.addEventListener("click", function () { self.invertDiscrete(); });
-    }
-    if (this.discreteSwitches) {
-      this.discreteSwitches.classList.toggle(
-        "cryo-color-discrete-switches--invert-aside",
-        !!this.discreteInvertAsideColumn
-      );
-      this.discreteSwitches.classList.toggle(
-        "cryo-color-discrete-switches--invert-footer-row",
-        !!this.discreteInvertFooterRow
-      );
     }
   }
 
@@ -516,10 +493,6 @@
     }
   };
 
-  CryoColorCovariateLegend.prototype.isDiscretePanelCollapsed = function () {
-    return !!this._discretePanelCollapsed;
-  };
-
   CryoColorCovariateLegend.prototype._updateRegionHeading = function () {
     var innerDiscreteHeading = this._mode === "discrete" && !!this._discreteToggleHeadingRow();
     if (this.regionHeadingEl) {
@@ -581,6 +554,10 @@
     var afterLayout = ex.afterLayout;
     var self = this;
     var col = this.getColorColumn();
+    var isCurrent = this._latestRequest("legend");
+    function stillSelected() {
+      return isCurrent() && self.getColorColumn() === col;
+    }
     if (!col || col === "none") {
       if (this.hideLegendPanelWhenNoCovariate) {
         this.hide();
@@ -600,26 +577,12 @@
       ? Promise.resolve().then(function () {
           return { ok: true, j: self.getLegendContextData(col) || {} };
         })
-      : fetch(this.legendContextUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(
-            (function () {
-              var body = { column: col };
-              var bodyExtra = self.legendContextBodyExtra;
-              if (bodyExtra && typeof bodyExtra === "object") {
-                Object.keys(bodyExtra).forEach(function (k) {
-                  body[k] = bodyExtra[k];
-                });
-              }
-              return body;
-            })()
-          )
-        }).then(function (r) {
-          return r.json().then(function (j) { return { ok: r.ok, j: j }; });
-        });
+      : window.CryoDashboardRequests.postJson(
+          this.legendContextUrl, Object.assign({column: col}, this.legendContextBodyExtra)
+        );
     return contextPromise
       .then(function (res) {
+        if (!stillSelected()) return;
         if (!res.ok) {
           self.hide();
           self.onModeChange(null);
@@ -710,6 +673,7 @@
         return res;
 
         function finishLegendLayout() {
+          if (!stillSelected()) return;
           self._updateRegionHeading();
           self.onModeChange(self._mode);
           if (typeof afterLayout === "function") {
@@ -721,6 +685,7 @@
         }
       })
       .catch(function () {
+        if (!stillSelected()) return;
         self.hide();
         self.onModeChange(null);
       });
@@ -1152,32 +1117,6 @@
     evt.stopPropagation();
   };
 
-  CryoColorCovariateLegend.prototype._applyDiscreteRowPaint = function (
-    labEl,
-    labelSpanEl,
-    countSpanEl,
-    hex
-  ) {
-    var hx = normalizeDiscreteLegendHex(hex);
-    if (!hx) return;
-    var dSt = discreteCardStyles(hx);
-    labEl.style.borderLeft = "";
-    labEl.style.backgroundColor = "";
-    labEl.style.border = "";
-    if (dSt && dSt.bg) {
-      labEl.style.backgroundColor = dSt.bg;
-      labEl.style.border = "1px solid " + dSt.borderColor;
-    }
-    if (labelSpanEl) {
-      if (dSt && dSt.labelColor) labelSpanEl.style.color = dSt.labelColor;
-      else labelSpanEl.style.color = "";
-    }
-    if (countSpanEl) {
-      if (dSt && dSt.countColor) countSpanEl.style.color = dSt.countColor;
-      else countSpanEl.style.color = "";
-    }
-  };
-
   CryoColorCovariateLegend.prototype._closeDiscreteColorPopover = function (asCancel) {
     var pop = this._discreteColorPopover;
     var st = this._discreteColorPopoverState;
@@ -1493,16 +1432,6 @@
     this._ensureDiscreteCollapseToggle();
     var cellsMount = this.discreteSwitches;
     var invertMount = this.discreteSwitches;
-    if (this.discreteInvertAsideColumn) {
-      var cellsWrap = document.createElement("div");
-      cellsWrap.className = "cryo-cc-discrete-cells-wrap";
-      var invertAside = document.createElement("div");
-      invertAside.className = "cryo-cc-discrete-invert-aside";
-      this.discreteSwitches.appendChild(cellsWrap);
-      this.discreteSwitches.appendChild(invertAside);
-      cellsMount = cellsWrap;
-      invertMount = invertAside;
-    }
     var col = this.getColorColumn();
     var ov =
       typeof this.getDiscreteColorOverrides === "function"
@@ -1717,10 +1646,6 @@
         this.invertHeadingSlotEl.hidden = true;
         this.invertHeadingSlotEl.setAttribute("aria-hidden", "true");
         invertMount = this.invertHeadingSlotEl;
-      } else if (this.discreteInvertAsideColumn) {
-        invertCell.classList.add("cryo-cc-discrete-cell--invert-aside");
-      } else if (this.discreteInvertFooterRow) {
-        invertCell.classList.add("cryo-cc-discrete-cell--invert-footer");
       }
 
       invertMount.appendChild(invertCell);
@@ -1734,7 +1659,6 @@
     var afterDiscreteLay = function () {
       self.fitDiscreteSwitchColumnWidths();
       self.fitDiscreteLegendScrollRegion();
-      self.measureDiscreteInvertAsideColumn();
       self.scheduleInvertTypographyFit();
       if (typeof self.onDiscreteLayout === "function") {
         self.onDiscreteLayout();
@@ -1771,9 +1695,7 @@
       this.discreteSwitches.style.removeProperty("--cryo-discrete-cell-min-h");
       return;
     }
-    var gridHost =
-      this.discreteSwitches.querySelector(".cryo-cc-discrete-cells-wrap") ||
-      this.discreteSwitches;
+    var gridHost = this.discreteSwitches;
     var regionRoot =
       this.discreteWrap ||
       this.discreteSwitches.closest("#color-discrete-wrap") ||
@@ -1848,9 +1770,7 @@
       this.discreteSwitches.style.removeProperty("max-height");
       return;
     }
-    var scrollHost =
-      this.discreteSwitches.querySelector(".cryo-cc-discrete-cells-wrap") ||
-      this.discreteSwitches;
+    var scrollHost = this.discreteSwitches;
     var regionRoot = this.discreteWrap;
     if (!regionRoot || regionRoot.hidden) {
       scrollHost.style.removeProperty("max-height");
@@ -1888,24 +1808,6 @@
       return;
     }
     scrollHost.style.maxHeight = Math.floor(available) + "px";
-  };
-
-  CryoColorCovariateLegend.prototype.measureDiscreteInvertAsideColumn = function () {
-    if (!this.discreteInvertAsideColumn || !this.discreteSwitches) return;
-    var wrap = this.discreteSwitches.querySelector(".cryo-cc-discrete-cells-wrap");
-    if (!wrap) return;
-    var probe = wrap.querySelector(".cryo-cc-discrete-cell:not(.cryo-cc-discrete-cell--invert)");
-    if (probe && probe.offsetWidth > 0 && probe.offsetHeight > 0) {
-      this.discreteSwitches.style.setProperty(
-        "--cryo-explorer-discrete-cell-w",
-        probe.offsetWidth + "px"
-      );
-      this.discreteSwitches.style.setProperty(
-        "--cryo-explorer-discrete-cell-h",
-        probe.offsetHeight + "px"
-      );
-    }
-    this.scheduleInvertTypographyFit();
   };
 
   CryoColorCovariateLegend.prototype.scheduleInvertTypographyFit = function () {

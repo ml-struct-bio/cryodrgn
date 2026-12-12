@@ -20,7 +20,9 @@
   }
 
   VolumePipeline.prototype.setVolumeState = function (volumes) {
-    this.volumes = volumes || null;
+    var next = volumes || null;
+    if (this.volumes !== next && this.isBusy()) this.cancel();
+    this.volumes = next;
     return this;
   };
 
@@ -36,14 +38,14 @@
     return this._renderInFlight;
   };
 
-  VolumePipeline.prototype.activeJobId = function () {
-    return this._activeJobId;
-  };
-
   VolumePipeline.prototype._notify = function (eventName, detail) {
     var fn = this.hooks[eventName];
     if (typeof fn === "function") {
-      try { fn(detail || {}); } catch (err) { /* ignore */ }
+      try {
+        fn(detail || {});
+      } catch (err) {
+        console.error("[cryodrgn] trajectory volume pipeline: " + eventName + " hook failed", err);
+      }
     }
   };
 
@@ -70,31 +72,44 @@
     if (typeof this.hooks.fetchDecode !== "function") {
       return Promise.resolve({ ok: false, reason: "no-fetch" });
     }
-    var gen = ++this._decodeGen;
-    this._decodeInFlight = true;
     var indices = opts.indices;
-    if (!indices) {
+    if (indices == null) {
       indices = opts.forceAll
         ? this.volumes.ids().map(function (_, i) { return i; })
         : (typeof this.volumes.decodeDebtIndices === "function"
           ? this.volumes.decodeDebtIndices()
           : this.volumes.missingDecodeIndices());
     }
-    var ids = indices.map(function (i) { return self.volumes.slotIdAt(i); }).filter(Boolean);
+    if (!indices.length) return Promise.resolve({ok: true, reason: "empty-batch"});
+    var gen = ++this._decodeGen;
+    var state = this.volumes;
+    function isCurrent() {
+      return gen === self._decodeGen && state === self.volumes;
+    }
+    this._decodeInFlight = true;
+    var slotIds = indices.map(function (i) { return state.slotIdAt(i); });
+    var ids = slotIds.filter(Boolean);
     this._notify("onDecodeStart", { indices: indices, ids: ids });
     return Promise.resolve(this.hooks.fetchDecode({
       indices: indices,
       ids: ids,
+      slotIds: slotIds,
+      isCurrent: isCurrent,
       forceAll: !!opts.forceAll
     })).then(function (res) {
-      if (gen !== self._decodeGen) return { ok: false, reason: "stale" };
+      if (!isCurrent()) return { ok: false, reason: "stale" };
+      if (res && res.ok && res.accept) res = res.accept();
+      if (!isCurrent()) return { ok: false, reason: "stale" };
       self._decodeInFlight = false;
+      if (res && res.reason === "stale") return res;
       if (!res || !res.ok) {
         self._notify("onDecodeError", res || {});
         return res || { ok: false };
       }
       if (res.jobId) self._activeJobId = res.jobId;
-      if (typeof self.volumes.applyDecodeResult === "function") {
+      if (self.hooks.commitDecode) {
+        self.hooks.commitDecode(res);
+      } else if (typeof self.volumes.applyDecodeResult === "function") {
         self.volumes.applyDecodeResult(res);
       } else {
         if (res.volumesByIndex) {
@@ -116,7 +131,7 @@
       self._notify("onDecodeComplete", res);
       return res;
     }).catch(function (err) {
-      if (gen !== self._decodeGen) return { ok: false, reason: "stale" };
+      if (!isCurrent()) return { ok: false, reason: "stale" };
       self._decodeInFlight = false;
       self._notify("onDecodeError", { ok: false, error: err });
       return { ok: false, error: err };
@@ -135,28 +150,39 @@
     if (typeof this.hooks.fetchRender !== "function") {
       return Promise.resolve({ ok: false, reason: "no-fetch" });
     }
-    var gen = ++this._renderGen;
-    this._renderInFlight = true;
     var indices = opts.indices;
-    if (!indices || !indices.length) {
+    if (indices == null) {
       indices = opts.forceAll
         ? this.volumes.ids().map(function (_, i) { return i; })
         : this.volumes.missingRenderIndices();
     }
-    var ids = indices.map(function (i) { return self.volumes.slotIdAt(i); }).filter(Boolean);
+    if (!indices.length) return Promise.resolve({ok: true, reason: "empty-batch"});
+    var gen = ++this._renderGen;
+    var state = this.volumes;
+    function isCurrent() {
+      return gen === self._renderGen && state === self.volumes;
+    }
+    this._renderInFlight = true;
+    var slotIds = indices.map(function (i) { return state.slotIdAt(i); });
+    var ids = slotIds.filter(Boolean);
     this._notify("onRenderStart", { indices: indices, ids: ids });
     return Promise.resolve(this.hooks.fetchRender({
       indices: indices,
       ids: ids,
+      slotIds: slotIds,
+      isCurrent: isCurrent,
       forceAll: !!opts.forceAll
     })).then(function (res) {
-      if (gen !== self._renderGen) return { ok: false, reason: "stale" };
+      if (!isCurrent()) return { ok: false, reason: "stale" };
       self._renderInFlight = false;
+      if (res && res.reason === "stale") return res;
       if (!res || !res.ok) {
         self._notify("onRenderError", res || {});
         return res || { ok: false };
       }
-      if (typeof self.volumes.applyRenderResult === "function") {
+      if (self.hooks.commitRender) {
+        self.hooks.commitRender(res);
+      } else if (typeof self.volumes.applyRenderResult === "function") {
         self.volumes.applyRenderResult(res);
       } else {
         if (res.imagesByIndex) {
@@ -176,7 +202,7 @@
       self._notify("onRenderComplete", res);
       return res;
     }).catch(function (err) {
-      if (gen !== self._renderGen) return { ok: false, reason: "stale" };
+      if (!isCurrent()) return { ok: false, reason: "stale" };
       self._renderInFlight = false;
       self._notify("onRenderError", { ok: false, error: err });
       return { ok: false, error: err };

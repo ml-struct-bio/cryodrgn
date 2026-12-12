@@ -180,7 +180,7 @@
                  {{ title_attr(st) }} />
           {% if a|arg_is_num_epochs %}<span class="cmd-arg-unit cmd-arg-unit--num-epochs" aria-hidden="true"><span class="cmd-arg-unit-line">total</span><span class="cmd-arg-unit-line">epochs</span></span>{%
           elif a|arg_is_epoch_denominated %}<span class="cmd-arg-unit cmd-arg-unit--scaled" aria-hidden="true">epochs</span>{%
-          elif a|arg_is_batch_size_denominated %}<span class="cmd-arg-unit cmd-arg-unit--scaled" aria-hidden="true">images</span>{% endif %}
+          elif a|arg_is_batch_size_denominated or a|arg_is_image_count %}<span class="cmd-arg-unit cmd-arg-unit--scaled" aria-hidden="true">images</span>{% endif %}
         </span>
         {% endif %}
       {% else %}
@@ -650,7 +650,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['abinit'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -713,6 +713,7 @@
                 </div>
               {% endcall %}
               {{ render_github_primary_pair('train_vae', 'vae_datadir') }}
+              {{ render_github_tilt_region('train_vae') }}
               {{ render_github_panel_groups('train_vae') }}
             </div>
             {% else %}
@@ -764,7 +765,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['train_vae'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -856,7 +857,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['train_nn'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -970,7 +971,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['train_dec'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -1065,7 +1066,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['backproject_voxel'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -1159,7 +1160,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['abinit_het_old'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -1233,7 +1234,7 @@
             </div>
             <div class="cmd-builder-rest-grid">
               {% for group in command_builder_schema['abinit_homo_old'] %}
-                {% if group.title not in ['Dataset loading', 'Training parameters', 'Backprojection parameters'] %}
+                {% if group.title != 'Dataset loading' %}
                   {{ render_schema_group(group) }}
                 {% endif %}
               {% endfor %}
@@ -1301,7 +1302,14 @@
         </div>
       </div>
     </div>
-    <script>
-  {%- include "_command_builder_inline_script.html" -%}
+        <script>
+      window.CRYO_COMMAND_BUILDER_CFG = {
+          commandBuilderSchema: {{ command_builder_schema | tojson }},
+          commandBuilderCommandDocs: {{ command_builder_command_docs | default({}) | tojson }},
+          commandBuilderManuscriptUrls: {{ command_builder_manuscript_urls | default({}) | tojson }},
+          commandBuilderManuscriptLabels: {{ command_builder_manuscript_labels | default({}) | tojson }},
+          commandBuilderPageMode: {{ command_builder_page_mode | default(false) | tojson }},
+        };
     </script>
+    <script src="{{ url_for('static', filename='js/command_builder_page.js') }}"></script>
   {% endblock %}

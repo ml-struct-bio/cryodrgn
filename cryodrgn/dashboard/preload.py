@@ -17,7 +17,12 @@ from typing import Iterable
 import matplotlib.pyplot as plt
 import numpy as np
 
-from cryodrgn.dashboard.data import DashboardExperiment, particle_image_array
+from cryodrgn.dashboard.data import (
+    TILT_ABINIT_NO_PLOT_INDS_MSG,
+    DashboardExperiment,
+    open_particle_images,
+    particle_image_array,
+)
 from cryodrgn.dashboard.plots_figure_utils import ezlab_matplotlib_rc
 
 logger = logging.getLogger(__name__)
@@ -64,6 +69,7 @@ def encode_particle_batch(
     max_px: int,
     *,
     src: object | None = None,
+    start_folder: str | None = None,
 ) -> list[str]:
     """Load and encode raw particles as base64 JPEGs for thumbnail preloading.
 
@@ -73,6 +79,8 @@ def encode_particle_batch(
 
     Pass a pre-opened ``src`` (e.g. from :meth:`DashboardExperiment.particle_image_source`)
     when encoding many batches in one process so multi-file stacks are not re-indexed.
+    Without one, the stacks are also looked for from ``start_folder``, the folder the
+    dashboard was started in (``open_particle_images``).
     """
     import base64 as _b64
     import io as _io
@@ -80,10 +88,8 @@ def encode_particle_batch(
     import numpy as _np
     from PIL import Image as PILImage
 
-    from cryodrgn.source import ImageSource
-
     if src is None:
-        src = ImageSource.from_file(mrcfile, lazy=True, datadir=datadir or "")
+        src = open_particle_images(mrcfile, datadir or "", start_folder)
     out: list[str] = []
     for gidx in global_indices:
         raw = src.images(gidx, as_numpy=True)
@@ -133,7 +139,7 @@ def montage_bytes(exp: DashboardExperiment, row_indices: list[int]) -> bytes:
             ax.imshow(disp, cmap="gray")
             ax.set_title(f"idx {int(exp.plot_df.iloc[rows[i]]['index'])}", fontsize=8)
             ax.axis("off")
-        plt.tight_layout()
+        fig.tight_layout()  # not ``plt.``: that lays out the current figure
         buf = io.BytesIO()
         fig.savefig(buf, format="png", bbox_inches="tight", dpi=120)
         plt.close(fig)
@@ -145,7 +151,7 @@ def particle_thumbnail_b64_from_row(
     exp: DashboardExperiment, row_index: int, max_side: int = 72
 ) -> str | None:
     """Small grayscale JPEG (base64) for trajectory NN inset previews."""
-    if not exp.can_preview_particles:
+    if exp.particle_images_unavailable:
         return None
     try:
         from PIL import Image
@@ -335,7 +341,7 @@ def sample_plot_df_rows_for_preload(
     )
     plot_rows_set = {inv_map[i] for i in local_sel}
     pairs = sorted(
-        ((r, int(exp.all_indices[r])) for r in plot_rows_set),
+        ((r, exp.image_stack_index(r, 0)) for r in plot_rows_set),
         key=lambda p: p[1],
     )
     return [p[0] for p in pairs], [p[1] for p in pairs]
@@ -368,7 +374,8 @@ def load_plot_df_rows_from_plot_inds_file(
 ) -> list[int]:
     """Map ``--plot-inds`` pickle dataset indices to ``plot_df`` rows.
 
-    Returns ``[]`` when the path is empty, missing, or errors on load.
+    Returns ``[]`` when the path is empty, missing, or errors on load, and for
+    tilt-series ab initio runs, whose index files may list tilt images.
     """
     from cryodrgn import utils
 
@@ -376,6 +383,11 @@ def load_plot_df_rows_from_plot_inds_file(
 
     path = (plot_inds_path or "").strip()
     if not path or not os.path.isfile(path):
+        return []
+    if exp.tilt_abinit:
+        logger.warning(
+            "Ignoring --plot-inds %s: %s", path, TILT_ABINIT_NO_PLOT_INDS_MSG
+        )
         return []
     try:
         pre = utils.load_pkl(path)

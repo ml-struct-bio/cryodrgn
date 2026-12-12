@@ -18,6 +18,7 @@ from collections import Counter, OrderedDict
 import logging
 import torch
 from typing import Optional, Tuple, Union
+from scipy.spatial.transform import Rotation
 from cryodrgn import fft
 from cryodrgn.source import ImageSource, StarfileSource, parse_star
 from cryodrgn.masking import spherical_window_mask
@@ -26,6 +27,37 @@ from torch.utils.data import DataLoader
 from torch.utils.data.sampler import BatchSampler, RandomSampler, SequentialSampler
 
 logger = logging.getLogger(__name__)
+
+#: Orders in which the tilts of a series can be assumed to have been collected
+#: (see ``TiltSeriesData``). The first is the default. The commands write its
+#: name out as the default of ``--tilt-scheme``, because the dashboard's command
+#: builder reads defaults from their source and takes literals only.
+TILT_SCHEMES = ("hagen", "paired")
+
+
+def _ht2_center_numpy(img: np.ndarray) -> np.ndarray:
+    """Centered Hartley transform used for drgnai's scale factor.
+
+    The NumPy path recenters with ``ifftshift`` before the FFT. The training
+    transform uses ``fftshift`` on the GPU. Those two conventions differ by one
+    pixel when the box is even, so the scale factor has to follow the NumPy path.
+    """
+    centered = np.fft.fftshift(
+        np.fft.fft2(np.fft.ifftshift(img, axes=(-1, -2))), axes=(-1, -2)
+    )
+    return centered.real - centered.imag
+
+
+def _symmetrize_ht_numpy(ht: np.ndarray) -> np.ndarray:
+    if ht.ndim == 2:
+        ht = ht.reshape(1, *ht.shape)
+    resolution = ht.shape[-1]
+    sym = np.empty((ht.shape[0], resolution + 1, resolution + 1), dtype=ht.dtype)
+    sym[:, 0:-1, 0:-1] = ht
+    sym[:, -1, :] = sym[:, 0, :]
+    sym[:, :, -1] = sym[:, :, 0]
+    sym[:, -1, -1] = sym[:, 0, 0]
+    return sym
 
 
 class ImageDataset(torch.utils.data.Dataset):
@@ -58,10 +90,11 @@ class ImageDataset(torch.utils.data.Dataset):
         self.N = self.src.n
         self.D = ny + 1  # after symmetrization
         self.invert_data = invert_data
+        self.device = device
 
         if window:
             self.window = spherical_window_mask(D=ny, in_rad=window_r, out_rad=0.99).to(
-                device
+                self.device
             )
         else:
             self.window = None
@@ -70,7 +103,6 @@ class ImageDataset(torch.utils.data.Dataset):
         norm_real = self.estimate_normalization_real()
         self.norm_real = [float(x) for x in norm_real]
         self.norm = [float(x) for x in norm]
-        self.device = device
         self.lazy = lazy
 
         if np.issubdtype(self.src.dtype, np.integer):
@@ -80,15 +112,17 @@ class ImageDataset(torch.utils.data.Dataset):
         n = min(n, self.N) if n is not None else self.N
         indices = range(0, self.N, self.N // n)  # FIXME: what if the data is not IID??
 
-        imgs = torch.stack([fft.ht2_center(img) for img in self.src.images(indices)])
+        # Population standard deviation (NumPy's ddof=0) of a NumPy Hartley transform
+        samples = [
+            _ht2_center_numpy(np.asarray(img)) for img in self.src.images(indices)
+        ]
+        imgs = _symmetrize_ht_numpy(np.stack(samples))
         if self.invert_data:
             imgs *= -1
+        std = float(np.std(imgs))
+        logger.info("Normalizing HT by {} +/- {} (NumPy population std)".format(0, std))
 
-        imgs = fft.symmetrize_ht(imgs)
-        norm = (0, torch.std(imgs))
-        logger.info("Normalizing HT by {} +/- {}".format(*norm))
-
-        return norm
+        return (0, std)
 
     def estimate_normalization_real(self, n=1000):
         n = min(n, self.N) if n is not None else self.N
@@ -173,8 +207,17 @@ class TiltSeriesData(ImageDataset):
         expected_res=None,
         dose_per_tilt=None,
         angle_per_tilt=None,
+        tilt_axis_angle=0.0,
+        stack_tilts=False,
+        tilt_scheme=TILT_SCHEMES[0],
         **kwargs,
     ):
+        if tilt_scheme not in TILT_SCHEMES:
+            raise ValueError(
+                f"Unknown tilt scheme `{tilt_scheme}`: "
+                f"choose one of {', '.join(TILT_SCHEMES)}."
+            )
+
         # Note: ind is the indices of the *tilts*, not the particles
         super().__init__(tiltstar, ind=ind, **kwargs)
 
@@ -204,15 +247,20 @@ class TiltSeriesData(ImageDataset):
         self.ctfscalefactor = np.asarray(
             star_df["_rlnCtfScalefactor"], dtype=np.float32
         )
+        rank_proxy, rank_column = self._tilt_rank_proxy(star_df)
         self.tilt_numbers = np.zeros(self.N)
-        for ind in self.particles:
-            sort_idxs = self.ctfscalefactor[ind].argsort()
-            ranks = np.empty_like(sort_idxs)
+        for i, ind in enumerate(self.particles):
+            # Rank 0 is the first image of the series (lowest dose, when known).
+            # The kept stack is that order, not the order of rows in the star file.
+            sort_idxs = rank_proxy[ind].argsort()
+            ranks = np.empty(len(ind), dtype=int)
             ranks[sort_idxs[::-1]] = np.arange(len(ind))
             self.tilt_numbers[ind] = ranks
+            self.particles[i] = ind[np.argsort(ranks)]
 
         self.tilt_numbers = torch.tensor(self.tilt_numbers).to(self.device)
         logger.info(f"Loaded {self.N} tilts for {self.Np} particles")
+        logger.info(f"Tilt order within each particle follows {rank_column}")
         counts = Counter(group_name)
         unique_counts = set(counts.values())
         logger.info(f"{unique_counts} tilts per particle")
@@ -223,13 +271,128 @@ class TiltSeriesData(ImageDataset):
         self.random_tilts = random_tilts
         self.voltage = voltage
         self.dose_per_tilt = dose_per_tilt
+        self.stack_tilts = stack_tilts
+        self.subtomogram_averaging = bool(stack_tilts)
 
-        # Assumes dose-symmetric tilt scheme
-        # As implemented in Hagen, Wan, Briggs J. Struct. Biol. 2017
+        # Geometric tilt of dose-rank i. It comes from the tilt scheme, not from
+        # the star file. The default, `hagen`, is the dose-symmetric scheme of
+        # Hagen, Wan, Briggs J. Struct. Biol. 2017: 0, +a, -a, -2a, +2a, +3a,
+        # -3a, ... cryoDRGN 4.3.1 and earlier took the sizes of its angles for
+        # dose weighting. In `paired`, positive steps come in pairs before the
+        # matching negative pair: 0, +a, +2a, -a, -2a, +3a, +4a, ... That is the
+        # schedule whose magnitudes match _rlnAngleTilt on the purified-yeast
+        # tilt series. With the wrong scheme, `abinit` assigns images to the
+        # wrong projection direction, and dose weighting takes the cosine of the
+        # wrong angle.
+        self.tilt_scheme = tilt_scheme
         self.tilt_angles = None
+        self.tilt_rots = None
+        self.tilt_scheme_angles = None
         if angle_per_tilt is not None:
-            self.tilt_angles = angle_per_tilt * torch.ceil(self.tilt_numbers / 2)
-            self.tilt_angles = self.tilt_angles.to(self.device)
+            rank_np = self.tilt_numbers.detach().cpu().numpy().astype(int)
+            full_scheme = self.tilt_scheme_degrees(
+                tilt_scheme, int(rank_np.max()) + 1, angle_per_tilt
+            )
+            self.tilt_angles = torch.tensor(
+                np.abs(full_scheme)[rank_np], dtype=torch.float32, device=self.device
+            )
+            scheme_angles = self.tilt_scheme_degrees(
+                tilt_scheme, self.ntilts, angle_per_tilt
+            )
+            logger.info(
+                "Tilt scheme `%s` (deg, dose order): %s",
+                tilt_scheme,
+                np.array2string(np.asarray(scheme_angles), precision=2),
+            )
+            tilt_rots = [
+                self.tilt_rotation_matrix(tilt_axis_angle, t) for t in scheme_angles
+            ]
+            self.tilt_rots = torch.tensor(np.stack(tilt_rots)).float()
+            self.tilt_scheme_angles = torch.tensor(scheme_angles).float()
+
+    @staticmethod
+    def tilt_rotation_matrix(tilt_axis_angle_deg: float, tilt_deg: float) -> np.ndarray:
+        """Extrinsic ZYZ rotation: tilt axis, then stage angle, then zero.
+
+        This is the convention used by the March 2026 drgnai trainer and by
+        RELION. Intrinsic ``zyz`` agrees with it only at zero stage tilt. With
+        a tilt axis near -100 degrees the two differ by about 1.5 degrees per
+        degree of stage tilt, which sends pose search to a different orientation.
+        """
+        return Rotation.from_euler(
+            "ZYZ",
+            [
+                tilt_axis_angle_deg * np.pi / 180.0,
+                float(tilt_deg) * np.pi / 180.0,
+                0.0,
+            ],
+        ).as_matrix()
+
+    @staticmethod
+    def _tilt_rank_proxy(star_df):
+        """Value whose descending order is dose order. Lowest dose gets rank 0."""
+        if "_rlnMicrographPreExposure" in star_df.columns:
+            # Negate so the smallest accumulated dose sorts last in argsort and
+            # therefore receives rank 0.
+            proxy = -np.asarray(star_df["_rlnMicrographPreExposure"], dtype=np.float32)
+            return proxy, "_rlnMicrographPreExposure (ascending dose)"
+        if "_rlnCtfBfactor" in star_df.columns:
+            proxy = np.asarray(star_df["_rlnCtfBfactor"], dtype=np.float32)
+            return proxy, "_rlnCtfBfactor"
+        if "_rlnCtfScalefactor" in star_df.columns:
+            proxy = np.asarray(star_df["_rlnCtfScalefactor"], dtype=np.float32)
+            return proxy, "_rlnCtfScalefactor"
+        raise ValueError(
+            "Cannot order tilts: the star file has none of "
+            "_rlnMicrographPreExposure, _rlnCtfBfactor, or _rlnCtfScalefactor."
+        )
+
+    @classmethod
+    def tilt_scheme_degrees(
+        cls, tilt_scheme: str, n_tilts: int, angle_per_tilt: float
+    ) -> list[float]:
+        """Stage tilt, in degrees, of the first ``n_tilts`` images in dose order."""
+        if tilt_scheme == "hagen":
+            return cls._hagen_tilt_scheme(n_tilts, angle_per_tilt)
+        if tilt_scheme == "paired":
+            return cls._paired_tilt_scheme(n_tilts, angle_per_tilt)
+        raise ValueError(
+            f"Unknown tilt scheme `{tilt_scheme}`: "
+            f"choose one of {', '.join(TILT_SCHEMES)}."
+        )
+
+    @staticmethod
+    def _hagen_tilt_scheme(n_tilts: int, angle_per_tilt: float) -> list[float]:
+        """0, +a, -a, -2a, +2a, +3a, -3a, -4a, +4a, ... truncated to ``n_tilts``.
+
+        The size of the angle at dose rank ``i`` is ``a * ceil(i / 2)``, which is
+        what cryoDRGN 4.3.1 and earlier took from this scheme for dose weighting.
+        """
+        if n_tilts <= 0:
+            return list()
+
+        tilt = [0.0]
+        step = float(angle_per_tilt)
+        for i in range(1, n_tilts):
+            sign = 1.0 if (i // 2) % 2 == 0 else -1.0
+            tilt.append(sign * step * ((i + 1) // 2))
+
+        return tilt
+
+    @staticmethod
+    def _paired_tilt_scheme(n_tilts: int, angle_per_tilt: float) -> list[float]:
+        """0, +a, +2a, -a, -2a, +3a, +4a, -3a, -4a, ... truncated to ``n_tilts``."""
+        if n_tilts <= 0:
+            return list()
+
+        tilt = [0.0]
+        step = float(angle_per_tilt)
+        k = step
+        while len(tilt) < n_tilts:
+            tilt.extend([k, k + step, -k, -(k + step)])
+            k += 2.0 * step
+
+        return tilt[:n_tilts]
 
     def __len__(self):
         return self.Np
@@ -253,13 +416,29 @@ class TiltSeriesData(ImageDataset):
         r_images, f_images = self._process(
             self.src.images(tilt_indices).to(self.device)
         )
+        if self.stack_tilts:
+            f_images = f_images.reshape(-1, self.ntilts, *f_images.shape[-2:])
+            r_images = r_images.reshape(-1, self.ntilts, *r_images.shape[-2:])
 
         return {
             "y": f_images,
             "y_real": r_images,
-            "tilt_index": tilt_indices,
+            "tilt_index": torch.as_tensor(tilt_indices, dtype=torch.long),
             "index": index,
         }
+
+    def get_tilting_func(self):
+        """Expand a particle rotation across the tilts of the tilt scheme."""
+        if self.tilt_rots is None:
+            raise ValueError(
+                "angle_per_tilt is required to build the subtomogram tilt scheme."
+            )
+
+        def tilting_func(rots):
+            tilts = self.tilt_rots.to(rots.device)
+            return torch.sum(tilts[..., None] * rots[..., None, None, :, :], -2)
+
+        return tilting_func
 
     @classmethod
     def parse_particle_tilt(
@@ -292,6 +471,29 @@ class TiltSeriesData(ImageDataset):
 
         return particles_to_tilts, tilts_to_particles
 
+    @staticmethod
+    def indices_follow_tilt_images(
+        index: np.ndarray, particles_to_tilts: list[np.ndarray]
+    ) -> bool:
+        """True when ``index`` addresses tilt-image rows, not particles.
+
+        A particle list is no longer than the particle table and every value
+        lies in ``0 .. n_particles-1``. A tilt-image list is longer than the
+        particle table, or contains a row number past the last particle, while
+        still addressing rows of the tilt stack.
+        """
+        ind = np.asarray(index, dtype=np.int64).ravel()
+        n_particles = len(particles_to_tilts)
+        if ind.size == 0 or n_particles == 0:
+            return False
+        n_rows = int(sum(len(group) for group in particles_to_tilts))
+        addresses_rows = bool(np.all((ind >= 0) & (ind < n_rows)))
+        if not addresses_rows:
+            return False
+        if ind.size > n_particles or bool(np.any(ind >= n_particles)):
+            return True
+        return False
+
     @classmethod
     def particles_to_tilts(
         cls, particles_to_tilts: list[np.ndarray], particles: np.ndarray
@@ -302,15 +504,103 @@ class TiltSeriesData(ImageDataset):
         return tilts
 
     @classmethod
+    def tilt_groups(cls, particles_path: str) -> list[np.ndarray] | None:
+        """Particle-to-tilt-row groups, or ``None`` when this is not a tilt series."""
+        path = str(particles_path or "")
+        if not path.lower().endswith(".star"):
+            return None
+        try:
+            groups, _tilt_to_particle = cls.parse_particle_tilt(path)
+        except (OSError, ValueError):
+            return None
+        return groups or None
+
+    @classmethod
+    def image_indices_for_abinit(
+        cls,
+        particles_path: str,
+        ind: np.ndarray | int | None,
+        tilt_ind: np.ndarray | None,
+        *,
+        warn=None,
+    ) -> np.ndarray | None:
+        """Star-row indices kept by ``cryodrgn abinit``.
+
+        On a tilt series, ``ind`` selects particles and is expanded to every
+        tilt image of those particles, matching ``train_vae`` and
+        ``backproject_voxel``. ``tilt_ind`` selects tilt-image rows directly,
+        which is how ``--ind`` used to behave for this command. On a
+        single-particle stack, ``ind`` is already an image index and
+        ``tilt_ind`` is rejected.
+        """
+        groups = cls.tilt_groups(particles_path)
+        if groups is None:
+            if tilt_ind is not None:
+                raise ValueError(
+                    "--tilt-ind applies only to tilt-series ab initio "
+                    "reconstruction."
+                )
+            if ind is None:
+                return None
+            if isinstance(ind, (int, np.integer)):
+                return np.arange(int(ind))
+            return np.asarray(ind, dtype=np.int64).ravel()
+
+        if ind is not None and tilt_ind is not None:
+            raise ValueError(
+                "Pass particle indices with --ind or tilt-image indices with "
+                "--tilt-ind, not both."
+            )
+        if tilt_ind is not None:
+            return np.asarray(tilt_ind, dtype=np.int64).ravel()
+        if ind is None:
+            return None
+
+        n_particles = len(groups)
+        if isinstance(ind, (int, np.integer)):
+            n_keep = int(ind)
+            if n_keep < 0 or n_keep > n_particles:
+                raise ValueError(
+                    f"--ind {n_keep} is outside the {n_particles} particles "
+                    "in this tilt series."
+                )
+            particle_ids = np.arange(n_keep)
+        else:
+            particle_ids = np.asarray(ind, dtype=np.int64).ravel()
+            if cls.indices_follow_tilt_images(particle_ids, groups):
+                message = (
+                    "--ind selects particles for tilt-series ab initio "
+                    "reconstruction, as it does elsewhere in cryoDRGN. This "
+                    f"index list has {particle_ids.size} entries for "
+                    f"{n_particles} particles and addresses tilt-image rows. "
+                    "Pass it with --tilt-ind."
+                )
+                if warn is not None:
+                    warn(message)
+                raise ValueError(message)
+            if particle_ids.size and (
+                bool(np.any(particle_ids < 0))
+                or bool(np.any(particle_ids >= n_particles))
+            ):
+                raise ValueError(
+                    "A particle index is outside "
+                    f"0..{n_particles - 1} for this tilt series."
+                )
+        if particle_ids.size == 0:
+            return np.asarray([], dtype=np.int64)
+        return cls.particles_to_tilts(groups, particle_ids)
+
+    @classmethod
     def tilts_to_particles(cls, tilts_to_particles, tilts):
         particles = [tilts_to_particles[i] for i in tilts]
         particles = np.array(sorted(set(particles)))
+
         return particles
 
     def get_tilt(self, index):
         return super().__getitem__(index)
 
-    def get_tilt_particle(self, index) -> int:
+    def get_tilt_particle(self, index) -> Union[int, None]:
         """Get the particle index for a given tilt index."""
         for p_i, p_tilts in enumerate(self.particles):
             if index in p_tilts:
@@ -336,6 +626,7 @@ class TiltSeriesData(ImageDataset):
                 i = (len(tilt_idx) - self.ntilts) // 2
                 tilt_mask[i : i + self.ntilts] = True
             tilt_masks.append(tilt_mask)
+
         tilt_masks = np.concatenate(tilt_masks)
         selected_images = images[tilt_masks]
         selected_tilt_indices = cat_tilt_indices[tilt_masks]
@@ -357,9 +648,17 @@ class TiltSeriesData(ImageDataset):
             scale_factor = 0.75
         critical_exp = torch.pow(freq, -1.665)
         critical_exp = torch.mul(critical_exp, scale_factor * 0.245)
+
         return torch.add(critical_exp, 2.81)
 
-    def get_dose_filters(self, tilt_index, lattice, Apix):
+    def get_dose_filters(self, tilt_index, lattice, Apix, *, apply_tilt_cosine=True):
+        """Grant–Grigorieff exposure filter, one weight per Fourier pixel.
+
+        ``apply_tilt_cosine`` multiplies the filter by ``cos(alpha)``. The tilt
+        VAE uses that extra scale. Subtomogram ``abinit`` does not: the March
+        2026 trainer's filter is the exposure term alone, and the pose-search
+        score has to use the same weights as the training residual.
+        """
         D = lattice.D
 
         N = len(tilt_index)
@@ -380,10 +679,12 @@ class TiltSeriesData(ImageDataset):
 
         freq_correction = torch.exp(-0.5 * cd_tile / ce_tile)
         freq_correction = torch.mul(freq_correction, oe_mask)
-        angle_correction = torch.cos(self.tilt_angles[tilt_index] * np.pi / 180)
-        ac_tile = torch.repeat_interleave(angle_correction, D * D).view(N, -1)
+        if apply_tilt_cosine:
+            angle_correction = torch.cos(self.tilt_angles[tilt_index] * np.pi / 180)
+            ac_tile = torch.repeat_interleave(angle_correction, D * D).view(N, -1)
+            freq_correction = torch.mul(freq_correction, ac_tile)
 
-        return torch.mul(freq_correction, ac_tile).float()
+        return freq_correction.float()
 
     def optimal_exposure(self, freq):
         return 2.51284 * self.critical_exposure(freq)

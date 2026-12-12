@@ -21,38 +21,78 @@ from cryodrgn.dashboard.column_names import (
     VOL_LANDSCAPE_NEAREST_SKETCH_VOL,
 )
 from cryodrgn.dashboard.data import DashboardExperiment
+from cryodrgn.dashboard.particle_explorer import _file_stamp
 
 _LANDSCAPE_FULL_SUBDIR = "landscape_full"
 _LANDSCAPE_VOL_PC_COL_RE = re.compile(r"^landscape_vol_PC(\d+)$")
-_SKETCH_CENTERS_IND_CACHE: dict[tuple[str, int], np.ndarray | None] = {}
-_LANDSCAPE_FULL_SAMPLED_DF_CACHE: dict[tuple, pd.DataFrame] = {}
+
+# The rows of the sketch's centres, kept for each run folder and epoch with the stamp of
+# the sketch's files (``_sketch_stamp``); a read that fails is not kept.
+_SKETCH_CENTERS_IND_CACHE: dict[tuple[str, int], tuple[tuple, np.ndarray]] = {}
+
+# What the sampled table of the 3-D landscape reads of ``analyze_landscape_full``'s
+# outputs.
+_LANDSCAPE_FULL_FILES = (
+    "ind.sampled.pkl",
+    "z.sampled.pkl",
+    "vol_pca_all.pkl",
+    "umap_vol_pca.pkl",
+    os.path.join("full_clustering", "cluster_labels.pkl"),
+)
 
 
-def _landscape_full_sampled_df_cache_key(exp: DashboardExperiment) -> tuple:
-    """L3-E1 cache key from output mtimes + table size."""
-    outdir = landscape_full_outdir(exp.workdir, exp.epoch)
-    ind_path = os.path.join(outdir, "ind.sampled.pkl")
-    z_path = os.path.join(outdir, "z.sampled.pkl")
-    vol_path = os.path.join(outdir, "vol_pca_all.pkl")
+def _sketch_stamp(workdir: str, epoch: int) -> tuple | None:
+    """What the sampled table reads of this epoch's sketch (``analyze_landscape``):
+    which ``vol_pca_K.pkl`` and ``kmeansK`` it is, when the names in that folder (its
+    volumes) last changed, and the time and size of its volumes' PCA and of the rows of
+    its centres. ``None`` without a sketch.
+    """
+    from cryodrgn.dashboard.landscape_volpca import (
+        landscape_dir_for_epoch,
+        resolve_kmeans_sketch_bundle,
+    )
 
-    def _mt(p: str) -> float:
-        return os.path.getmtime(p) if os.path.isfile(p) else 0.0
+    landscape_dir = landscape_dir_for_epoch(workdir, int(epoch))
+    try:
+        k_sketch, kmeans_dir = resolve_kmeans_sketch_bundle(landscape_dir)
+        folder_time = os.stat(kmeans_dir).st_mtime_ns
+    except OSError:
+        return None
 
     return (
-        os.path.abspath(exp.workdir),
-        int(exp.epoch),
-        _mt(ind_path),
-        _mt(z_path),
-        _mt(vol_path),
-        len(exp.plot_df),
+        k_sketch,
+        folder_time,
+        _file_stamp(os.path.join(landscape_dir, f"vol_pca_{k_sketch}.pkl")),
+        _file_stamp(os.path.join(kmeans_dir, "centers_ind.txt")),
+    )
+
+
+def _landscape_full_sampled_df_stamp(exp: DashboardExperiment) -> tuple:
+    """What the sampled table is made from: the time and size of each file it reads of
+    ``analyze_landscape_full``'s outputs, the sketch (``_sketch_stamp``), and the
+    columns of the run as loaded, to which a covariate loaded from a file adds one.
+    """
+    outdir = landscape_full_outdir(exp.workdir, exp.epoch)
+
+    return (
+        tuple(_file_stamp(os.path.join(outdir, n)) for n in _LANDSCAPE_FULL_FILES),
+        _sketch_stamp(exp.workdir, exp.epoch),
+        tuple(exp.plot_df.columns),
     )
 
 
 def _sketch_centers_ind_for_epoch(workdir: str, epoch: int) -> np.ndarray | None:
-    """Centroid particle row-indices (`centers_ind.txt`) for this epoch's sketch."""
+    """Centroid particle row-indices (`centers_ind.txt`) for this epoch's sketch, kept
+    with the stamp of the sketch's files; ``None``, which is not kept, when there is no
+    sketch or its files cannot be read.
+    """
     key = (workdir, int(epoch))
-    if key in _SKETCH_CENTERS_IND_CACHE:
-        return _SKETCH_CENTERS_IND_CACHE[key]
+    stamp = _sketch_stamp(workdir, epoch)
+    cached = _SKETCH_CENTERS_IND_CACHE.get(key)
+
+    if stamp is not None and cached is not None and cached[0] == stamp:
+        return cached[1]
+
     try:
         from cryodrgn.dashboard.landscape_volpca import (
             load_sketch_centroid_plot_df_rows,
@@ -67,8 +107,13 @@ def _sketch_centers_ind_for_epoch(workdir: str, epoch: int) -> np.ndarray | None
         n_expected = int(centers.shape[0])
         centers_ind = load_sketch_centroid_plot_df_rows(kmeans_dir, n_expected)
     except Exception:
-        centers_ind = None
-    _SKETCH_CENTERS_IND_CACHE[key] = centers_ind
+        _SKETCH_CENTERS_IND_CACHE.pop(key, None)
+
+        return None
+
+    if stamp is not None:
+        _SKETCH_CENTERS_IND_CACHE[key] = (stamp, centers_ind)
+
     return centers_ind
 
 
@@ -287,11 +332,19 @@ def _build_landscape_full_sampled_plot_df(exp: DashboardExperiment) -> pd.DataFr
 
 
 def landscape_full_sampled_plot_df(exp: DashboardExperiment) -> pd.DataFrame:
-    """L3-E1: process-level cache for sampled plot table."""
-    key = _landscape_full_sampled_df_cache_key(exp)
-    hit = _LANDSCAPE_FULL_SAMPLED_DF_CACHE.get(key)
-    if hit is not None:
-        return hit
+    """The sampled plot table, kept on the run as loaded with the stamp of what it is
+    made from (``_landscape_full_sampled_df_stamp``): a table made again replaces the
+    one kept, and a run loaded again starts without one.
+    """
+    stamp = _landscape_full_sampled_df_stamp(exp)
+    with exp.kept_lock:
+        kept = exp.kept.get("landscape table")
+
+    if kept is not None and kept[0] == stamp:
+        return kept[1]
+
     built = _build_landscape_full_sampled_plot_df(exp)
-    _LANDSCAPE_FULL_SAMPLED_DF_CACHE[key] = built
+    with exp.kept_lock:
+        exp.kept["landscape table"] = (stamp, built)
+
     return built

@@ -311,9 +311,20 @@ export class VolumeRaycastView {
 
   _applyDefaultCamera() {
     if (!this.renderer) return;
+    var cam = this.renderer.getActiveCamera();
+    // resetCamera() fits the volume in the view but keeps the camera's direction:
+    // turn the camera back to vtk.js's default first (down -z, y up), or an orbit
+    // outlives Reset view. A matrix set with setViewMatrix overrides position, focal
+    // point and view-up until it is cleared. volume_raycast_vtk.bundle.js, the build
+    // the page loads, carries the same edit (made by hand, not by a rebuild).
+    if (cam) {
+      cam.setViewMatrix(null);
+      cam.setPosition(0, 0, 1);
+      cam.setFocalPoint(0, 0, 0);
+      cam.setViewUp(0, 1, 0);
+    }
     this.renderer.resetCamera();
     this._chimeraxDelta3 = null;
-    var cam = this.renderer.getActiveCamera();
     if (cam) {
       this._referenceRot3 = this._rot3FromCamera(cam);
     }

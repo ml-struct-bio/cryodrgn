@@ -25,11 +25,33 @@
 <script src="{{ url_for('static', filename='js/covariate_pkl_loader.js') }}"></script>
 <script src="{{ url_for('static', filename='js/cryo_covariate_selects.js') }}"></script>
 <script>
-(function() {
-{% include "_particle_explorer_scatter_panels_cache.html" %}
-{% include "_particle_explorer_scatter_color_filters.html" %}
-{% include "_particle_explorer_montage_paint_selection.html" %}
-{% include "_particle_explorer_montage_load_save.html" %}
-})();
+  window.CRYO_EXPLORER_CFG = {
+      numericCols: {{ numeric_cols | tojson }},
+      colorCols: {{ color_cols | tojson }},
+      covariateDisplayMap: {{ covariate_display_map | tojson }},
+      defaultX: {{ default_x | tojson }},
+      defaultY: {{ default_y | tojson }},
+      initialRows: {{ initial_rows | tojson }},
+      totalParticles: {{ total_particles | tojson }},
+      workdir: {{ workdir | tojson }},
+      showVolumeExplorer: {{ show_volume_explorer | default(false) | tojson }},
+      hasTiltMontage: {{ has_tilt_montage | default(false) | tojson }},
+      preloadCpus: {{ preload_cpus | tojson }},
+      explorerScatterMaxPoints: {{ explorer_scatter_max_points | tojson }},
+      explorerScatterCapFromEnv: {{ explorer_scatter_cap_from_env | tojson }},
+      scatterPlottedN: {{ scatter_plotted_n | tojson }},
+      urls: {
+        apiPreloadImages: {{ url_for('api_preload_images') | tojson }},
+        apiParticleTiltImage: {{ url_for('api_particle_tilt_image') | tojson }},
+        apiExplorerVolumeMedia: {{ url_for('api_explorer_volume_media') | tojson }},
+        apiCovariateThresholdRows: {{ url_for('api_covariate_threshold_rows') | tojson }},
+        apiScatter: {{ url_for('api_scatter') | tojson }},
+        apiListServerFiles: {{ url_for('api_list_server_files') | tojson }},
+        apiSaveSelection: {{ url_for('api_save_selection') | tojson }},
+        apiCovariateLegendContext: {{ url_for('api_covariate_legend_context') | tojson }},
+        apiLoadCovariatePkl: {{ url_for('api_load_covariate_pkl') | tojson }},
+      }
+    };
 </script>
+<script src="{{ url_for('static', filename='js/particle_explorer_page.js') }}"></script>
 {% endblock %}

@@ -197,6 +197,15 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         default=3,
         help="Tilt angle increment per tilt in degrees (default: %(default)s)",
     )
+    group.add_argument(
+        "--tilt-scheme",
+        choices=dataset.TILT_SCHEMES,
+        default="hagen",
+        help="Tilt scheme, the order in which the tilts of each series were "
+        "collected: `hagen` is the dose-symmetric scheme 0, +a, -a, -2a, +2a, "
+        "+3a, ... and `paired` is 0, +a, +2a, -a, -2a, +3a, +4a, ..., where a is "
+        "--angle-per-tilt (default: %(default)s)",
+    )
 
     group = parser.add_argument_group("Training parameters")
     group.add_argument(
@@ -709,6 +718,7 @@ def main(args: argparse.Namespace) -> None:
             device=device,
             dose_per_tilt=args.dose_per_tilt,
             angle_per_tilt=args.angle_per_tilt,
+            tilt_scheme=args.tilt_scheme,
         )
     Nimg, D = data.N, data.D
 

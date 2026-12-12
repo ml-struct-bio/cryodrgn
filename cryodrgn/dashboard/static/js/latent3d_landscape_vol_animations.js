@@ -6,28 +6,19 @@
   "use strict";
 
   var PLOTLY = global.CryoPlotlyArrays;
-
-  function postJson(url, body) {
-    return fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {}),
-    }).then(function(r) {
-      return r.json().then(function(j) {
-        if (!r.ok) throw new Error(j.error || r.status);
-        return j;
-      });
-    });
+  var SHARED = global.CryoLandscapeVolShared;
+  if (!SHARED) {
+    throw new Error("CryoLandscapeVolShared is required (load landscape_vol_shared.js first).");
   }
+  var postJson = SHARED.postJson;
+  var plotlyTraceLength = SHARED.plotlyTraceLength;
+  var shufflePick = SHARED.shufflePick;
+  var montageLabelAt = SHARED.montageLabelAt;
+  var attachOverlayClock = SHARED.attachOverlayClock;
 
   function customDataRowAsArray(row) {
     if (!PLOTLY) return Array.isArray(row) ? row : [];
     return PLOTLY.rowAsArray(row);
-  }
-
-  function plotlyTraceLength(trace, key) {
-    if (!trace || !trace[key] || !PLOTLY) return 0;
-    return PLOTLY.length(trace[key]);
   }
 
   function layoutHasVolAnim(gd) {
@@ -90,7 +81,6 @@
   }
 
   function volIdAtPointIndex(gd, trace, i) {
-    var xLen = plotlyTraceLength(trace, "x");
     if (trace.ids && PLOTLY.rowsEqualLength(trace.ids, trace.x) && PLOTLY.valueAt(trace.ids, i) != null && PLOTLY.valueAt(trace.ids, i) !== "") {
       var vid = parseInt(String(PLOTLY.valueAt(trace.ids, i)), 10);
       if (!isNaN(vid)) return vid;
@@ -269,9 +259,6 @@
         hideCov();
         return;
       }
-      var rafRot = 0;
-      var bootRot = 0;
-      var startRot = null;
       function applyRotateFrameIdx(fi) {
         fi = Math.max(0, Math.min(frameTexts.length - 1, fi | 0));
         var covt = frameTexts[fi] != null ? String(frameTexts[fi]).trim() : "";
@@ -289,44 +276,18 @@
           hideCov();
         }
       }
-      function tickRotate(now) {
-        if (!wrap.isConnected) {
-          if (rafRot) cancelAnimationFrame(rafRot);
-          rafRot = 0;
-          return;
+      attachOverlayClock(wrap, {
+        frameDurationMs: fdRot,
+        totalFrames: totalRot,
+        cancelProp: "_l3dvaCancelOverlay",
+        applyFrameIdx: applyRotateFrameIdx,
+        indexFromFrame: function (frameIdx) {
+          return Math.min(
+            frameTexts.length - 1,
+            Math.floor((frameIdx * frameTexts.length) / totalRot)
+          );
         }
-        if (startRot === null) startRot = now;
-        var elapsed = now - startRot;
-        var frameIdx = Math.floor(elapsed / fdRot) % totalRot;
-        var covIdx = Math.min(
-          frameTexts.length - 1,
-          Math.floor((frameIdx * frameTexts.length) / totalRot)
-        );
-        applyRotateFrameIdx(covIdx);
-        rafRot = requestAnimationFrame(tickRotate);
-      }
-      function beginRotateClock() {
-        applyRotateFrameIdx(0);
-        startRot = null;
-        bootRot = requestAnimationFrame(function() {
-          bootRot = 0;
-          rafRot = requestAnimationFrame(tickRotate);
-        });
-      }
-      wrap._l3dvaCancelOverlay = function() {
-        if (bootRot) cancelAnimationFrame(bootRot);
-        if (rafRot) cancelAnimationFrame(rafRot);
-        bootRot = 0;
-        rafRot = 0;
-      };
-      var decRot = img.decode && img.decode();
-      if (decRot && typeof decRot.then === "function") {
-        decRot.then(beginRotateClock).catch(beginRotateClock);
-      } else if (img.complete) {
-        beginRotateClock();
-      } else {
-        img.addEventListener("load", beginRotateClock, { once: true });
-      }
+      }).startOnImage(img);
       return;
     }
     if (spec.style !== "cycle_segments") {
@@ -354,9 +315,6 @@
     }
     badge.hidden = false;
     var totalF = Math.max(1, parseInt(spec.total_frames, 10) || labels.length * fpv);
-    var rafId = 0;
-    var bootRaf = 0;
-    var startT = null;
     function applySegmentIdx(idx) {
       idx = Math.max(0, Math.min(labels.length - 1, idx | 0));
       wrap._l3dvaCurrentSegIdx = idx;
@@ -382,59 +340,18 @@
         resetBadgeChrome(covBadge);
       }
     }
-    function tick(now) {
-      if (!wrap.isConnected) {
-        if (rafId) cancelAnimationFrame(rafId);
-        rafId = 0;
-        return;
-      }
-      if (startT === null) startT = now;
-      var elapsed = now - startT;
-      var frameIdx = Math.floor(elapsed / fd) % totalF;
-      var idx = Math.min(labels.length - 1, Math.floor(frameIdx / fpv));
-      applySegmentIdx(idx);
-      rafId = requestAnimationFrame(tick);
-    }
     wrap._l3dvaReapplyLetterColor = function() {
       applySegmentIdx(wrap._l3dvaCurrentSegIdx != null ? wrap._l3dvaCurrentSegIdx : 0);
     };
-    function beginClock() {
-      applySegmentIdx(0);
-      startT = null;
-      bootRaf = requestAnimationFrame(function() {
-        bootRaf = 0;
-        rafId = requestAnimationFrame(tick);
-      });
-    }
-    wrap._l3dvaCancelOverlay = function() {
-      if (bootRaf) cancelAnimationFrame(bootRaf);
-      if (rafId) cancelAnimationFrame(rafId);
-      bootRaf = 0;
-      rafId = 0;
-    };
-    var dec = img.decode && img.decode();
-    if (dec && typeof dec.then === "function") {
-      dec.then(beginClock).catch(beginClock);
-    } else if (img.complete) {
-      beginClock();
-    } else {
-      img.addEventListener("load", beginClock, { once: true });
-    }
-  }
-
-  var SAFE_LETTERS = (function() {
-    var out = [];
-    for (var c = 65; c <= 90; c++) {
-      if (c !== 73 && c !== 79 && c !== 85) out.push(String.fromCharCode(c));
-    }
-    return out;
-  })();
-
-  function montageLabelAt(idx) {
-    if (idx < SAFE_LETTERS.length) return SAFE_LETTERS[idx];
-    var j = idx - SAFE_LETTERS.length;
-    return SAFE_LETTERS[Math.floor(j / SAFE_LETTERS.length)]
-      + SAFE_LETTERS[j % SAFE_LETTERS.length];
+    attachOverlayClock(wrap, {
+      frameDurationMs: fd,
+      totalFrames: totalF,
+      cancelProp: "_l3dvaCancelOverlay",
+      applyFrameIdx: applySegmentIdx,
+      indexFromFrame: function (frameIdx) {
+        return Math.min(labels.length - 1, Math.floor(frameIdx / fpv));
+      }
+    }).startOnImage(img);
   }
 
   function volFilenameIndex(v) {
@@ -452,21 +369,12 @@
   }
 
   function sceneSnapHasCamera(snap) {
+    if (P3S && typeof P3S.snapHasCamera === "function") {
+      return P3S.snapHasCamera(snap);
+    }
     if (!snap || !snap.camera || typeof snap.camera !== "object") return false;
     var eye = snap.camera.eye;
     return !!(eye && typeof eye === "object");
-  }
-
-  /** Merge pointerdown snapshot (pre Plotly double-click camera reset) with a live read. */
-  function mergeSnapsPreferPointerdown(pd, live) {
-    if (!pd || typeof pd !== "object") return live;
-    if (!live || typeof live !== "object") return pd;
-    return {
-      camera: pd.camera || live.camera,
-      xrange: pd.xrange || live.xrange,
-      yrange: pd.yrange || live.yrange,
-      zrange: pd.zrange || live.zrange,
-    };
   }
 
   function _hexToRgb(hex) {
@@ -663,11 +571,6 @@
     return "#4a5568";
   }
 
-  /** Dark fills → light outline; light fills → dark outline (selection ring). */
-  function selectionOutlineColorForFill(fillCss) {
-    return _fillRelativeLuminance(fillCss) < 0.34 ? "#f1f5f9" : "#0f172a";
-  }
-
   function montagePlotLetterStrokeShadow(strokeCss) {
     var s = strokeCss || "#000";
     return (
@@ -810,10 +713,10 @@
     /** Stable montage letter per k-means volume index while it stays selected (not re-sorted on add). */
     var volMontageLabel = {};
     var nextMontageLabelIdx = 0;
-    var lastAnimToken = null;
-    var lastBatchMode = null;
     var clickTimer = null;
     var clickLastVol = null;
+    /** The point whose label the scene shows (``plotly_hover``), for the browser's double click. */
+    var hoveredPoint = null;
     /** Per sketch volume: scatter point index last double-clicked to toggle that volume (bold letter). */
     var volDblClickPointNum = {};
     /** Last volume toggled via double-click (bold falls back to its centroid after ``Plotly.react``). */
@@ -821,13 +724,17 @@
     var debounceGifTimer = null;
     var gifReqGen = 0;
     var debouncedGifReason = "selection";
-    var viewRotations = { x: 0, y: 0, z: 0 };
-    var lastChimeraxViewMatrix = "";
-    var chimeraxViewMatrixUnavailable = false;
-    var appliedViewMatrix = "";
-    var viewMatrixInputDirty = false;
-    var viewMatrixFieldFocused = false;
-    var landscapeAnimInFlight = false;
+    var viewGif = {
+      viewRotations: { x: 0, y: 0, z: 0 },
+      lastChimeraxViewMatrix: "",
+      chimeraxViewMatrixUnavailable: false,
+      appliedViewMatrix: "",
+      viewMatrixInputDirty: false,
+      viewMatrixFieldFocused: false,
+      landscapeAnimInFlight: false,
+      lastAnimToken: null,
+      lastBatchMode: null
+    };
     /** Plotly only defines ``gd.on`` after the graph div has been drawn once. */
     var plotEventsBound = false;
     /** Scene snapshot from last ``pointerdown`` (capture); survives Plotly’s double-click camera reset. */
@@ -859,6 +766,12 @@
       } catch (eO) { /* ignore */ }
     }
 
+    /** The double-click handler raises the overlay before ``toggleVol`` runs; take it
+     * down again when ``toggleVol`` changes nothing and no restyle will end it. */
+    function endUnusedSelectionOverlay() {
+      if (volAnimSelHighlightRestylesInFlight <= 0) endVolAnimSelectionOverlay();
+    }
+
     function safeSetPreviewAnimLoading(on) {
       if (!setPreviewAnimLoading) return;
       try {
@@ -888,41 +801,57 @@
       return el ? String(el.value) : "disabled";
     }
 
-    function animationsEnabled() {
-      return currentGifMode() !== "disabled";
-    }
+    var viewGifHooks = {
+      getGifMode: function () { return currentGifMode(); },
+      getSelectedVols: function () { return selectedVols; },
+      getMeta: function () { return META; },
+      clearPreviewGrid: function () { clearPreviewGrid(); },
+      cancelPendingGifWork: function () { cancelPendingGifWork(); },
+      scheduleAutoGif: function (reason) { scheduleAutoGif(reason); },
+      syncAnimOutputControls: function () { syncAnimOutputControls(); }
+    };
+    var viewGifControls = SHARED.createViewGifControls({
+      state: viewGif,
+      els: {
+        animateStatusEl: animateStatusEl,
+        animateProgressEl: animateProgressEl,
+        saveGifBtn: saveGifBtn,
+        randomSelBtn: randomSelBtn,
+        previewGrid: previewGrid,
+        viewRotateRow: viewRotateRow,
+        viewRotateAngleEl: viewRotateAngleEl,
+        viewMatrixInputEl: viewMatrixInputEl,
+        viewMatrixApplyBtn: viewMatrixApplyBtn,
+        viewRotateBtns: viewRotateBtns
+      },
+      hooks: viewGifHooks
+    });
+    var syncSaveGifButton = viewGifControls.syncSaveGifButton;
+    var syncViewRotationControls = viewGifControls.syncViewRotationControls;
+    var setAnimateStatus = viewGifControls.setAnimateStatus;
+    var showAnimBusySelectionMsg = viewGifControls.showAnimBusySelectionMsg;
+    var clearAnimPreviewState = viewGifControls.clearAnimPreviewState;
+    var finishSelectionWithoutAnimation = viewGifControls.finishSelectionWithoutAnimation;
+    var maxSelectable = viewGifControls.maxSelectable;
+    var syncRandomSelButton = viewGifControls.syncRandomSelButton;
+    var applyViewMatrixFromField = viewGifControls.applyViewMatrixFromField;
+    var applyViewRotation = viewGifControls.applyViewRotation;
+    var syncViewMatrixField = viewGifControls.syncViewMatrixField;
+    var animationsEnabled = viewGifControls.animationsEnabled;
+    var currentViewRotationPayload = viewGifControls.currentViewRotationPayload;
 
     function cancelPendingGifWork() {
       if (debounceGifTimer) {
-        clearTimeout(debounceGifTimer);
+        debounceGifTimer.cancel();
         debounceGifTimer = null;
       }
       gifReqGen++;
-      landscapeAnimInFlight = false;
+      viewGif.landscapeAnimInFlight = false;
       safeSetPreviewAnimLoading(false);
     }
 
-    function clearAnimPreviewState() {
-      clearPreviewGrid();
-      lastAnimToken = null;
-      lastBatchMode = null;
-      lastChimeraxViewMatrix = "";
-      chimeraxViewMatrixUnavailable = false;
-      clearAppliedViewMatrix();
-      viewMatrixInputDirty = false;
-      syncViewMatrixField();
-    }
-
-    function showAnimBusySelectionMsg() {
-      setAnimateStatus(
-        "Wait for ChimeraX to finish the current animation preview before changing the selection.",
-        false,
-        true
-      );
-    }
-
     function volSelectionBlockedForAdd(v) {
-      return landscapeAnimInFlight && !selectedVols.has(v);
+      return viewGif.landscapeAnimInFlight && !selectedVols.has(v);
     }
 
     function syncPreviewRegion() {
@@ -956,8 +885,8 @@
       syncGifFramesVisibility();
       syncPreviewRegion();
       if (randomSelBtn && META) {
-        randomSelBtn.disabled = landscapeAnimInFlight;
-        if (landscapeAnimInFlight) {
+        randomSelBtn.disabled = viewGif.landscapeAnimInFlight;
+        if (viewGif.landscapeAnimInFlight) {
           randomSelBtn.title = "Wait for ChimeraX to finish the current animation preview.";
         } else {
           randomSelBtn.removeAttribute("title");
@@ -966,274 +895,6 @@
       syncViewRotationControls();
     }
     syncAnimOutputControls();
-
-    function syncSaveGifButton() {
-      if (!saveGifBtn) return;
-      if (!animationsEnabled()) {
-        saveGifBtn.disabled = true;
-        saveGifBtn.title = "Enable Cycle or Rotate animation output to render GIF previews.";
-        syncAnimOutputControls();
-        return;
-      }
-      var hasPreviews = previewGrid && previewGrid.children.length > 0;
-      var canSave = !!lastAnimToken && hasPreviews && !landscapeAnimInFlight;
-      saveGifBtn.disabled = !canSave;
-      if (canSave) {
-        saveGifBtn.removeAttribute("title");
-      } else if (landscapeAnimInFlight) {
-        saveGifBtn.title = "Available after ChimeraX finishes rendering the current previews.";
-      } else {
-        saveGifBtn.title = "Select volumes and wait for GIF previews to finish rendering.";
-      }
-      syncAnimOutputControls();
-    }
-
-    function syncViewRotationControls() {
-      if (!animationsEnabled()) {
-        var offHint = "Enable Cycle or Rotate animation output to render GIF previews.";
-        if (viewRotateRow) {
-          viewRotateRow.classList.add("is-disabled");
-          viewRotateRow.title = offHint;
-        }
-        if (viewRotateAngleEl) {
-          viewRotateAngleEl.disabled = true;
-          viewRotateAngleEl.title = offHint;
-        }
-        viewRotateBtns.forEach(function(btn) {
-          btn.disabled = true;
-          btn.title = offHint;
-        });
-        if (viewMatrixApplyBtn) {
-          viewMatrixApplyBtn.disabled = true;
-          viewMatrixApplyBtn.title = offHint;
-        }
-        if (viewMatrixInputEl) {
-          viewMatrixInputEl.disabled = true;
-          viewMatrixInputEl.title = offHint;
-        }
-        return;
-      }
-      var hasLoadedPreview = !!(
-        lastAnimToken
-        && previewGrid
-        && previewGrid.children.length > 0
-        && !landscapeAnimInFlight
-      );
-      var hint = hasLoadedPreview
-        ? "Rotate the loaded animation preview by the entered angle."
-        : "Load an animation preview before rotating the view.";
-      if (viewRotateRow) {
-        viewRotateRow.classList.toggle("is-disabled", !hasLoadedPreview);
-        viewRotateRow.title = hint;
-      }
-      if (viewRotateAngleEl) {
-        viewRotateAngleEl.disabled = !hasLoadedPreview;
-        viewRotateAngleEl.title = hint;
-      }
-      viewRotateBtns.forEach(function(btn) {
-        btn.disabled = !hasLoadedPreview;
-        btn.title = hint;
-      });
-      if (viewMatrixApplyBtn) {
-        viewMatrixApplyBtn.disabled = !hasLoadedPreview;
-        viewMatrixApplyBtn.title = hasLoadedPreview
-          ? "Re-render previews using the view matrix in the field."
-          : hint;
-      }
-      if (viewMatrixInputEl) {
-        viewMatrixInputEl.disabled = !hasLoadedPreview;
-        viewMatrixInputEl.title = hint;
-      }
-    }
-
-    function normalizeViewDegrees(degrees) {
-      var d = Number(degrees);
-      if (!isFinite(d)) return 0;
-      d = d % 360;
-      if (Math.abs(d) < 1e-9) return 0;
-      return d;
-    }
-
-    function viewRotationsAreActive() {
-      var r = currentViewRotationPayload();
-      return Math.abs(r.x) > 1e-9 || Math.abs(r.y) > 1e-9 || Math.abs(r.z) > 1e-9;
-    }
-
-    function mat3Identity() {
-      return [1, 0, 0, 0, 1, 0, 0, 0, 1];
-    }
-
-    function mat3Mul(a, b) {
-      return [
-        a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
-        a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
-        a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
-        a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
-        a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
-        a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
-        a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
-        a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
-        a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
-      ];
-    }
-
-    function mat3ForAxisTurn(axis, degrees) {
-      var rad = (degrees * Math.PI) / 180;
-      var c = Math.cos(rad);
-      var s = Math.sin(rad);
-      if (axis === "x") {
-        return [1, 0, 0, 0, c, -s, 0, s, c];
-      }
-      if (axis === "y") {
-        return [c, 0, s, 0, 1, 0, -s, 0, c];
-      }
-      return [c, -s, 0, s, c, 0, 0, 0, 1];
-    }
-
-    /** Estimated ChimeraX camera row (matches x → y → z ``turn`` order in render cmds). */
-    function estimatedChimeraxViewMatrixText() {
-      var m = mat3Identity();
-      ["x", "y", "z"].forEach(function(axis) {
-        var deg = normalizeViewDegrees(viewRotations[axis] || 0);
-        if (Math.abs(deg) > 1e-9) {
-          m = mat3Mul(m, mat3ForAxisTurn(axis, deg));
-        }
-      });
-      var nums = [
-        m[0], m[1], m[2], 0,
-        m[3], m[4], m[5], 0,
-        m[6], m[7], m[8], 0,
-      ];
-      return "camera " + nums.map(function(n) {
-        return Number(n).toFixed(6);
-      }).join(",");
-    }
-
-    function currentViewRotationPayload() {
-      return {
-        x: normalizeViewDegrees(viewRotations.x),
-        y: normalizeViewDegrees(viewRotations.y),
-        z: normalizeViewDegrees(viewRotations.z),
-      };
-    }
-
-    function viewRotationSummary() {
-      var r = currentViewRotationPayload();
-      return "requested view turns X " + r.x.toFixed(1)
-        + "°, Y " + r.y.toFixed(1)
-        + "°, Z " + r.z.toFixed(1) + "°";
-    }
-
-    function currentViewMatrixDisplayText() {
-      if (lastChimeraxViewMatrix) return lastChimeraxViewMatrix;
-      if (viewRotationsAreActive()) return estimatedChimeraxViewMatrixText();
-      return "";
-    }
-
-    function syncViewMatrixField() {
-      if (!viewMatrixInputEl) return;
-      if (viewMatrixFieldFocused || viewMatrixInputDirty) return;
-      var text = currentViewMatrixDisplayText();
-      if (chimeraxViewMatrixUnavailable && !text) {
-        viewMatrixInputEl.placeholder = "ChimeraX view matrix not reported for this render.";
-      } else if (!text) {
-        viewMatrixInputEl.placeholder = (
-          "camera n1,n2,... (12 numbers; available after animation loads)"
-        );
-      } else {
-        viewMatrixInputEl.placeholder = "";
-      }
-      viewMatrixInputEl.value = text;
-    }
-
-    function validateViewMatrixText(text) {
-      var raw = String(text || "").trim();
-      if (!raw) {
-        return { ok: false, msg: "Enter a ChimeraX view matrix (12 numbers)." };
-      }
-      var body = raw.toLowerCase().indexOf("camera") === 0 ? raw.slice(6).trim() : raw;
-      var nums = body.match(/[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/g);
-      if (!nums || nums.length < 12) {
-        return {
-          ok: false,
-          msg: "View matrix must contain 12 numbers (optionally prefixed with camera).",
-        };
-      }
-      return { ok: true, text: raw };
-    }
-
-    function clearAppliedViewMatrix() {
-      appliedViewMatrix = "";
-    }
-
-    function applyViewMatrixFromField() {
-      if (!animationsEnabled()) {
-        setAnimateStatus("Enable Cycle or Rotate animation output to render GIF previews.", false, true);
-        return;
-      }
-      if (!viewMatrixInputEl) return;
-      var check = validateViewMatrixText(viewMatrixInputEl.value);
-      if (!check.ok) {
-        setAnimateStatus(check.msg, false, true);
-        return;
-      }
-      appliedViewMatrix = check.text;
-      viewMatrixInputDirty = false;
-      syncViewMatrixField();
-      setAnimateStatus("Applying custom ChimeraX view matrix.", false, false);
-      if (selectedVols.size > 0) {
-        scheduleAutoGif("view_matrix");
-      } else {
-        syncSaveGifButton();
-      }
-    }
-
-    function setAnimateStatus(msg, showProgress, isErr) {
-      if (!animateStatusEl) return;
-      animateStatusEl.textContent = msg || "";
-      animateStatusEl.style.color = isErr ? "var(--error, #b42318)" : "";
-      if (animateProgressEl) {
-        animateProgressEl.hidden = !showProgress || !!isErr;
-        if (showProgress && !isErr) {
-          animateProgressEl.setAttribute("aria-busy", "true");
-        } else {
-          animateProgressEl.removeAttribute("aria-busy");
-        }
-      }
-    }
-
-    function maxSelectable() {
-      return META && META.n_volumes ? META.n_volumes : 10000;
-    }
-
-    function syncRandomSelButton() {
-      if (!randomSelBtn || !META || META.chimerax_cpus == null) return;
-      var n = Math.max(1, Number(META.chimerax_cpus));
-      randomSelBtn.textContent = "Choose " + n + " volume" + (n === 1 ? "" : "s") + " at random";
-      randomSelBtn.disabled = false;
-    }
-
-    function applyViewRotation(axis) {
-      if (!animationsEnabled()) {
-        setAnimateStatus("Enable Cycle or Rotate animation output to render GIF previews.", false, true);
-        return;
-      }
-      var deg = viewRotateAngleEl ? Number(viewRotateAngleEl.value) : NaN;
-      if (!isFinite(deg)) {
-        setAnimateStatus("Enter a finite rotation angle in degrees.", false, true);
-        return;
-      }
-      clearAppliedViewMatrix();
-      viewMatrixInputDirty = false;
-      viewRotations[axis] = normalizeViewDegrees(Number(viewRotations[axis] || 0) + deg);
-      syncViewMatrixField();
-      setAnimateStatus("Updated " + viewRotationSummary() + ".", false, false);
-      if (selectedVols.size > 0) {
-        scheduleAutoGif("view_rotation");
-      } else {
-        syncSaveGifButton();
-      }
-    }
 
     function allPlotVolIds() {
       if (!gd || !gd.data || !gd.data[0]) return [];
@@ -1246,17 +907,6 @@
         if (!isNaN(v)) s.add(v);
       }
       return Array.from(s).sort(function(a, b) { return a - b; });
-    }
-
-    function shufflePick(arr, k) {
-      var a = arr.slice();
-      for (var i = a.length - 1; i > 0; i--) {
-        var j = Math.floor(Math.random() * (i + 1));
-        var t = a[i];
-        a[i] = a[j];
-        a[j] = t;
-      }
-      return a.slice(0, k);
     }
 
     function syncStableSelectionLabels() {
@@ -1321,30 +971,6 @@
           });
         }
       }
-    }
-
-    /**
-     * Unselected-point marker diameter from the live trace (Plotly may expand a scalar ``size``
-     * on ``_fullData``). After a prior highlight pass, sizes are per-point — use the minimum so
-     * we do not clobber the server / ``scatter3d_z_json`` glyph scale when restyling overlays.
-     */
-    function referenceScatter3dBaseMarkerSize(trace, graphDiv) {
-      var full = graphDiv && graphDiv._fullData && graphDiv._fullData[0];
-      var marker = (full && full.marker) || (trace && trace.marker);
-      if (!marker || marker.size == null) return null;
-      var sz = marker.size;
-      if (typeof sz === "number" && isFinite(sz) && sz > 0) return sz;
-      if (PLOTLY.isArray(sz) && PLOTLY.length(sz)) {
-        var minS = Infinity;
-        var si;
-        var szLen = PLOTLY.length(sz);
-        for (si = 0; si < szLen; si++) {
-          var one = PLOTLY.valueAt(sz, si);
-          if (typeof one === "number" && isFinite(one) && one > 0 && one < minS) minS = one;
-        }
-        if (minS < Infinity) return minS;
-      }
-      return null;
     }
 
     function sketchCentroidPointIndexForVol(gd, trace, vol) {
@@ -1555,22 +1181,6 @@
       return sceneSnapHasCamera(pin) ? pin : null;
     }
 
-    /**
-     * Pointerdown merge only during the brief Plotly double-click window (pre-reset orbit).
-     * Using it later would snap back to the view at volume selection after the user orbited.
-     */
-    function captureVolAnimScenePin() {
-      var pin = captureVolAnimScenePinLiveOnly();
-      if (
-        volAnimPointerdownSnap
-        && volAnimPointerdownAt
-        && Date.now() - volAnimPointerdownAt < 1200
-      ) {
-        pin = mergeSnapsPreferPointerdown(volAnimPointerdownSnap, pin);
-      }
-      return sceneSnapHasCamera(pin) ? pin : null;
-    }
-
     function scheduleRestoreVolAnimScenePin(pin, onDone) {
       if (!pin || !sceneSnapHasCamera(pin)) {
         if (typeof onDone === "function") {
@@ -1580,52 +1190,15 @@
         }
         return Promise.resolve();
       }
-      if (typeof P3S.scheduleEnforceCamera === "function") {
-        return new Promise(function(res) {
-          P3S.scheduleEnforceCamera(gd, pin, function() {
-            if (typeof onDone === "function") {
-              try {
-                onDone();
-              } catch (eDone) { /* ignore */ }
-            }
-            res();
-          });
+      return new Promise(function(res) {
+        P3S.scheduleEnforceCamera(gd, pin, function() {
+          if (typeof onDone === "function") {
+            try {
+              onDone();
+            } catch (eDone) { /* ignore */ }
+          }
+          res();
         });
-      }
-      if (typeof P3S.scheduleRestoreCameraOnly === "function") {
-        return new Promise(function(res) {
-          P3S.scheduleRestoreCameraOnly(gd, pin, function() {
-            if (typeof onDone === "function") {
-              try {
-                onDone();
-              } catch (eDone) { /* ignore */ }
-            }
-            res();
-          });
-        });
-      }
-      if (typeof P3S.scheduleRestore === "function") {
-        return new Promise(function(res) {
-          P3S.scheduleRestore(gd, pin, function() {
-            if (typeof onDone === "function") {
-              try {
-                onDone();
-              } catch (eDone) { /* ignore */ }
-            }
-            res();
-          });
-        });
-      }
-      var p = typeof P3S.restoreCameraOnly === "function"
-        ? P3S.restoreCameraOnly(gd, pin)
-        : P3S.restore(gd, pin);
-      var chain = p && typeof p.then === "function" ? p.catch(function() {}) : Promise.resolve();
-      return chain.then(function() {
-        if (typeof onDone === "function") {
-          try {
-            onDone();
-          } catch (eDone) { /* ignore */ }
-        }
       });
     }
 
@@ -1645,7 +1218,30 @@
           patch["scene.camera"] = camPin.camera;
         }
       }
+      /* Relaying out ``scene.annotations`` makes Plotly rebuild the whole scene, and this
+         runs more than once per redraw. Skip it when the scene already carries exactly
+         these letters (most often: none) and the camera would not change either. */
+      if (sceneAnnotationsAlreadyShown(anns)) {
+        delete patch["scene.annotations"];
+        if (typeof P3S.pruneSceneRelayoutPatch === "function") {
+          patch = P3S.pruneSceneRelayoutPatch(gd, patch);
+        }
+        if (!Object.keys(patch).length) return Promise.resolve();
+      }
       return Plotly.relayout(gd, patch).catch(function() {});
+    }
+
+    /** True when ``gd``'s scene already holds exactly the annotations ``anns``. */
+    function sceneAnnotationsAlreadyShown(anns) {
+      try {
+        var cur = (gd.layout && gd.layout.scene && gd.layout.scene.annotations) || [];
+        var full = (gd._fullLayout && gd._fullLayout.scene && gd._fullLayout.scene.annotations) || [];
+        if (cur.length !== anns.length || full.length !== anns.length) return false;
+        if (!anns.length) return true;
+        return JSON.stringify(cur) === JSON.stringify(anns);
+      } catch (eAnn) {
+        return false;
+      }
     }
 
     function refreshSelectionHighlight() {
@@ -1745,28 +1341,28 @@
         return;
       }
       var now = Date.now();
-      var dup = lastToggleVol === v && (now - lastToggleAtMs) < 260;
-      // If a duplicate toggle arrives while the volume is already selected, we allow
-      // re-anchoring (bold move). If it's a duplicate while the volume is not yet selected,
-      // ignore to avoid double-scheduling GIF work.
-      if (dup && !selectedVols.has(v)) return;
+      // A second toggle of the same volume this soon is the same double click seen
+      // twice; acting on it would take out the volume it has just put in.
+      if (lastToggleVol === v && (now - lastToggleAtMs) < 260) {
+        endUnusedSelectionOverlay();
+        return;
+      }
       lastToggleVol = v;
       lastToggleAtMs = now;
 
-      var membershipChanged = !selectedVols.has(v);
-      if (!membershipChanged) {
-        // Volume already selected: re-anchor bold marker to the newly double-clicked point.
-        beginVolAnimSelectionOverlay();
-        if (fromPointNumber != null && fromPointNumber >= 0) {
-          volDblClickPointNum[v] = fromPointNumber;
-        }
-        lastDblClickVol = v;
+      // As the page tells its user: a double click adds the nearest volume, or takes
+      // it out again when it is already chosen.
+      beginVolAnimSelectionOverlay();
+      if (selectedVols.has(v)) {
+        selectedVols.delete(v);
+        delete volDblClickPointNum[v];
+        if (lastDblClickVol === v) lastDblClickVol = null;
       } else {
         if (selectedVols.size >= maxSelectable()) {
           setAnimateStatus("Selection capped at the number of sketch volumes.", false, true);
+          endUnusedSelectionOverlay();
           return;
         }
-        beginVolAnimSelectionOverlay();
         selectedVols.add(v);
         lastDblClickVol = v;
         if (fromPointNumber != null && fromPointNumber >= 0) {
@@ -1777,33 +1373,16 @@
       updateSelLabel();
       var hp = (fromPointNumber != null && fromPointNumber >= 0)
         ? new Promise(function(resolve) {
-          requestAnimationFrame(function() {
-            resolve(refreshSelectionHighlight());
-          });
+          CryoPagePending.frame(function() {
+            var p = refreshSelectionHighlight();
+            resolve(p);
+
+            return p;
+          }, "selection highlight");
         })
         : refreshSelectionHighlight();
 
-      // Only re-render ChimeraX GIF previews when the selected volume set changed.
-      if (membershipChanged) {
-        scheduleAutoGif("selection", hp);
-      }
-    }
-
-    function finishSelectionWithoutAnimation(reason) {
-      cancelPendingGifWork();
-      if (!selectedVols.size) {
-        clearAnimPreviewState();
-        setAnimateStatus("", false, false);
-      } else if (reason === "gif_mode") {
-        clearAnimPreviewState();
-        setAnimateStatus(
-          "Animation disabled — volume selection still updates the plot.",
-          false,
-          false
-        );
-      }
-      syncSaveGifButton();
-      syncAnimOutputControls();
+      scheduleAutoGif("selection", hp);
     }
 
     /**
@@ -1813,30 +1392,30 @@
     function scheduleAutoGif(reason, plotHighlightPromise) {
       reason = reason || "selection";
       debouncedGifReason = reason;
-      if (debounceGifTimer) clearTimeout(debounceGifTimer);
+      if (debounceGifTimer) debounceGifTimer.cancel();
       if (!animationsEnabled()) {
         var hpOff = plotHighlightPromise && typeof plotHighlightPromise.then === "function"
           ? plotHighlightPromise.catch(function() {})
           : Promise.resolve();
-        debounceGifTimer = setTimeout(function() {
+        debounceGifTimer = CryoPagePending.later(function() {
           debounceGifTimer = null;
-          hpOff.then(function() {
+          return hpOff.then(function() {
             finishSelectionWithoutAnimation(reason);
           });
-        }, 600);
+        }, 600, "selection settles");
         return;
       }
       var hp = plotHighlightPromise && typeof plotHighlightPromise.then === "function"
         ? plotHighlightPromise.catch(function() {})
         : Promise.resolve();
-      debounceGifTimer = setTimeout(function() {
+      debounceGifTimer = CryoPagePending.later(function() {
         debounceGifTimer = null;
         var r = debouncedGifReason;
         debouncedGifReason = "selection";
-        hp.then(function() {
+        return hp.then(function() {
           runAutoGif(r);
         });
-      }, 600);
+      }, 600, "selection settles");
     }
 
     function runAutoGif(reason) {
@@ -1847,7 +1426,7 @@
       }
       var vols = Array.from(selectedVols).sort(function(a, b) { return a - b; });
       if (!vols.length) {
-        landscapeAnimInFlight = false;
+        viewGif.landscapeAnimInFlight = false;
         safeSetPreviewAnimLoading(false);
         clearAnimPreviewState();
         setAnimateStatus("", false, false);
@@ -1855,9 +1434,9 @@
         return;
       }
       var myGen = ++gifReqGen;
-      landscapeAnimInFlight = true;
-      lastChimeraxViewMatrix = "";
-      chimeraxViewMatrixUnavailable = false;
+      viewGif.landscapeAnimInFlight = true;
+      viewGif.lastChimeraxViewMatrix = "";
+      viewGif.chimeraxViewMatrixUnavailable = false;
       syncSaveGifButton();
       syncViewMatrixField();
       var cpus = META && META.chimerax_cpus != null ? Number(META.chimerax_cpus) : 1;
@@ -1876,15 +1455,22 @@
         previewGrid.innerHTML = "";
         syncPreviewRegion();
       }
+      // The letters on the plot, so that each preview carries its volume's letter (the
+      // server's own lettering follows the volume numbers, not the order chosen).
+      var volLabels = {};
+      vols.forEach(function(v) {
+        if (volMontageLabel[v] !== undefined) volLabels[v] = volMontageLabel[v];
+      });
       var animPayload = {
         vol_indices: vols,
+        vol_labels: volLabels,
         mode: currentGifMode(),
         gif_frames: parseInt(gifFrames.value, 10) || 20,
         chimerax_cpus: cpus,
         color_mode: getColorMode(),
       };
-      if (appliedViewMatrix) {
-        animPayload.view_matrix = appliedViewMatrix;
+      if (viewGif.appliedViewMatrix) {
+        animPayload.view_matrix = viewGif.appliedViewMatrix;
       } else {
         animPayload.view_rotations = currentViewRotationPayload();
       }
@@ -1895,28 +1481,30 @@
       if (
         reason !== "color"
         && currentGifMode() === "cycle"
-        && lastAnimToken
-        && lastBatchMode === "rotate_each"
+        && viewGif.lastAnimToken
+        && viewGif.lastBatchMode === "rotate_each"
       ) {
-        animPayload.reuse_rotate_keyframes_token = lastAnimToken;
+        animPayload.reuse_rotate_keyframes_token = viewGif.lastAnimToken;
       }
       postJson("/api/landscape_volpca/generate_animations", animPayload).then(function(j) {
         if (myGen !== gifReqGen) return;
-        landscapeAnimInFlight = false;
+        viewGif.landscapeAnimInFlight = false;
         safeSetPreviewAnimLoading(false);
-        lastAnimToken = j.token;
-        lastBatchMode = j.batch_mode != null ? j.batch_mode : null;
-        lastChimeraxViewMatrix = j.view_matrix != null ? String(j.view_matrix).trim() : "";
-        if (!lastChimeraxViewMatrix && j.items && j.items.length && j.items[0].view_matrix != null) {
-          lastChimeraxViewMatrix = String(j.items[0].view_matrix).trim();
+        viewGif.lastAnimToken = j.token;
+        viewGif.lastBatchMode = j.batch_mode != null ? j.batch_mode : null;
+        viewGif.lastChimeraxViewMatrix = j.view_matrix != null ? String(j.view_matrix).trim() : "";
+        if (!viewGif.lastChimeraxViewMatrix && j.items && j.items.length && j.items[0].view_matrix != null) {
+          viewGif.lastChimeraxViewMatrix = String(j.items[0].view_matrix).trim();
         }
-        chimeraxViewMatrixUnavailable = !lastChimeraxViewMatrix;
-        viewMatrixInputDirty = false;
+        viewGif.chimeraxViewMatrixUnavailable = !viewGif.lastChimeraxViewMatrix;
+        viewGif.viewMatrixInputDirty = false;
         syncViewMatrixField();
         var ds = j.duration_s != null ? Number(j.duration_s) : NaN;
         var doneMsg = !isNaN(ds)
           ? ("Finished animating in " + Math.round(ds) + " s.")
           : "Finished animating.";
+        // Volumes that show nothing at the contour level: their frames are white.
+        if (j.warning) doneMsg += " " + j.warning;
         setAnimateStatus(doneMsg, false, false);
         if (!j.items || !j.items.length) {
           syncPreviewRegion();
@@ -1925,11 +1513,10 @@
         }
         teardownPreviews();
         previewGrid.innerHTML = "";
-        // For cycle_segments we only get back letters; invert the backend montage-label
-        // mapping using the same sorted volume list we sent to the backend.
+        // For cycle_segments we only get back letters: those sent with the volumes.
         var labelToVolByBackend = {};
         for (var li = 0; li < vols.length; li++) {
-          labelToVolByBackend[montageLabelAt(li)] = vols[li];
+          labelToVolByBackend[volLabels[vols[li]] || montageLabelAt(li)] = vols[li];
         }
         j.items.forEach(function(it) {
           var fig = document.createElement("figure");
@@ -2009,9 +1596,9 @@
         syncSaveGifButton();
       }).catch(function(e) {
         if (myGen !== gifReqGen) return;
-        landscapeAnimInFlight = false;
+        viewGif.landscapeAnimInFlight = false;
         safeSetPreviewAnimLoading(false);
-        chimeraxViewMatrixUnavailable = false;
+        viewGif.chimeraxViewMatrixUnavailable = false;
         syncViewMatrixField();
         setAnimateStatus(String(e), false, true);
         syncSaveGifButton();
@@ -2028,7 +1615,12 @@
         && Plotly.relayout
         && typeof P3S.disableSceneSelectionRelayoutPatch === "function"
       ) {
-        Plotly.relayout(gd, P3S.disableSceneSelectionRelayoutPatch()).catch(function() {});
+        /* A no-op when the scene is already in orbit mode with nothing selected. */
+        if (typeof P3S.relayoutSceneIfNeeded === "function") {
+          P3S.relayoutSceneIfNeeded(gd, P3S.disableSceneSelectionRelayoutPatch());
+        } else {
+          Plotly.relayout(gd, P3S.disableSceneSelectionRelayoutPatch()).catch(function() {});
+        }
       }
       function recordVolAnimPointerdownScene() {
         try {
@@ -2041,59 +1633,6 @@
         } catch (ePd) { /* ignore */ }
       }
       gd.addEventListener("pointerdown", recordVolAnimPointerdownScene, true);
-      gd.on("plotly_doubleclick", function(ev) {
-        // Plotly's own scatter3d double-click can clobber the scene camera + annotation text.
-        // We restore the camera from the pointerdown snapshot; for cases where our
-        // click-timer double-click detection doesn't fire (e.g. some points),
-        // we optionally attempt the toggle here too.
-        var s = mergeSnapsPreferPointerdown(
-          volAnimPointerdownSnap,
-          typeof P3S.getPinnedSnap === "function" ? P3S.getPinnedSnap(gd) : null
-        );
-        var pt = ev && ev.points && ev.points.length ? ev.points[0] : null;
-        var shouldTryToggle = !!pt;
-        var v = NaN;
-        var fromPointNumber = pt ? pt.pointNumber : null;
-        if (shouldTryToggle) {
-          try {
-            v = volFromPoint(gd, pt);
-          } catch (eCd) {
-            v = NaN;
-          }
-          shouldTryToggle = !isNaN(v);
-        }
-
-        function maybeToggleAfterRestore() {
-          if (!shouldTryToggle) return;
-          if (volSelectionBlockedForAdd(v)) {
-            showAnimBusySelectionMsg();
-            return;
-          }
-          ignorePlotlyClickUntilMs = Date.now() + 900;
-          beginVolAnimSelectionOverlay();
-          toggleVol(v, fromPointNumber);
-        }
-
-        // If we don't have a snapshot yet, we can still try toggling.
-        if (!s) {
-          if (shouldTryToggle) requestAnimationFrame(maybeToggleAfterRestore);
-          return;
-        }
-
-        var restoreFn = typeof P3S.restoreCameraOnly === "function"
-          ? P3S.restoreCameraOnly
-          : P3S.restore;
-        restoreFn(gd, s);
-        requestAnimationFrame(function() {
-          restoreFn(gd, s);
-          setTimeout(function() {
-            restoreFn(gd, s);
-            maybeToggleAfterRestore();
-            volAnimPointerdownSnap = null;
-            volAnimPointerdownAt = 0;
-          }, 0);
-        });
-      });
       gd.on("plotly_click", function(ev) {
         if (!layoutHasVolAnim(gd)) return;
         if (!ev || !ev.points || !ev.points.length) return;
@@ -2101,18 +1640,7 @@
         var v = volFromPoint(gd, ev.points[0]);
         if (isNaN(v)) return;
         if (clickTimer !== null && clickLastVol === v) {
-          clearTimeout(clickTimer);
-          clickTimer = null;
-          clickLastVol = null;
-          if (volSelectionBlockedForAdd(v)) {
-            showAnimBusySelectionMsg();
-            return;
-          }
-          ignorePlotlyClickUntilMs = Date.now() + 900;
-          beginVolAnimSelectionOverlay();
-          requestAnimationFrame(function() {
-            toggleVol(v, ev.points[0].pointNumber);
-          });
+          toggleVolOnDoubleClick(v, ev.points[0].pointNumber);
           return;
         }
         clickLastVol = v;
@@ -2122,6 +1650,40 @@
           clickLastVol = null;
         }, 320);
       });
+      // The scene sees a click only if it draws a frame while the button is down: on
+      // a slow renderer (SwiftShader) a quick double click can give it one click or
+      // none. The browser's own double click does not depend on frames; the point is
+      // the one under the pointer, whose label the scene shows.
+      gd.on("plotly_hover", function(ev) {
+        hoveredPoint = ev && ev.points && ev.points.length ? ev.points[0] : null;
+      });
+      gd.on("plotly_unhover", function() {
+        hoveredPoint = null;
+      });
+      gd.addEventListener("dblclick", function() {
+        if (!layoutHasVolAnim(gd) || !hoveredPoint) return;
+        if (Date.now() < ignorePlotlyClickUntilMs) return;
+        var v = volFromPoint(gd, hoveredPoint);
+        if (isNaN(v)) return;
+        toggleVolOnDoubleClick(v, hoveredPoint.pointNumber);
+      });
+    }
+
+    /** A double click on a point, seen by either the scene or the browser (the first
+     * of the two acts; clicks are then ignored for most of a second). */
+    function toggleVolOnDoubleClick(v, pointNumber) {
+      if (clickTimer) clearTimeout(clickTimer);
+      clickTimer = null;
+      clickLastVol = null;
+      if (volSelectionBlockedForAdd(v)) {
+        showAnimBusySelectionMsg();
+        return;
+      }
+      ignorePlotlyClickUntilMs = Date.now() + 900;
+      beginVolAnimSelectionOverlay();
+      CryoPagePending.frame(function() {
+        toggleVol(v, pointNumber);
+      }, "double click");
     }
 
     function loadMeta(cb) {
@@ -2129,7 +1691,7 @@
         .then(function(r) { return r.json(); })
         .then(function(j) {
           if (!j.ok) {
-            setAnimateStatus(j.error || "Meta failed", true);
+            setAnimateStatus(j.error || "Meta failed", false, true);
             if (randomSelBtn) {
               randomSelBtn.disabled = true;
               randomSelBtn.textContent = "Choose volumes at random";
@@ -2142,7 +1704,7 @@
           if (cb) cb();
         })
         .catch(function(e) {
-          setAnimateStatus(String(e), true);
+          setAnimateStatus(String(e), false, true);
           if (randomSelBtn) {
             randomSelBtn.disabled = true;
             randomSelBtn.textContent = "Choose volumes at random";
@@ -2171,14 +1733,14 @@
     });
     if (viewMatrixInputEl) {
       viewMatrixInputEl.addEventListener("focus", function() {
-        viewMatrixFieldFocused = true;
+        viewGif.viewMatrixFieldFocused = true;
       });
       viewMatrixInputEl.addEventListener("blur", function() {
-        viewMatrixFieldFocused = false;
+        viewGif.viewMatrixFieldFocused = false;
         syncViewMatrixField();
       });
       viewMatrixInputEl.addEventListener("input", function() {
-        viewMatrixInputDirty = true;
+        viewGif.viewMatrixInputDirty = true;
       });
     }
     if (viewMatrixApplyBtn) {
@@ -2200,7 +1762,7 @@
 
     if (randomSelBtn) {
       randomSelBtn.addEventListener("click", function() {
-        if (landscapeAnimInFlight) {
+        if (viewGif.landscapeAnimInFlight) {
           showAnimBusySelectionMsg();
           return;
         }
@@ -2210,15 +1772,15 @@
           return;
         }
         if (debounceGifTimer) {
-          clearTimeout(debounceGifTimer);
+          debounceGifTimer.cancel();
           debounceGifTimer = null;
         }
         gifReqGen++;
-        landscapeAnimInFlight = false;
+        viewGif.landscapeAnimInFlight = false;
         safeSetPreviewAnimLoading(false);
         clearPreviewGrid();
-        lastAnimToken = null;
-        lastBatchMode = null;
+        viewGif.lastAnimToken = null;
+        viewGif.lastBatchMode = null;
         setAnimateStatus("", false, false);
         syncPreviewRegion();
         syncSaveGifButton();
@@ -2239,7 +1801,7 @@
 
     if (saveGifBtn) {
       saveGifBtn.addEventListener("click", function() {
-        if (!lastAnimToken) {
+        if (!viewGif.lastAnimToken) {
           setAnimateStatus("Select volumes and wait for previews to finish rendering.", false, true);
           return;
         }
@@ -2249,7 +1811,7 @@
         );
         if (custom === null) return;
         setAnimateStatus("Saving…", true, false);
-        var body = { token: lastAnimToken };
+        var body = { token: viewGif.lastAnimToken };
         if (custom && custom.trim()) body.out_dir = custom.trim();
         postJson("/api/landscape_volpca/save_animations", body)
           .then(function(j) {

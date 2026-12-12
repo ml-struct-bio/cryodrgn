@@ -25,3 +25,12 @@ repos:
     rev: v0.3.1
     hooks:
     -   id: absolufy-imports
+
+-   repo: https://github.com/pre-commit/mirrors-eslint
+    rev: v9.14.0
+    hooks:
+    -   id: eslint
+        language_version: '22.14.0'
+        files: ^cryodrgn/dashboard/static/js/(?!.*\.bundle\.js$).+\.js$
+        args: [--config, eslint.config.mjs]
+        additional_dependencies: [eslint@9.14.0]

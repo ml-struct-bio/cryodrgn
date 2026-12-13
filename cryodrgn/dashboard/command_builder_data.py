@@ -18,6 +18,8 @@ import copy
 import os
 from typing import Any
 
+from markupsafe import Markup
+
 from cryodrgn.dashboard.command_builder_cli_help import (
     attach_help_to_groups,
     load_cli_defaults_maps,
@@ -31,6 +33,8 @@ from cryodrgn.dashboard.command_builder_cli_help import (
 #   flag_false — append cli[0] when unchecked (default-on feature disabled)
 #   no_amp — checked = omit (use AMP); unchecked = --no-amp
 #   norm2 — two text fields id + "_a" and id + "_b" (values after the flag)
+# A field whose command reads it only in tilt mode has ``enabled_by`` (see
+# ``_TILT_MODE_FIELDS``): until that mode is on the page disables it and leaves it out.
 
 Arg = dict[str, Any]
 
@@ -1077,6 +1081,91 @@ _attach_help("analyze", ANALYZE_GROUPS)
 _attach_help("analyze_landscape", ANALYZE_LANDSCAPE_GROUPS)
 _attach_help("analyze_landscape_full", ANALYZE_LANDSCAPE_FULL_GROUPS)
 attach_group_descriptions(COMMAND_BUILDER_SCHEMA)
+
+#: The fields each command reads only in tilt mode (its code ignores them, or refuses
+#: them, otherwise), by what turns that mode on: the field of the switch and, for a
+#: choice, the value that does; a box does when ticked and a text field when filled in.
+#: The old commands' tilt pairs come with ``--tilt``, which abinit_het_old takes only
+#: with ``--encode-mode tilt``. ``abinit --tilt-ind`` is not here: a tilt-series star
+#: file takes it in either mode.
+_TILT_MODE_FIELDS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("ab_subtomogram_averaging", ""): (
+        "ab_ntilts",
+        "ab_dose_per_tilt",
+        "ab_angle_per_tilt",
+        "ab_tilt_scheme",
+        "ab_ntilts_pose_search",
+        "ab_tilt_axis_angle",
+        "ab_dose_exposure_correction",
+        "ab_dose_exposure_pose_search",
+    ),
+    ("vae_encode_mode", "tilt"): (
+        "vae_ntilts",
+        "vae_random_tilts",
+        "vae_t_emb_dim",
+        "vae_tlayers",
+        "vae_tdim",
+        "vae_dose_per_tilt",
+        "vae_angle_per_tilt",
+        "vae_tilt_scheme",
+    ),
+    ("bpv_tilt", ""): (
+        "bpv_ntilts",
+        "bpv_force_ntilts",
+        "bpv_dose_per_tilt",
+        "bpv_angle_per_tilt",
+        "bpv_tilt_scheme",
+    ),
+    ("ahet_encode_mode", "tilt"): ("ahet_tilt",),
+    ("ahet_tilt", ""): ("ahet_enc_only", "ahet_tilt_deg"),
+    ("ahom_tilt", ""): ("ahom_tilt_deg",),
+}
+
+
+def attach_tilt_modes(schema: Schema) -> None:
+    """Give each field of ``_TILT_MODE_FIELDS`` its ``enabled_by``: ``{"id": ...}`` and,
+    for a choice, ``"value"``; and each group holding such fields a ``mode_note`` that
+    says what they need, naming the group of a switch kept elsewhere (HTML, its
+    options set as code)."""
+    mode_of = {
+        field_id: mode
+        for mode, field_ids in _TILT_MODE_FIELDS.items()
+        for field_id in field_ids
+    }
+    code = Markup("<code>{}</code>").format  # options are set as code on the page
+    for groups in schema.values():
+        group_of = {a["id"]: g for g in groups for a in g["args"]}
+        arg_of = {a["id"]: a for g in groups for a in g["args"]}
+        for g in groups:
+            waiting: dict[tuple[str, str], list[str]] = {}
+            for a in g["args"]:
+                if a["id"] in mode_of:
+                    switch, value = mode_of[a["id"]]
+                    a["enabled_by"] = {
+                        "id": switch,
+                        **({"value": value} if value else {}),
+                    }
+                    waiting.setdefault((switch, value), []).append(a["cli"][0])
+            notes = []
+            for (switch, value), options in waiting.items():
+                needs = code(f"{arg_of[switch]['cli'][0]} {value}".strip())
+                elsewhere = group_of[switch] is not g
+                if elsewhere:
+                    needs += f" ({group_of[switch]['title']})"
+                if len(options) == 1:
+                    notes.append(Markup("{} needs {}.").format(code(options[0]), needs))
+                elif len(options) == len(g["args"]) - (not elsewhere):
+                    which = "These" if elsewhere else "The other"
+                    notes.append(Markup("{} options need {}.").format(which, needs))
+                else:
+                    listed = Markup(", ").join(map(code, options[:-1]))
+                    listed += Markup(" and ") + code(options[-1])
+                    notes.append(Markup("{} need {}.").format(listed, needs))
+            if notes:
+                g["mode_note"] = Markup(" ").join(notes)
+
+
+attach_tilt_modes(COMMAND_BUILDER_SCHEMA)
 
 
 def _required_field_titles(

@@ -452,7 +452,9 @@
         {% endif %}
       </div>
     {% endmacro %}
-    {% macro render_github_panel_groups(cmd_key) %}
+    {#- ``tilt_region``: the command shows "Tilt series parameters" above the cards, with
+       ``render_github_tilt_region``; otherwise that group is a card like any other. #}
+    {% macro render_github_panel_groups(cmd_key, tilt_region=false) %}
       <section class="cmd-builder-advanced-region"
                aria-labelledby="{{ cmd_key }}-advanced-title">
         <h3 class="cmd-builder-advanced-region-title" id="{{ cmd_key }}-advanced-title">
@@ -462,9 +464,10 @@
         <div class="cmd-builder-group-cards">
           {% for group in command_builder_schema[cmd_key] %}
             {% set _primary_titles = ['Dataset loading', 'Training parameters',
-              'Backprojection parameters', 'Tilt series parameters', 'Run options',
+              'Backprojection parameters', 'Run options',
               'Volumes to generate', 'Extra arguments for volume generation',
-              'Volume generation arguments'] %}
+              'Volume generation arguments']
+              + (['Tilt series parameters'] if tilt_region else []) %}
             {% if group.title not in _primary_titles %}
               {{ render_schema_group(group, cmd_key) }}
             {% endif %}
@@ -482,7 +485,7 @@
       <section class="cmd-builder-tilt-region" aria-labelledby="{{ cmd_key }}-tilt-region-title">
         <h3 class="cmd-builder-tilt-region-title" id="{{ cmd_key }}-tilt-region-title">{{ tilt.title }}</h3>
         {% if tilt.description %}
-        <p class="cmd-builder-tilt-region-desc">{{ tilt.description }}</p>
+        <p class="cmd-builder-tilt-region-desc">{{ tilt.description }}{{ mode_note(tilt) }}</p>
         {% endif %}
         <div class="cmd-builder-tilt-region-body">
           {% set check_ws = ['flag_true', 'flag_false', 'no_amp'] %}
@@ -496,6 +499,10 @@
       </section>
       {% endif %}
     {% endmacro %}
+    {#- What turns on the tilt mode some fields of ``group`` wait for (``mode_note``). #}
+    {%- macro mode_note(group) -%}
+      {%- if group.mode_note %} <span class="cmd-mode-note">{{ group.mode_note }}</span>{% endif -%}
+    {%- endmacro %}
     {% macro render_schema_group(group, cmd_key=none) %}
       {% if command_builder_page_mode %}
         <div class="cmd-group-card">
@@ -504,7 +511,7 @@
                   aria-label="Back to advanced parameters overview">×</button>
           <button type="button" class="cmd-group-card-trigger cmd-group-card-summary" aria-expanded="false">
             <span class="cmd-group-card-title">{{ group.title }}</span>
-            <span class="cmd-group-card-desc">{{ group.description }}</span>
+            <span class="cmd-group-card-desc">{{ group.description }}{{ mode_note(group) }}</span>
           </button>
           <div class="cmd-group-card-body" hidden>
             {% for a in group.args %}
@@ -514,7 +521,7 @@
         </div>
       {% else %}
         <fieldset>
-          <legend>{{ group.title }}</legend>
+          <legend>{{ group.title }}</legend>{% if group.mode_note %}<p class="cmd-mode-note">{{ group.mode_note }}</p>{% endif %}
           {% for a in group.args %}{{ render_cmd_arg(a) }}{% endfor %}
         </fieldset>
       {% endif %}
@@ -713,7 +720,6 @@
                 </div>
               {% endcall %}
               {{ render_github_primary_pair('train_vae', 'vae_datadir') }}
-              {{ render_github_tilt_region('train_vae') }}
               {{ render_github_panel_groups('train_vae') }}
             </div>
             {% else %}
@@ -1024,7 +1030,7 @@
               {% endcall %}
               {{ render_github_primary_pair('backproject_voxel', 'bpv_datadir') }}
               {{ render_github_tilt_region('backproject_voxel') }}
-              {{ render_github_panel_groups('backproject_voxel') }}
+              {{ render_github_panel_groups('backproject_voxel', tilt_region=true) }}
             </div>
             {% else %}
             <div class="cmd-builder-top-row">

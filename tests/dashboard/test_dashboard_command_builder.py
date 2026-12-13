@@ -210,6 +210,43 @@ def static_files(folder: Path):
 # Journeys
 # ---------------------------------------------------------------------------
 
+#: What turns a command's tilt mode on, in order: options of its form and what each is
+#: given (``True`` ticks a box). abinit_het_old's tilt pairs need both of its switches.
+TILT_MODE = {
+    "abinit": [("--subtomogram-averaging", True)],
+    "abinit_het_old": [("--encode-mode", "tilt"), ("--tilt", "tilt pairs.mrcs")],
+    "abinit_homo_old": [("--tilt", "tilt pairs.mrcs")],
+    "train_vae": [("--encode-mode", "tilt")],
+    "backproject_voxel": [("--tilt", True)],
+}
+#: The options a command reads only in that mode: until it is on they are disabled and
+#: left off the command line.
+WAIT_FOR_TILT_MODE = {
+    "abinit": [
+        "--ntilts",
+        "-d",
+        "-a",
+        "--tilt-scheme",
+        "--ntilts-pose-search",
+        "--tilt-axis-angle",
+        "--no-dose-exposure-correction",
+        "--no-dose-exposure-pose-search",
+    ],
+    "abinit_het_old": ["--enc-only", "--tilt", "--tilt-deg"],
+    "abinit_homo_old": ["--tilt-deg"],
+    "train_vae": [
+        "--ntilts",
+        "--random-tilts",
+        "--t-emb-dim",
+        "--tlayers",
+        "--tdim",
+        "-d",
+        "-a",
+        "--tilt-scheme",
+    ],
+    "backproject_voxel": ["--ntilts", "--force-ntilts", "-d", "-a", "--tilt-scheme"],
+}
+
 
 class _FormsOfEveryCommand:
     """What holds for the form of every command, however the builder is served.
@@ -236,6 +273,20 @@ class _FormsOfEveryCommand:
     def fields_to_fill(self, builder, fields: list[dict]):
         """The fields a journey types into, each made reachable first."""
         return fields
+
+    def reach(self, builder, field: dict) -> None:
+        """Make a field of the chosen command reachable: a dashboard shows them all."""
+
+    def turn_tilt_mode_on(self, builder, command: str, fields: list[dict]) -> dict:
+        """Give the switches of ``TILT_MODE`` their values: what the parser reads of
+        each, by its ``dest``."""
+        by_option = {field["option"]: field for field in fields}
+        read = {}
+        for option, value in TILT_MODE.get(command, []):
+            self.reach(builder, by_option[option])
+            builder.set(by_option[option], value)
+            read[argument_of(command, by_option[option]).dest] = value
+        return read
 
     def test_the_menu_holds_every_command_and_shows_one_form_at_a_time(self, forms):
         assert sorted(forms) == sorted(COMMANDS)
@@ -292,10 +343,14 @@ class _FormsOfEveryCommand:
 
     @pytest.mark.parametrize("command", COMMANDS)
     def test_the_real_parser_reads_back_what_is_typed(self, builder, forms, command):
+        """Its tilt mode turned on first, so that no field waits for it."""
         builder.choose_command(command)
-        typed: dict[str, list] = {}
+        switched = self.turn_tilt_mode_on(builder, command, forms[command]["fields"])
+        typed: dict[str, list] = {dest: [value] for dest, value in switched.items()}
         fields = self.fields_to_fill(builder, forms[command]["fields"])
         for n, field in enumerate(fields):
+            if field["option"] in dict(TILT_MODE.get(command, [])):
+                continue
             argument = argument_of(command, field)
             value = a_value_for(field, argument, n)
             if value:
@@ -311,6 +366,57 @@ class _FormsOfEveryCommand:
             line for line in text.splitlines()[:-1] if line.split()[-2].startswith("-")
         ]
         assert broken_after_an_option == []
+
+    def test_no_form_opens_in_tilt_mode(self, forms):
+        """The options a command reads only in tilt mode are disabled as its form first
+        appears, and nothing else is."""
+        assert {
+            command: sorted(
+                f["option"] for f in forms[command]["fields"] if f["disabled"]
+            )
+            for command in COMMANDS
+        } == {
+            command: sorted(WAIT_FOR_TILT_MODE.get(command, [])) for command in COMMANDS
+        }
+
+    @pytest.mark.parametrize("command", sorted(TILT_MODE))
+    def test_the_tilt_mode_lets_its_options_into_the_command(
+        self, builder, forms, command
+    ):
+        """With the mode on, what is typed into its options is on the command line.
+        Turned off at its first switch, the options are disabled and leave the line;
+        turned on again, they are back as they were typed."""
+        builder.open().choose_command(command)
+        for n, field in enumerate(forms[command]["fields"]):
+            if field["group"] == "Required" and field["value"] == "":  # no run here
+                builder.set(
+                    field, a_value_for(field, argument_of(command, field), n)[0]
+                )
+        fields = {field["option"]: field for field in forms[command]["fields"]}
+        typed = self.turn_tilt_mode_on(builder, command, forms[command]["fields"])
+        switches = dict(TILT_MODE[command])
+        waiting = [o for o in WAIT_FOR_TILT_MODE[command] if o not in switches]
+        for n, option in enumerate(waiting):
+            argument = argument_of(command, fields[option])
+            value = a_value_for(fields[option], argument, n)
+            self.reach(builder, fields[option])
+            builder.set(fields[option], value[0])
+            typed[argument.dest] = value[1]
+        on = builder.argv()
+        switch, value = TILT_MODE[command][0]
+        self.reach(builder, fields[switch])
+        builder.set(fields[switch], fields[switch]["value"])  # as the form opened
+        off, still = builder.argv(), builder.fields()
+        builder.set(fields[switch], value)
+        parser = real_parser(command)
+        assert {dest: read_by_the_parser(on)[dest] for dest in typed} == typed
+        assert {dest: read_by_the_parser(off)[dest] for dest in typed} == {
+            dest: parser.get_default(dest) for dest in typed
+        }
+        assert sorted(f["option"] for f in still if f["disabled"]) == sorted(
+            WAIT_FOR_TILT_MODE[command]
+        )
+        assert builder.argv() == on
 
 
 class TestBuilderInTheDashboard(_FormsOfEveryCommand):
@@ -488,6 +594,11 @@ class TestPublishedBuilder(_FormsOfEveryCommand):
             builder.open_card(title)
             yield from (f for f in inside if f["option"] == inside[0]["option"])
 
+    def reach(self, builder, field):
+        """A field of a card: its card opened."""
+        if not field["shown"]:
+            builder.open_card(field["group"])
+
     def test_it_opens_on_abinit_with_every_file_from_under_its_project_path(
         self, site, asked, opened
     ):
@@ -579,6 +690,24 @@ class TestPublishedBuilder(_FormsOfEveryCommand):
         builder.open_card("Optimizers")
         builder.open_card("Masking")
         assert builder.state()["cards"][1:] == [t for t in order if t != "Masking"]
+
+    def test_the_tilt_series_options_are_a_card_as_in_abinit(self, forms):
+        """``train_vae`` keeps them in a card of the advanced parameters, as ``abinit``
+        does; ``backproject_voxel``, which has no cards, shows them with its form."""
+        ntilts = {
+            command: next(
+                f for f in forms[command]["fields"] if f["option"] == "--ntilts"
+            )
+            for command in ("abinit", "train_vae", "backproject_voxel")
+        }
+        assert {
+            command: (field["group"], field["group"] in forms[command]["cards"])
+            for command, field in ntilts.items()
+        } == {
+            "abinit": ("Subtomogram averaging", True),
+            "train_vae": ("Tilt series parameters", True),
+            "backproject_voxel": ("Tilt series parameters", False),
+        }
 
     def test_a_short_window_scrolls_to_every_option(self, builder):
         """In a window 650 px tall (a laptop screen 768 px tall, less the browser's bars)

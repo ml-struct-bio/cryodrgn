@@ -273,6 +273,28 @@
   .cmd-builder-dataset-flags + .cryo-select-line {
     margin-top: 0.45rem;
   }
+  /* A field waiting for its command's tilt mode (``enabled_by`` in the schema) is
+     disabled; it and its labels are dimmed until the mode is on. */
+  .cmd-form .cmd-arg-waiting {
+    opacity: 0.45;
+  }
+  .cmd-form input:disabled {
+    cursor: not-allowed;
+  }
+  /* What turns that mode on, said in the group of the fields (``mode_note``) */
+  .cmd-mode-note {
+    font-style: italic;
+  }
+  .cmd-mode-note code {
+    font-style: normal;
+    white-space: nowrap;
+    margin: 0 0.15em;
+  }
+  .cmd-form fieldset > .cmd-mode-note {
+    margin: 0.1rem 0 0.35rem;
+    font-size: 0.8rem;
+    color: var(--muted, #5c6b7a);
+  }
   .cmd-panel { display: none; }
   .cmd-panel.cmd-panel--active { display: block; }
   .cmd-output.card {

@@ -51,7 +51,8 @@ _FIELDS_JS = r"""() => {
       unit: text(row && row.querySelector('.cmd-arg-unit')),
       help: el.title || '',
       group: text(title),
-      shown: shown(el)
+      shown: shown(el),
+      disabled: el.disabled
     };
     if (radio) {
       var all = Array.from(panel.querySelectorAll('input[name="' + el.name + '"]'));
@@ -373,8 +374,11 @@ class CommandBuilderPage(DashboardPage):
         return {"said": said, "clipboard": clipboard}
 
     def open_card(self, title: str) -> None:
-        """Open a group of the static site's advanced parameters by its title."""
-        self._card(title).locator(".cmd-group-card-trigger").click()
+        """Open a group of the static site's advanced parameters by its title; an open
+        card stays open."""
+        card = self._card(title)
+        if "cmd-group-card--open" not in (card.get_attribute("class") or "").split():
+            card.locator(".cmd-group-card-trigger").click()
 
     def close_card(self, how: str = "×") -> None:
         """Close the open card with its ``×``, or by pressing its title again."""

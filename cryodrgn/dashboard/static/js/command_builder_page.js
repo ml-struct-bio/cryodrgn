@@ -44,6 +44,75 @@
     return a.cli && a.cli.length ? a.cli[0] : "";
   }
 
+  // A field its command reads only in tilt mode waits for that mode: its entry's
+  // ``enabled_by`` names the switch (a box, on when ticked; a text field, when filled in;
+  // a choice, at ``value``). Until the switch is on, and on itself, the field is disabled
+  // and left out of the command; what it holds is kept for when it is back.
+  var ARG_BY_ID = {};
+  var WAITING_ARGS = [];
+  Object.keys(CMD_SCHEMA).forEach(function(cmdKey) {
+    CMD_SCHEMA[cmdKey].forEach(function(g) {
+      g.args.forEach(function(a) {
+        ARG_BY_ID[a.id] = a;
+        if (a.enabled_by) WAITING_ARGS.push(a);
+      });
+    });
+  });
+
+  function argIsOn(a) {
+    var gate = a.enabled_by;
+    if (!gate) return true;
+    var sw = ARG_BY_ID[gate.id];
+    if (!sw || !argIsOn(sw)) return false;
+    if (sw.w === "select") {
+      var picked = document.querySelector('input[name="' + sw.id + '"]:checked');
+      return !!picked && picked.value === gate.value;
+    }
+    if (sw.w === "flag_true") {
+      var box = document.getElementById(sw.id);
+      return !!box && box.checked;
+    }
+    return val(sw.id) !== "";
+  }
+
+  function argControls(a) {
+    if (a.w === "select") {
+      return Array.prototype.slice.call(
+        document.querySelectorAll('input[name="' + a.id + '"]'));
+    }
+    var ids = a.w === "norm2" ? [a.id + "_a", a.id + "_b"] : [a.id];
+    return ids.map(function(id) { return document.getElementById(id); }).filter(Boolean);
+  }
+
+  // What a user reads of a field: its labels, and its box with the unit beside it.
+  function argParts(a) {
+    var parts = [];
+    argControls(a).forEach(function(el) {
+      if (el.type === "checkbox" || el.type === "radio") {
+        parts.push(el.closest("label"));
+      } else {
+        parts.push(document.querySelector('label[for="' + el.id + '"]'));
+        parts.push(el.closest(".cmd-arg-value-row, .cmd-arg-norm2-inputs") || el);
+      }
+    });
+    if (a.w === "select") {
+      var first = document.querySelector('input[name="' + a.id + '"]');
+      var choices = first && first.closest(".choice-options");
+      parts.push(choices && choices.previousElementSibling);
+    }
+    return parts.filter(Boolean);
+  }
+
+  function syncWaitingArgs() {
+    WAITING_ARGS.forEach(function(a) {
+      var waiting = !argIsOn(a);
+      argControls(a).forEach(function(el) { el.disabled = waiting; });
+      argParts(a).forEach(function(el) {
+        el.classList.toggle("cmd-arg-waiting", waiting);
+      });
+    });
+  }
+
   function collectSchemaSegments(cmdKey, segments) {
     var groups = CMD_SCHEMA[cmdKey];
     if (!groups) return;
@@ -53,6 +122,7 @@
       for (var ai = 0; ai < g.args.length; ai++) {
         var a = g.args[ai];
         var w = a.w;
+        if (!argIsOn(a)) continue;
         if (w === "no_amp") {
           var ampEl = document.getElementById(a.id);
           if (ampEl && !ampEl.checked) pushSeg(segments, groupTitle, "--no-amp");
@@ -627,6 +697,7 @@
   }
 
   function refresh() {
+    syncWaitingArgs();
     updateCommandDisplay();
     if (pageMode) scheduleFitPrimaryRegionFields();
   }

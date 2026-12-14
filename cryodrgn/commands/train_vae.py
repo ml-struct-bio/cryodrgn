@@ -204,7 +204,10 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         help="Tilt scheme, the order in which the tilts of each series were "
         "collected: `hagen` is the dose-symmetric scheme 0, +a, -a, -2a, +2a, "
         "+3a, ... and `paired` is 0, +a, +2a, -a, -2a, +3a, +4a, ..., where a is "
-        "--angle-per-tilt (default: %(default)s)",
+        "--angle-per-tilt. Under either, the tilts of each particle are ranked in "
+        "the order of collection: by _rlnMicrographPreExposure, lowest first, "
+        "then by _rlnCtfBfactor and _rlnCtfScalefactor, largest first, then by "
+        "their order in the star file. (default: %(default)s)",
     )
 
     group = parser.add_argument_group("Training parameters")
@@ -601,6 +604,7 @@ def save_config(args, dataset, lattice, model, out_config):
     )
     if args.encode_mode == "tilt":
         dataset_args["ntilts"] = args.ntilts
+        dataset_args["tilt_scheme"] = args.tilt_scheme
 
     lattice_args = dict(D=lattice.D, extent=lattice.extent, ignore_DC=lattice.ignore_DC)
     model_args = dict(

@@ -330,7 +330,7 @@ def main(args: argparse.Namespace) -> None:
     counts_half2 = torch.zeros((D, D, D), device=device)
 
     # Determine which images to backproject if only using the first N images from the
-    # stack or the best N tilts per particle according to CTF scalefactor
+    # stack or the N lowest-ranked tilts of each particle (TiltSeriesData.rank_tilts)
     img_iterator = range(data.N)
     if args.tilt:
         use_tilts = set(range(args.ntilts))
@@ -345,7 +345,14 @@ def main(args: argparse.Namespace) -> None:
 
     # Figure out how often we are going to report progress w.r.t. images processed
     Nimg = len(img_iterator)
-    Npart = 0 if args.tilt else Nimg
+    if args.tilt:
+        # count each particle once, not once for every batch holding its tilts
+        particle_of = np.empty(data.N, dtype=int)
+        for i, tilts in enumerate(data.particles):
+            particle_of[tilts] = i
+        Npart = len(np.unique(particle_of[img_iterator]))
+    else:
+        Npart = Nimg
     if args.log_interval == "auto":
         log_interval = max(round((Nimg // 100), -2), 100)
     elif args.log_interval.isnumeric():
@@ -364,8 +371,6 @@ def main(args: argparse.Namespace) -> None:
         img_iterator = img_iterator[args.batch_size :]
         B = len(img_idxs)
         img_count += B
-        if args.tilt:
-            Npart += len(set([data.get_tilt_particle(img_idx) for img_idx in img_idxs]))
 
         if (img_count % log_interval) < B:
             logger.info(f"fimage {img_count:,d} — {(img_count / Nimg * 100):.1f}% done")

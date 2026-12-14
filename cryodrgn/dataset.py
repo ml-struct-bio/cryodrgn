@@ -34,6 +34,17 @@ logger = logging.getLogger(__name__)
 #: builder reads defaults from their source and takes literals only.
 TILT_SCHEMES = ("hagen", "paired")
 
+#: Columns of a tilt-series star file that rank the tilts of each particle
+#: (``TiltSeriesData.rank_tilts``), in order of precedence, each with the sign
+#: that puts the first exposure first: the pre-exposure, lowest first; the
+#: B-factor, largest first (Warp and M write -4 times the dose); the CTF scale
+#: factor, largest first (the cosine of the tilt angle, unless refined).
+TILT_RANK_COLUMNS = (
+    ("_rlnMicrographPreExposure", 1),
+    ("_rlnCtfBfactor", -1),
+    ("_rlnCtfScalefactor", -1),
+)
+
 
 def _ht2_center_numpy(img: np.ndarray) -> np.ndarray:
     """Centered Hartley transform used for drgnai's scale factor.
@@ -247,20 +258,36 @@ class TiltSeriesData(ImageDataset):
         self.ctfscalefactor = np.asarray(
             star_df["_rlnCtfScalefactor"], dtype=np.float32
         )
-        rank_proxy, rank_column = self._tilt_rank_proxy(star_df)
-        self.tilt_numbers = np.zeros(self.N)
-        for i, ind in enumerate(self.particles):
-            # Rank 0 is the first image of the series (lowest dose, when known).
-            # The kept stack is that order, not the order of rows in the star file.
-            sort_idxs = rank_proxy[ind].argsort()
-            ranks = np.empty(len(ind), dtype=int)
-            ranks[sort_idxs[::-1]] = np.arange(len(ind))
-            self.tilt_numbers[ind] = ranks
-            self.particles[i] = ind[np.argsort(ranks)]
-
-        self.tilt_numbers = torch.tensor(self.tilt_numbers).to(self.device)
+        # Rank 0 is the first exposure of the series, as far as the star file
+        # tells, whatever the tilt scheme: a scheme only gives the angle of each
+        # rank. Each particle's images stay in the order of the star file;
+        # `ntilts` keeps the lowest-ranked of them, lowest first
+        # (`lowest_dose_tilts`).
+        self.tilt_ranks, rank_columns = self.rank_tilts(star_df, self.particles)
+        self.tilt_numbers = torch.tensor(self.tilt_ranks.astype(np.float64)).to(
+            self.device
+        )
+        ranked_by = ", then ".join(
+            [
+                f"{column} ({'lowest' if sign > 0 else 'largest'} first)"
+                for column, sign in TILT_RANK_COLUMNS
+                if column in rank_columns
+            ]
+            + ["their order in the star file"]
+        )
         logger.info(f"Loaded {self.N} tilts for {self.Np} particles")
-        logger.info(f"Tilt order within each particle follows {rank_column}")
+        logger.info(f"Tilts of each particle are ranked by {ranked_by}")
+        dose_columns = {"_rlnMicrographPreExposure", "_rlnCtfBfactor"}
+        if not dose_columns & set(rank_columns):
+            logger.warning(
+                f"The tilt scheme `{tilt_scheme}` needs the order in which the tilts "
+                "were collected, but neither _rlnMicrographPreExposure nor "
+                "_rlnCtfBfactor tells the tilts of a particle apart in this star "
+                f"file. They are ranked by {ranked_by} instead, so tilts of the same "
+                "size and opposite sign may get each other's angle: add each "
+                "image's accumulated dose to the star file as "
+                "_rlnMicrographPreExposure."
+            )
         counts = Counter(group_name)
         unique_counts = set(counts.values())
         logger.info(f"{unique_counts} tilts per particle")
@@ -274,16 +301,16 @@ class TiltSeriesData(ImageDataset):
         self.stack_tilts = stack_tilts
         self.subtomogram_averaging = bool(stack_tilts)
 
-        # Geometric tilt of dose-rank i. It comes from the tilt scheme, not from
-        # the star file. The default, `hagen`, is the dose-symmetric scheme of
-        # Hagen, Wan, Briggs J. Struct. Biol. 2017: 0, +a, -a, -2a, +2a, +3a,
-        # -3a, ... cryoDRGN 4.3.1 and earlier took the sizes of its angles for
-        # dose weighting. In `paired`, positive steps come in pairs before the
-        # matching negative pair: 0, +a, +2a, -a, -2a, +3a, +4a, ... That is the
-        # schedule whose magnitudes match _rlnAngleTilt on the purified-yeast
-        # tilt series. With the wrong scheme, `abinit` assigns images to the
-        # wrong projection direction, and dose weighting takes the cosine of the
-        # wrong angle.
+        # Geometric tilt of the image of rank i, ranked as above. It comes from
+        # the tilt scheme, not from the star file. The default, `hagen`, is the
+        # dose-symmetric scheme of Hagen, Wan, Briggs J. Struct. Biol. 2017: 0,
+        # +a, -a, -2a, +2a, +3a, -3a, ... cryoDRGN 4.3.1 and earlier took the
+        # sizes of its angles for dose weighting. In `paired`, positive steps
+        # come in pairs before the matching negative pair: 0, +a, +2a, -a, -2a,
+        # +3a, +4a, ... That is the schedule whose magnitudes match
+        # _rlnAngleTilt on the purified-yeast tilt series. With the wrong
+        # scheme, `abinit` assigns images to the wrong projection direction, and
+        # dose weighting takes the cosine of the wrong angle.
         self.tilt_scheme = tilt_scheme
         self.tilt_angles = None
         self.tilt_rots = None
@@ -329,23 +356,40 @@ class TiltSeriesData(ImageDataset):
         ).as_matrix()
 
     @staticmethod
-    def _tilt_rank_proxy(star_df):
-        """Value whose descending order is dose order. Lowest dose gets rank 0."""
-        if "_rlnMicrographPreExposure" in star_df.columns:
-            # Negate so the smallest accumulated dose sorts last in argsort and
-            # therefore receives rank 0.
-            proxy = -np.asarray(star_df["_rlnMicrographPreExposure"], dtype=np.float32)
-            return proxy, "_rlnMicrographPreExposure (ascending dose)"
-        if "_rlnCtfBfactor" in star_df.columns:
-            proxy = np.asarray(star_df["_rlnCtfBfactor"], dtype=np.float32)
-            return proxy, "_rlnCtfBfactor"
-        if "_rlnCtfScalefactor" in star_df.columns:
-            proxy = np.asarray(star_df["_rlnCtfScalefactor"], dtype=np.float32)
-            return proxy, "_rlnCtfScalefactor"
-        raise ValueError(
-            "Cannot order tilts: the star file has none of "
-            "_rlnMicrographPreExposure, _rlnCtfBfactor, or _rlnCtfScalefactor."
-        )
+    def rank_tilts(
+        star_df, particles: list[np.ndarray]
+    ) -> tuple[np.ndarray, list[str]]:
+        """Rank of each image among the tilts of its particle, 0 for the first.
+
+        The tilts are put in the order in which they were collected, as far as
+        the star file tells: by ``_rlnMicrographPreExposure``, lowest first; the
+        tilts it leaves tied, or all of them when the star file lacks it, by
+        ``_rlnCtfBfactor``, largest first; then by ``_rlnCtfScalefactor``, largest
+        first; and last by their order in the star file. That is the order of
+        Ryan Feathers' cryodrgn-et versions (pre-exposure, else scale factor, ties
+        to the earlier row) with the B-factor between the two. A column that is
+        missing, or the same for all tilts of every particle, plays no part.
+
+        ``particles`` holds the rows of each particle in ``star_df``, by position.
+        Returns the rank of every row, and the columns that set them, in order of
+        precedence.
+        """
+        keys, columns = [], []
+        for column, sign in TILT_RANK_COLUMNS:
+            if column not in star_df.columns:
+                continue
+            values = sign * np.asarray(star_df[column], dtype=np.float64)
+            if any(np.ptp(values[ind]) > 0 for ind in particles):
+                keys.append(values)
+                columns.append(column)
+
+        ranks = np.empty(len(star_df), dtype=int)
+        for ind in particles:
+            # np.lexsort sorts by its last key first, so the rows, which settle
+            # the ties left by every column, come first
+            order = np.lexsort([ind] + [values[ind] for values in reversed(keys)])
+            ranks[ind[order]] = np.arange(len(ind))
+        return ranks, columns
 
     @classmethod
     def tilt_scheme_degrees(
@@ -397,6 +441,16 @@ class TiltSeriesData(ImageDataset):
     def __len__(self):
         return self.Np
 
+    def lowest_dose_tilts(self, tilt_index: np.ndarray) -> np.ndarray:
+        """Positions in ``tilt_index`` of its ``ntilts`` lowest-ranked tilts.
+
+        ``tilt_index`` holds the tilts of one particle. Its lowest-ranked tilts are
+        its lowest-dose ones as far as the rank key tells, and they come lowest
+        first: the tilt of rank ``j`` is the ``j``-th, which is the place that gets
+        the tilt scheme's angle ``j`` in subtomogram averaging.
+        """
+        return np.argsort(self.tilt_ranks[tilt_index], kind="stable")[: self.ntilts]
+
     def __getitem__(self, index) -> dict[str, torch.Tensor]:
         if isinstance(index, list):
             index = torch.Tensor(index).to(torch.long)
@@ -408,8 +462,8 @@ class TiltSeriesData(ImageDataset):
                     self.particles[ii], self.ntilts, replace=False
                 )
             else:
-                # take the first ntilts
-                tilt_index = self.particles[ii][0 : self.ntilts]
+                tilts = self.particles[ii]
+                tilt_index = tilts[self.lowest_dose_tilts(tilts)]
             tilt_indices.append(tilt_index)
 
         tilt_indices = np.concatenate(tilt_indices)
@@ -614,22 +668,20 @@ class TiltSeriesData(ImageDataset):
         cat_tilt_indices = np.concatenate(tilt_indices)
         images = self.src.images(cat_tilt_indices, require_contiguous=True)
 
-        tilt_masks = []
+        selected, start = [], 0
         for tilt_idx in tilt_indices:
-            tilt_mask = np.zeros(len(tilt_idx), dtype=bool)
             if self.random_tilts:
-                tilt_mask_idx = np.random.choice(
-                    len(tilt_idx), self.ntilts, replace=False
+                picked = np.sort(
+                    np.random.choice(len(tilt_idx), self.ntilts, replace=False)
                 )
-                tilt_mask[tilt_mask_idx] = True
             else:
-                i = (len(tilt_idx) - self.ntilts) // 2
-                tilt_mask[i : i + self.ntilts] = True
-            tilt_masks.append(tilt_mask)
+                picked = self.lowest_dose_tilts(tilt_idx)
+            selected.append(start + picked)
+            start += len(tilt_idx)
 
-        tilt_masks = np.concatenate(tilt_masks)
-        selected_images = images[tilt_masks]
-        selected_tilt_indices = cat_tilt_indices[tilt_masks]
+        selected = np.concatenate(selected)
+        selected_images = images[torch.as_tensor(selected)]
+        selected_tilt_indices = cat_tilt_indices[selected]
 
         return selected_images.numpy(), selected_tilt_indices
 

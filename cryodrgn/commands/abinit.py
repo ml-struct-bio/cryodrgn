@@ -572,13 +572,16 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         help="Tilt scheme, the order in which the tilts of each series were "
         "collected: `hagen` is the dose-symmetric scheme 0, +a, -a, -2a, +2a, "
         "+3a, ... and `paired` is 0, +a, +2a, -a, -2a, +3a, +4a, ..., where a is "
-        "--angle-per-tilt (default: %(default)s).",
+        "--angle-per-tilt. Under either, the tilts of each particle are ranked in "
+        "the order of collection: by _rlnMicrographPreExposure, lowest first, "
+        "then by _rlnCtfBfactor and _rlnCtfScalefactor, largest first, then by "
+        "their order in the star file. (default: %(default)s).",
     )
     group.add_argument(
         "--ntilts-pose-search",
         type=int,
         default=None,
-        help="Number of tilts used during pose search " "(default: --ntilts).",
+        help="Number of tilts used during pose search (default: --ntilts).",
     )
     group.add_argument(
         "--tilt-axis-angle",

@@ -216,8 +216,9 @@ def main(args):
             "an autodecoder reconstruction model!"
         )
 
+    # set for every encoder: the tilt branch below reads it too
+    args.use_real = enc_mode == "conv"  # Must be False
     if enc_mode != "tilt":
-        args.use_real = enc_mode == "conv"  # Must be False
         data = dataset.ImageDataset(
             mrcfile=args.particles,
             lazy=args.lazy,

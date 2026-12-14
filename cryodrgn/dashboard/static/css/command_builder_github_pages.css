@@ -361,31 +361,36 @@
     text-align: left;
   }
   body.cmd-builder-github-pages .cmd-builder-header .cryo-dash-lead { display: none; }
+  /* The form fills the window when it fits. In a shorter window this box scrolls (the header
+     and the command dock stay put) instead of the regions below being squeezed to nothing. */
   body.cmd-builder-github-pages .cmd-builder-scroll {
-    overflow: hidden;
+    overflow-x: hidden;
+    overflow-y: auto;
     padding-bottom: 0.3rem;
     display: flex;
     flex-direction: column;
     min-height: 0;
   }
+  /* min-height: auto (never shorter than their content) on the way down to the regions, so a
+     form taller than the box makes the box scroll. */
   body.cmd-builder-github-pages .cmd-form.card {
     padding: 0.55rem 0.75rem;
     display: flex;
     flex-direction: column;
     flex: 1 1 auto;
-    min-height: 0;
+    min-height: auto;
   }
   body.cmd-builder-github-pages .cmd-panel.cmd-panel--active {
     display: flex;
     flex-direction: column;
     flex: 1 1 auto;
-    min-height: 0;
+    min-height: auto;
   }
   body.cmd-builder-github-pages .cmd-builder-github-body {
     display: flex;
     flex-direction: column;
     flex: 1 1 auto;
-    min-height: 0;
+    min-height: auto;
     gap: 0.5rem;
     align-items: stretch;
   }
@@ -393,6 +398,11 @@
   body.cmd-builder-github-pages .cmd-builder-github-body > .cmd-builder-tilt-region {
     flex: 1 1 auto;
     min-height: 0;
+  }
+  /* Room for an opened card to show a few rows of its options (backproject_voxel's region has
+     no cards). Windows tall enough to give it more are laid out as before. */
+  body.cmd-builder-github-pages .cmd-builder-github-body > .cmd-builder-advanced-region:has(.cmd-group-card) {
+    min-height: min(14rem, 45dvh);
   }
   body.cmd-builder-github-pages .cmd-builder-advanced-region {
     display: flex;
@@ -1182,7 +1192,10 @@
       calc(0.75rem * var(--cmd-adv-open-pad-scale, 0.7));
     overflow-x: auto;
     overflow-y: auto;
-    overscroll-behavior: contain;
+    /* At the end of its list the wheel goes on to scroll the form's box, so the rest of a card
+       cut off at the window's edge comes into view; sideways it stays (no swipe through history). */
+    overscroll-behavior-x: contain;
+    overscroll-behavior-y: auto;
     -webkit-overflow-scrolling: touch;
     touch-action: pan-x pan-y;
     scrollbar-gutter: stable;

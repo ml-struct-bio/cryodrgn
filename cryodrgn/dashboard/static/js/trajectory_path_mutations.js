@@ -85,6 +85,17 @@
         path.setInterpolatedCount(0);
       }
     }
+    if (volumes && typeof volumes.subsetSlotIndices === "function") {
+      var cachedSlots = volumes.subsetSlotIndices();
+      if ((!cachedSlots || !cachedSlots.length)
+          && typeof session.hooks.cacheSlotIndices === "function") {
+        var seededSlots = session.hooks.cacheSlotIndices();
+        if (seededSlots && seededSlots.length
+            && typeof volumes.setSubsetSlotIndices === "function") {
+          volumes.setSubsetSlotIndices(seededSlots);
+        }
+      }
+    }
     if (volumes && typeof session.syncVolumesToPath === "function") {
       session.syncVolumesToPath();
     } else {

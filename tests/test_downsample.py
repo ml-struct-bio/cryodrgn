@@ -6,11 +6,12 @@ import shutil
 import argparse
 import torch
 import numpy as np
+import pandas as pd
 from cryodrgn.source import ImageSource
-from cryodrgn.commands import downsample
+from cryodrgn.commands import downsample, parse_pose_star
 from cryodrgn.utils import load_pkl
 from cryodrgn.mrcfile import parse_mrc, write_mrc
-from cryodrgn.starfile import parse_star, write_star
+from cryodrgn.starfile import Starfile, parse_star, write_star
 
 
 @pytest.mark.parametrize(
@@ -177,6 +178,73 @@ def test_downsample_starout(
     out_imgs = ImageSource.from_file(out_star, datadir=outpath, lazy=False).images()
     assert out_imgs.shape == (in_imgs.shape[0], downsample_dim, downsample_dim)
     assert np.isclose(in_imgs.sum(), out_imgs.sum())
+
+
+@pytest.mark.parametrize("layout", ["relion3.0", "relion3.1"])
+@pytest.mark.parametrize("origin_units", ["pixels", "angstroms"])
+@pytest.mark.parametrize("downsample_dim", [16, 10])
+def test_downsample_starout_origins(tmpdir, layout, origin_units, downsample_dim):
+    """Downsampling to a .star file keeps the image shifts the same in Angstroms.
+
+    Shifts given in pixels have to shrink along with the box, while those given in
+    Angstroms stay the same; either way, the poses parsed from the new .star file
+    without `-D` or `--Apix` must be those parsed from the original .star file.
+    """
+    n_imgs, apix, old_box = 20, 2.0, 30
+    rng = np.random.default_rng(0)
+    particles = pd.DataFrame(
+        {
+            "_rlnImageName": [f"{i + 1}@toy_projections.mrcs" for i in range(n_imgs)],
+            "_rlnAngleRot": rng.uniform(-180, 180, n_imgs).round(3),
+            "_rlnAngleTilt": rng.uniform(0, 180, n_imgs).round(3),
+            "_rlnAnglePsi": rng.uniform(-180, 180, n_imgs).round(3),
+        }
+    )
+    shifts = rng.uniform(-4, 4, (n_imgs, 2)).round(3)
+    if origin_units == "pixels":
+        particles["_rlnOriginX"], particles["_rlnOriginY"] = shifts.T
+    else:
+        particles["_rlnOriginXAngst"], particles["_rlnOriginYAngst"] = shifts.T * apix
+
+    optics_values = {"_rlnImagePixelSize": apix, "_rlnImageSize": old_box}
+    if layout == "relion3.0":
+        optics = None
+        for fieldname, value in optics_values.items():
+            particles[fieldname] = value
+    else:
+        optics = pd.DataFrame({"_rlnOpticsGroup": [1]})
+        particles["_rlnOpticsGroup"] = 1
+        for fieldname, value in optics_values.items():
+            optics[fieldname] = value
+
+    in_star = os.path.join(tmpdir, "particles.star")
+    out_star = os.path.join(tmpdir, "downsampled", "particles.star")
+    write_star(in_star, particles, optics)
+    parser = argparse.ArgumentParser()
+    downsample.add_args(parser)
+    args = [in_star, "-D", str(downsample_dim), "-o", out_star]
+    downsample.main(parser.parse_args(args + ["--datadir", pytest.DATADIR]))
+
+    new_star = Starfile(out_star)
+    assert np.allclose(new_star.apix, apix * old_box / downsample_dim)
+    assert (new_star.resolution == downsample_dim).all()
+    if origin_units == "pixels":
+        new_shifts = new_star.df[["_rlnOriginX", "_rlnOriginY"]].values
+        assert np.allclose(new_shifts, shifts * downsample_dim / old_box, atol=1e-6)
+    else:
+        new_shifts = new_star.df[["_rlnOriginXAngst", "_rlnOriginYAngst"]].values
+        assert np.allclose(new_shifts, shifts * apix)
+
+    poses = list()
+    for star_file in (in_star, out_star):
+        pose_file = star_file.replace(".star", "_pose.pkl")
+        parser = argparse.ArgumentParser()
+        parse_pose_star.add_args(parser)
+        parse_pose_star.main(parser.parse_args([star_file, "-o", pose_file]))
+        poses.append(load_pkl(pose_file))
+
+    assert np.allclose(poses[0][0], poses[1][0])
+    assert np.allclose(poses[0][1], poses[1][1], atol=1e-6)
 
 
 @pytest.mark.parametrize("particles", ["toy.txt"], indirect=True)

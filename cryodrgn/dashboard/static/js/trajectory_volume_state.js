@@ -8,11 +8,13 @@
  * scatter polyline and slider tick under Trajectory-controls length changes —
  * never bare slot index alone.
  *
- * Invariants (ChimeraX / Decode/Render button):
- *   - ``renderDebtCount()`` === ``inactiveTickCount("chimerax")`` (alias).
- *   - ``decodeDebtIndices()`` ⊆ ``inactiveTickIndices("chimerax")``, so
- *     ``decodeDebtCount()`` ≤ ``inactiveTickCount("chimerax")`` by set inclusion
- *     (decode debt is never larger than inactive slider ticks).
+ * Invariants (Decode/Render button):
+ *   - ``renderDebtCount(backend)`` === ``inactiveTickCount(backend)``.
+ *     The default backend is ``chimerax``.
+ *   - ``decodeDebtIndices(backend)`` ⊆ ``inactiveTickIndices(backend)``, so
+ *     decode debt is never larger than the inactive ticks of that viewer.
+ *   - ChimeraX counts a server-side decode marker as decoded. VTK and slice
+ *     ticks need ``volume_b64``. A stale or unmatched slot still owes a decode.
  */
 (function (global) {
   "use strict";
@@ -20,6 +22,11 @@
   function asId(v) {
     if (v == null || v === "") return null;
     return String(v);
+  }
+
+  /** A volume of the run's analyze catalog (``pc1:3``, ``kmeans:0``). */
+  function isCatalogId(v) {
+    return /^(kmeans|pc\d+):\d+$/.test(asId(v) || "");
   }
 
   function cloneVol(vol) {
@@ -285,7 +292,11 @@
 
   TrajectoryVolumeState.prototype._emit = function (reason) {
     for (var i = 0; i < this._listeners.length; i++) {
-      try { this._listeners[i](this, reason || "change"); } catch (err) { /* ignore */ }
+      try {
+        this._listeners[i](this, reason || "change");
+      } catch (err) {
+        console.error("[cryodrgn] trajectory volume state: listener failed", err);
+      }
     }
   };
 
@@ -386,24 +397,6 @@
 
   TrajectoryVolumeState.prototype.pathXy = function () {
     return this._xy.map(function (pt) { return cloneXy(pt); });
-  };
-
-  TrajectoryVolumeState.prototype.setSlotXy = function (i, xy) {
-    i = Math.floor(Number(i));
-    if (!Number.isFinite(i) || i < 0) return this;
-    while (this._xy.length <= i) this._xy.push(null);
-    while (this._ids.length <= i) this._ids.push(null);
-    while (this._volumes.length <= i) this._volumes.push(null);
-    while (this._images.length <= i) this._images.push(null);
-    this._xy[i] = cloneXy(xy);
-    if (this._volumes[i]) {
-      this._volumes[i] = stampVolGeometry(
-        this._volumes[i],
-        this._xy[i],
-        pathParamT(i, this._ids.length)
-      );
-    }
-    return this;
   };
 
   /**
@@ -673,6 +666,15 @@
       return !!(rec.vol && rec.vol.volume_b64);
     }
 
+    // Nor does a catalog volume's record take the slot of another catalog volume by
+    // place: each slot of a particle set shows its own volume. (A set chosen in place
+    // of another took, at each of its markers, the old set's volume nearest to it.)
+    function mayTakeSlotByPlace(rec, dest) {
+      var want = targetIds[dest];
+      return !(isCatalogId(rec.id) && isCatalogId(want)
+        && String(rec.id) !== String(want));
+    }
+
     // Pass 3: exact latent XY (within server rounding atol).
     for (var nj = 0; nj < n; nj++) {
       if (nextVols[nj] || nextImgs[nj]) continue;
@@ -681,6 +683,7 @@
       var bestDist = Infinity;
       for (var rk = 0; rk < records.length; rk++) {
         if (!recordHasRematchableMedia(records[rk])) continue;
+        if (!mayTakeSlotByPlace(records[rk], nj)) continue;
         if (!records[rk].xy) continue;
         if (!xyMatchesLatent(records[rk].xy, pathXY[nj])) continue;
         var d = xyDist2(records[rk].xy, pathXY[nj]);
@@ -716,6 +719,7 @@
       for (var sj = 0; sj < n; sj++) {
         if (nextVols[sj] || nextImgs[sj]) continue;
         if (!pathXY[sj]) continue;
+        if (!mayTakeSlotByPlace(records[rr], sj)) continue;
         var sd = xyDist2(records[rr].xy, pathXY[sj]);
         if (sd < snapDist) {
           snapDist = sd;
@@ -876,10 +880,27 @@
   };
 
   /**
-   * Render debt for Decode/Render: inactive ChimeraX ticks on this path.
+   * Render debt for Decode/Render: inactive ticks of ``backend`` on this path.
+   * Defaults to ChimeraX so existing callers keep the historical count.
    */
-  TrajectoryVolumeState.prototype.renderDebtCount = function () {
-    return this.inactiveTickCount("chimerax");
+  TrajectoryVolumeState.prototype.renderDebtCount = function (backend) {
+    return this.inactiveTickCount(backend || "chimerax");
+  };
+
+  /**
+   * Whether slot ``i`` already satisfies decode for ``backend``.
+   * ChimeraX accepts a server-side marker. VTK and slice need ``volume_b64``.
+   * Stale and unmatched slots owe a new decode even when old bytes remain.
+   */
+  TrajectoryVolumeState.prototype.slotDecodedForDebt = function (i, backend) {
+    i = Math.floor(Number(i));
+    if (!Number.isFinite(i) || i < 0) return false;
+    if (this.isStale(i)) return false;
+    var match = this.matchAt(i);
+    if (match && match.matched === false) return false;
+    backend = String(backend || "chimerax").toLowerCase();
+    if (backend === "chimerax") return this.isDecoded(i);
+    return this.isVtkHydrated(i);
   };
 
   TrajectoryVolumeState.prototype.isStale = function (i) {
@@ -911,35 +932,33 @@
   };
 
   /**
-   * Decode debt: inactive ChimeraX ticks that still need decode.
-   * Defined as a subset of ``inactiveTickIndices("chimerax")``, so
-   * ``decodeDebtCount() ≤ inactiveTickCount("chimerax")`` by construction.
+   * Decode debt: inactive ticks of ``backend`` that still need a decode.
+   * A subset of ``inactiveTickIndices(backend)``, so the decode count cannot
+   * exceed that viewer's inactive ticks. The default backend is ChimeraX.
    */
-  TrajectoryVolumeState.prototype.decodeDebtIndices = function () {
-    var inactive = this.inactiveTickIndices("chimerax");
+  TrajectoryVolumeState.prototype.decodeDebtIndices = function (backend) {
+    backend = String(backend || "chimerax").toLowerCase();
+    var inactive = this.inactiveTickIndices(backend);
     var out = [];
     for (var i = 0; i < inactive.length; i++) {
       var idx = inactive[i];
-      if (!this.isDecoded(idx)) out.push(idx);
+      if (!this.slotDecodedForDebt(idx, backend)) out.push(idx);
     }
     return out;
   };
 
-  TrajectoryVolumeState.prototype.decodeDebtCount = function () {
-    return this.decodeDebtIndices().length;
+  TrajectoryVolumeState.prototype.decodeDebtCount = function (backend) {
+    return this.decodeDebtIndices(backend).length;
   };
 
   /**
    * Decode/Render debts from this path alone.
    * ``decode ≤ render`` holds because decode indices ⊆ inactive indices.
    */
-  TrajectoryVolumeState.prototype.decodeRenderDebts = function () {
-    var renderIndices = this.inactiveTickIndices("chimerax");
-    var decodeIndices = [];
-    for (var i = 0; i < renderIndices.length; i++) {
-      var idx = renderIndices[i];
-      if (!this.isDecoded(idx)) decodeIndices.push(idx);
-    }
+  TrajectoryVolumeState.prototype.decodeRenderDebts = function (backend) {
+    backend = String(backend || "chimerax").toLowerCase();
+    var renderIndices = this.inactiveTickIndices(backend);
+    var decodeIndices = this.decodeDebtIndices(backend);
     return {
       decode: decodeIndices.length,
       render: renderIndices.length,
@@ -970,6 +989,13 @@
 
   TrajectoryVolumeState.prototype.cacheId = function () {
     return this._cacheId || "";
+  };
+
+  TrajectoryVolumeState.prototype.attachDecodeCache = function (cacheId, slots) {
+    this._generated = true;
+    this._cacheId = cacheId;
+    this._subsetSlotIndices = slots.slice();
+    this._emit("attach-cache");
   };
 
   TrajectoryVolumeState.prototype.subsetSlotIndices = function () {
@@ -1157,6 +1183,39 @@
   };
 
   /**
+   * Cached volumes are remembered by the slot they occupied. After the slots
+   * move, those numbers must follow the volume, not stay at the decode-time
+   * position. ``oldIds[slot]`` is the id that cache entry belonged to. Slots
+   * that were permuted (new slot i holds old slot ``permutation[i]``) follow
+   * the permutation, slots without an id too (the points of a line).
+   */
+  TrajectoryVolumeState.prototype._remapSubsetSlots = function (oldIds, newIds, permutation) {
+    var subset = this._subsetSlotIndices;
+    if (!subset || !subset.length || !oldIds || !newIds) return;
+    var next = [];
+    for (var s = 0; s < subset.length; s++) {
+      var oldSlot = Math.floor(Number(subset[s]));
+      if (!Number.isFinite(oldSlot) || oldSlot < 0 || oldSlot >= oldIds.length) {
+        if (Number.isFinite(oldSlot) && oldSlot >= 0) next.push(oldSlot);
+        continue;
+      }
+      var id = oldIds[oldSlot];
+      var found = permutation ? Array.prototype.indexOf.call(permutation, oldSlot) : -1;
+      if (found < 0 && id != null && String(id) !== "") {
+        for (var n = 0; n < newIds.length; n++) {
+          if (String(newIds[n]) === String(id)) {
+            found = n;
+            break;
+          }
+        }
+      }
+      // Keep one entry per cached image so the list stays parallel to the cache.
+      next.push(found >= 0 ? found : oldSlot);
+    }
+    this._subsetSlotIndices = next.length ? next : null;
+  };
+
+  /**
    * Reorder / expand / shrink slots to match targetIds. Media is looked up by
    * durable id (and the live arrays), so reverse / visit-order only change the
    * view — never the decode/render status of a volume identity.
@@ -1229,6 +1288,7 @@
         }
       }
     }
+    this._remapSubsetSlots(oldIds, targetIds);
     this._ids = targetIds.slice();
     this._volumes = built.volumes;
     this._images = built.images;
@@ -1535,6 +1595,7 @@
   TrajectoryVolumeState.prototype.permute = function (permutation) {
     if (!permutation || permutation.length < 2) return this;
     this._rememberSlots();
+    var idsBeforePermute = this._ids.slice();
     var n = permutation.length;
     this._ids = permuteArray(this._ids, permutation);
     this._volumes = permuteArray(this._volumes, permutation).map(cloneVol);
@@ -1578,6 +1639,7 @@
       }
     }
     this._rememberSlots();
+    this._remapSubsetSlots(idsBeforePermute, this._ids, permutation);
     this._layout = Object.assign({}, this._layout, { pathN: n });
     this._emit("permute");
     return this;
@@ -1657,69 +1719,6 @@
     var perm = new Array(n);
     for (var i = 0; i < n; i++) perm[i] = n - 1 - i;
     return this.permute(perm);
-  };
-
-  TrajectoryVolumeState.prototype.insertSlot = function (index, id) {
-    index = Math.max(0, Math.min(this._ids.length, Math.floor(Number(index)) || 0));
-    this._ids.splice(index, 0, asId(id));
-    this._volumes.splice(index, 0, null);
-    this._images.splice(index, 0, null);
-    this._xy.splice(index, 0, null);
-    this._meta.splice(index, 0, cloneMeta(null, id, null));
-    this._match.splice(index, 0, {
-      matched: true,
-      labelId: asId(id),
-      plot_row: null
-    });
-    var nextStale = {};
-    for (var key in this._stale) {
-      if (!this._stale[key]) continue;
-      var src = Math.floor(Number(key));
-      nextStale[src >= index ? src + 1 : src] = true;
-    }
-    this._stale = nextStale;
-    this._emit("insert");
-    return this;
-  };
-
-  TrajectoryVolumeState.prototype.removeSlots = function (indices) {
-    var remove = {};
-    (indices || []).forEach(function (i) {
-      i = Math.floor(Number(i));
-      if (Number.isFinite(i) && i >= 0) remove[i] = true;
-    });
-    var ids = [];
-    var vols = [];
-    var imgs = [];
-    var xys = [];
-    var metas = [];
-    var matches = [];
-    var stale = {};
-    var newIdx = 0;
-    for (var i = 0; i < this._ids.length; i++) {
-      if (remove[i]) continue;
-      ids.push(this._ids[i]);
-      vols.push(this._volumes[i] || null);
-      imgs.push(this._images[i] || null);
-      xys.push(this._xy[i] || null);
-      metas.push(cloneMeta(this._meta[i], this._ids[i], this._volumes[i]));
-      matches.push(cloneMatch(this._match[i] || {
-        matched: true,
-        labelId: this._ids[i] || null,
-        plot_row: null
-      }));
-      if (this._stale[i]) stale[newIdx] = true;
-      newIdx++;
-    }
-    this._ids = ids;
-    this._volumes = vols;
-    this._images = imgs;
-    this._xy = xys;
-    this._meta = metas;
-    this._match = matches;
-    this._stale = stale;
-    this._emit("remove");
-    return this;
   };
 
   TrajectoryVolumeState.prototype.clear = function () {
@@ -1809,6 +1808,7 @@
     xyDist2: xyDist2,
     latentXyMatchEps2: latentXyMatchEps2,
     latentXyMatchAtol: latentXyMatchAtol,
-    xyMatchesLatent: xyMatchesLatent
+    xyMatchesLatent: xyMatchesLatent,
+    finiteInt: finiteInt
   };
 })(typeof window !== "undefined" ? window : this);

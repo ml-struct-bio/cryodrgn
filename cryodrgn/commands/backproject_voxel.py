@@ -21,11 +21,12 @@ $ cryodrgn backproject_voxel particles.256.mrcs --ctf ctf.pkl --poses pose.pkl \
 $ cryodrgn backproject_voxel particles.196.mrcs --ctf ctf.pkl --poses pose.pkl \
                              -o backproject-196/ --lazy --first=10000
 
-# `--tilt` is required for subtomogram datasets; you can further control how many tilts
-# are used per particle using `--ntilts`
+# `--tilt` is required for subtomogram datasets, along with the dose per tilt image
+# given by `--dose-per-tilt`; you can further control how many tilts are used per
+# particle using `--ntilts`
 # `--datadir` is generally required when using .star or .cs particle inputs
 $ cryodrgn backproject_voxel particles_from_M.star --datadir subtilts/128/ \
-                             --ctf ctf.pkl --poses pose.pkl \
+                             --ctf ctf.pkl --poses pose.pkl --dose-per-tilt 2.93 \
                              -o backproject-tilt/ --lazy --tilt --ntilts 5
 
 """
@@ -93,17 +94,16 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         "--reg-weight",
         type=float,
         default=1.0,
-        help="Add this value times the mean weight to the weight map to regularize the"
-        "volume, reducing noise.\nAlternatively, you can set --output-sumcount, and "
-        "then use `cryodrgn_utils regularize_backproject` on the"
-        ".sums and .counts files to try different regularization constants post hoc.\n"
+        help="Add this value times the mean weight to the weight map to regularize the "
+        "volume, reducing noise.\nTo try other values post hoc, see --output-sumcount.\n"
         "(default: %(default)s)",
     )
     parser.add_argument(
         "--output-sumcount",
         action="store_true",
-        help="Output voxel sums and counts so that different regularization weights "
-        "can be applied post hoc, with `cryodrgn_utils regularize_backproject`.",
+        help="Also save the voxel sums and counts as `backproject.sums` and "
+        "`backproject.counts`, so that\nother regularization weights can be applied "
+        "post hoc with `regularize_volume()` from\n`cryodrgn.commands.backproject_voxel`",
     )
 
     group = parser.add_argument_group("Dataset loading options")
@@ -172,6 +172,15 @@ def add_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=3,
         help="Tilt angle increment per tilt in degrees (default: %(default)s)",
+    )
+    group.add_argument(
+        "--tilt-scheme",
+        choices=dataset.TILT_SCHEMES,
+        default="hagen",
+        help="Tilt scheme, the order in which the tilts of each series were "
+        "collected: `hagen` is the dose-symmetric scheme 0, +a, -a, -2a, +2a, "
+        "+3a, ... and `paired` is 0, +a, +2a, -a, -2a, +3a, +4a, ..., where a is "
+        "--angle-per-tilt (default: %(default)s)",
     )
 
 
@@ -274,6 +283,7 @@ def main(args: argparse.Namespace) -> None:
             lazy=args.lazy,
             dose_per_tilt=args.dose_per_tilt,
             angle_per_tilt=args.angle_per_tilt,
+            tilt_scheme=args.tilt_scheme,
             device=device,
         )
     else:
@@ -320,7 +330,7 @@ def main(args: argparse.Namespace) -> None:
     counts_half2 = torch.zeros((D, D, D), device=device)
 
     # Determine which images to backproject if only using the first N images from the
-    # stack or the best N tilts per particle according to CTF scalefactor
+    # stack or the N lowest-ranked tilts of each particle (TiltSeriesData.rank_tilts)
     img_iterator = range(data.N)
     if args.tilt:
         use_tilts = set(range(args.ntilts))
@@ -335,7 +345,14 @@ def main(args: argparse.Namespace) -> None:
 
     # Figure out how often we are going to report progress w.r.t. images processed
     Nimg = len(img_iterator)
-    Npart = 0 if args.tilt else Nimg
+    if args.tilt:
+        # count each particle once, not once for every batch holding its tilts
+        particle_of = np.empty(data.N, dtype=int)
+        for i, tilts in enumerate(data.particles):
+            particle_of[tilts] = i
+        Npart = len(np.unique(particle_of[img_iterator]))
+    else:
+        Npart = Nimg
     if args.log_interval == "auto":
         log_interval = max(round((Nimg // 100), -2), 100)
     elif args.log_interval.isnumeric():
@@ -354,8 +371,6 @@ def main(args: argparse.Namespace) -> None:
         img_iterator = img_iterator[args.batch_size :]
         B = len(img_idxs)
         img_count += B
-        if args.tilt:
-            Npart += len(set([data.get_tilt_particle(img_idx) for img_idx in img_idxs]))
 
         if (img_count % log_interval) < B:
             logger.info(f"fimage {img_count:,d} — {(img_count / Nimg * 100):.1f}% done")

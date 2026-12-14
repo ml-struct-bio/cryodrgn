@@ -5,6 +5,7 @@
  * - `create(callback)` -> ResizeObserver | null
  * - `observeResize(targets, callback)` -> ResizeObserver | null
  * - `observeMany(ro, targets)` -> observes elements into an existing observer
+ * - `observePageShift(callback)` -> calls back when the page's content may have moved
  */
 (function (global) {
   "use strict";
@@ -47,9 +48,29 @@
     return ro;
   }
 
+  /**
+   * Call `callback` when what a page shows may have moved although nothing the page
+   * watches changed size: the header above it changed height, or web fonts finished
+   * loading and text re-wrapped. For a position a script copies from one element to
+   * another, which the browser does not keep in step by itself.
+   */
+  function observePageShift(callback) {
+    if (typeof callback !== "function") return;
+    var doc = global.document;
+    // One cue for the caller, whichever of the two it was: no observer entries, no event.
+    function shifted() {
+      callback();
+    }
+    observeResize(doc.querySelector("header.nav"), shifted);
+    if (doc.fonts && typeof doc.fonts.addEventListener === "function") {
+      doc.fonts.addEventListener("loadingdone", shifted);
+    }
+  }
+
   global.CryoResizeObserverUtils = {
     create: create,
     observeMany: observeMany,
     observeResize: observeResize,
+    observePageShift: observePageShift,
   };
 })(typeof window !== "undefined" ? window : this);

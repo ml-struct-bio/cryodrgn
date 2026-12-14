@@ -191,8 +191,10 @@ def parse_anchor_path_order(data: dict) -> str:
 
 
 def trajectory_anchor_mode_params(data: dict) -> tuple[str, int, int, int]:
-    mode = str(data.get("mode", "direct") or "direct")
-    if mode.strip().lower() == "direct":
+    mode = str(data.get("mode", "direct")).strip().lower()
+    if mode not in ("direct", "graph"):  # as parse_trajectory_request_body says
+        raise ValueError('anchor mode must be "direct" or "graph".')
+    if mode == "direct":
         n_points = parse_traj_interpolation_value(data, key="n_points", default=0)
     else:
         n_points = parse_traj_points_value(data, default=4)
@@ -370,6 +372,18 @@ def _path_length(order: list[int], points: np.ndarray) -> float:
     return total
 
 
+# Path lengths this close count as equal. A path and its reverse add the same distances
+# in opposite order, so their sums can differ in the last bit, by platform and NumPy
+# version; such a difference must not pick the path, or its direction.
+_PATH_LENGTH_RTOL = 1e-9
+
+
+def _clearly_shorter(length: float, best: float) -> bool:
+    if not np.isfinite(best):
+        return True
+    return length < best - _PATH_LENGTH_RTOL * max(1.0, abs(best))
+
+
 def _uncross_path_order(order: list[int], points: np.ndarray) -> list[int]:
     """Remove segment crossings by reversing subpaths (2-opt uncross)."""
     order = list(order)
@@ -404,37 +418,41 @@ def _uncross_path_order(order: list[int], points: np.ndarray) -> list[int]:
     return order
 
 
+# Exact visit orders are computed for at most this many anchors (the Held-Karp table has
+# 2**n rows: 20 anchors take about a second and 200 MB). For more, a route asked for
+# Exact applies the Inexact order and names it in its reply.
+EXACT_PATH_ORDER_MAX_ANCHORS = 20
+
+
 def _held_karp_open_path(dist: np.ndarray) -> list[int]:
-    """Shortest open Hamiltonian path (exact, ``O(n^2 2^n)``)."""
+    """Shortest open Hamiltonian path (exact, ``O(n^2 2^n)``).
+
+    The table is filled for all sets of one size at once. On a tie the lower-numbered
+    point before the last one wins.
+    """
     n = int(dist.shape[0])
     if n == 0:
         return []
     if n == 1:
         return [0]
     size = 1 << n
-    inf = float("inf")
-    dp = np.full((size, n), inf, dtype=np.float64)
-    parent = np.full((size, n), -1, dtype=np.int32)
+    masks = np.arange(size)
+    set_sizes = np.zeros(size, dtype=np.int64)
     for i in range(n):
-        dp[1 << i, i] = 0.0
-    for mask in range(size):
-        for j in range(n):
-            if not (mask & (1 << j)):
-                continue
-            cost_j = dp[mask, j]
-            if cost_j == inf:
-                continue
-            rem = (~mask) & (size - 1)
-            k = rem
-            while k:
-                lsb = k & -k
-                kk = lsb.bit_length() - 1
-                nmask = mask | lsb
-                nd = cost_j + dist[j, kk]
-                if nd < dp[nmask, kk]:
-                    dp[nmask, kk] = nd
-                    parent[nmask, kk] = j
-                k -= lsb
+        set_sizes += (masks >> i) & 1
+    # dp[mask, k]: length of the shortest path through the points of mask, ending at k.
+    dp = np.full((size, n), np.inf, dtype=np.float64)
+    dp[1 << np.arange(n), np.arange(n)] = 0.0
+    parent = np.zeros((size, n), dtype=np.int8)
+    for set_size in range(2, n + 1):
+        layer = masks[set_sizes == set_size]
+        for k in range(n):
+            ends = layer[(layer >> k) & 1 == 1]
+            cost = dp[ends ^ (1 << k)]
+            cost += dist[:, k]
+            best = np.argmin(cost, axis=1)
+            dp[ends, k] = np.take_along_axis(cost, best[:, None], axis=1)[:, 0]
+            parent[ends, k] = best
     full = size - 1
     end = int(np.argmin(dp[full]))
     order = [end]
@@ -465,7 +483,7 @@ def _nearest_neighbor_open_path(dist: np.ndarray, points: np.ndarray) -> list[in
             cur = nxt
         order = _uncross_path_order(order, points)
         d = _path_length(order, points)
-        if d < best_dist:
+        if _clearly_shorter(d, best_dist):  # ties: the earliest start wins
             best_dist = d
             best_order = order
     return best_order if best_order is not None else list(range(n))
@@ -529,11 +547,11 @@ def order_points_noncrossing_path_exact(points: np.ndarray) -> list[int]:
             if _path_has_crossings(cand, pts):
                 continue
             d = _path_length(cand, pts)
-            if d < best_dist:
+            if _clearly_shorter(d, best_dist):  # ties: the first permutation wins
                 best_dist = d
                 order = cand
 
-    if order is None and n <= 20:
+    if order is None and n <= EXACT_PATH_ORDER_MAX_ANCHORS:
         order = _held_karp_open_path(dist)
 
     if order is None:
@@ -561,12 +579,21 @@ def order_anchor_indices_for_direct_path(
     *,
     path_order: str = "heuristic",
 ) -> list[int]:
-    """Reorder anchors for a direct traversal with no crossing scatter segments."""
+    """Reorder anchors for a direct traversal with no crossing scatter segments.
+
+    A path and its reverse are equally short: the exact path starts at the end with
+    the lower particle index, so its direction does not depend on rounding, and
+    ordering an ordered list again gives the same list.
+    """
     if path_order == "preserve" or len(anchor_indices) <= 2:
         return list(anchor_indices)
     coords = e.plot_df[[xcol, ycol]].values.astype(np.float64)
     points = np.vstack([coords[int(a)] for a in anchor_indices])
     order = order_points_shortest_noncrossing_path(points, path_order=path_order)
+    if path_order == "exact" and int(anchor_indices[order[-1]]) < int(
+        anchor_indices[order[0]]
+    ):
+        order = order[::-1]
     return [anchor_indices[i] for i in order]
 
 
@@ -637,128 +664,6 @@ def _compute_direct_anchor_trajectory(
 def _nearest_plot_row_for_xy(coords: np.ndarray, pt: np.ndarray) -> int:
     """Dataset row nearest to ``pt`` in the current plot axis space."""
     return int(np.argmin(np.sum((coords - pt) ** 2, axis=1)))
-
-
-def _direct_path_anchor_positions(
-    n_anchors: int, interpolation_points: int, path_len: int
-) -> dict[int, int]:
-    """Map direct-interpolation path index -> anchor ordinal (0..n_anchors-1)."""
-    if n_anchors < 2 or path_len < 2:
-        return {}
-    if interpolation_points <= 0:
-        if path_len != n_anchors:
-            return {}
-        return {i: i for i in range(n_anchors)}
-    per_seg = int(interpolation_points) + 1
-    expected = (n_anchors - 1) * per_seg + 1
-    if expected != path_len:
-        return {}
-    out: dict[int, int] = {0: 0}
-    for seg_i in range(1, n_anchors):
-        out[seg_i * per_seg] = seg_i
-    return out
-
-
-def _dedupe_consecutive_trajectory_points(
-    rows: list[int], z_parts: list[np.ndarray], xy: np.ndarray
-) -> tuple[list[int], np.ndarray, np.ndarray]:
-    """Drop consecutive duplicate rows while keeping aligned z and xy."""
-    if not rows:
-        zdim = int(z_parts[0].shape[0]) if z_parts else 0
-        return (
-            [],
-            np.zeros((0, zdim), dtype=np.float64),
-            np.zeros((0, 2), dtype=np.float64),
-        )
-    keep_rows = [rows[0]]
-    keep_z = [np.asarray(z_parts[0], dtype=np.float64)]
-    keep_xy = [np.asarray(xy[0], dtype=np.float64)]
-    for i in range(1, len(rows)):
-        if rows[i] == keep_rows[-1]:
-            continue
-        keep_rows.append(rows[i])
-        keep_z.append(np.asarray(z_parts[i], dtype=np.float64))
-        keep_xy.append(np.asarray(xy[i], dtype=np.float64))
-    return keep_rows, np.stack(keep_z, axis=0), np.asarray(keep_xy, dtype=np.float64)
-
-
-def _dedupe_consecutive_rows(
-    rows: list[int], vol_ids: list[str], xy: np.ndarray
-) -> tuple[list[int], list[str], np.ndarray]:
-    """Drop consecutive duplicate plot rows while keeping aligned vol ids and xy."""
-    if not rows:
-        return [], [], np.zeros((0, 2), dtype=np.float64)
-    keep_rows = [rows[0]]
-    keep_vols = [vol_ids[0]]
-    keep_xy = [xy[0]]
-    for i in range(1, len(rows)):
-        if rows[i] == keep_rows[-1]:
-            continue
-        keep_rows.append(rows[i])
-        keep_vols.append(vol_ids[i])
-        keep_xy.append(xy[i])
-    return keep_rows, keep_vols, np.asarray(keep_xy, dtype=np.float64)
-
-
-def _compute_direct_anchor_trajectory_snap_volume_markers(
-    e: DashboardExperiment,
-    anchor_indices: list[int],
-    xcol: str,
-    ycol: str,
-    interpolation_points: int,
-    allowed_vol_ids: set[str] | frozenset[str] | None = None,
-) -> tuple[np.ndarray, list[int], np.ndarray, list[str]]:
-    """Direct anchor interpolation with each sample snapped to analyze volume markers."""
-    from cryodrgn.dashboard.volume_slice_viewer import snap_xy_to_analyze_volume_markers
-
-    _z_anchor, rows, anchor_xy = _compute_trajectory_from_anchor_indices(
-        e, anchor_indices, xcol, ycol
-    )
-    if len(rows) < 2:
-        raise ValueError("Need at least two anchor indices")
-    if interpolation_points < 0:
-        raise ValueError("Interpolation points must be >= 0")
-
-    if interpolation_points == 0:
-        snap_rows, snap_xy, snap_vols = snap_xy_to_analyze_volume_markers(
-            e, anchor_xy, xcol, ycol, allowed_vol_ids=allowed_vol_ids
-        )
-        deduped_rows, deduped_vols, deduped_xy = _dedupe_consecutive_rows(
-            snap_rows, snap_vols, snap_xy
-        )
-        zs = np.asarray(deduped_rows, dtype=int)
-        return e.z[zs], deduped_rows, deduped_xy, deduped_vols
-
-    n_points = int(interpolation_points) + 2
-    full_rows: list[int] = []
-    full_vols: list[str] = []
-    full_xy: list[np.ndarray] = []
-    for i in range(len(rows) - 1):
-        xy_start = anchor_xy[i]
-        xy_end = anchor_xy[i + 1]
-        t = np.linspace(0.0, 1.0, n_points, dtype=np.float64)
-        seg_xy = (np.outer(1.0 - t, xy_start) + np.outer(t, xy_end))[:-1]
-        seg_rows, seg_snap_xy, seg_vols = snap_xy_to_analyze_volume_markers(
-            e, seg_xy, xcol, ycol, allowed_vol_ids=allowed_vol_ids
-        )
-        full_rows.extend(seg_rows)
-        full_vols.extend(seg_vols)
-        full_xy.extend(seg_snap_xy)
-    last_rows, last_xy, last_vols = snap_xy_to_analyze_volume_markers(
-        e, anchor_xy[-1:], xcol, ycol, allowed_vol_ids=allowed_vol_ids
-    )
-    full_rows.extend(last_rows)
-    full_vols.extend(last_vols)
-    full_xy.extend(last_xy)
-    full_xy_arr = np.asarray(full_xy, dtype=np.float64)
-    if allowed_vol_ids is not None and interpolation_points > 0:
-        deduped_rows, deduped_vols, deduped_xy = full_rows, full_vols, full_xy_arr
-    else:
-        deduped_rows, deduped_vols, deduped_xy = _dedupe_consecutive_rows(
-            full_rows, full_vols, full_xy_arr
-        )
-    zs = np.asarray(deduped_rows, dtype=int)
-    return e.z[zs], deduped_rows, deduped_xy, deduped_vols
 
 
 def _compute_direct_anchor_trajectory_snap_nearest_particles(
@@ -1142,6 +1047,9 @@ def compute_trajectory_latent_path(
     if p.get("use_anchors"):
         if p["mode"] == "direct":
             path_order = str(p.get("anchor_path_order", "preserve"))
+            n_anchors = len(p["anchor_indices"])
+            if path_order == "exact" and n_anchors > EXACT_PATH_ORDER_MAX_ANCHORS:
+                path_order = p["anchor_path_order"] = "heuristic"  # named in the reply
             ordered = order_anchor_indices_for_direct_path(
                 e,
                 p["anchor_indices"],
@@ -1375,6 +1283,150 @@ def attach_trajectory_marker_colors(
             payload["traj_marker_colors"] = marker_colors
 
 
+def request_wants_volume_covariate_colors(data: dict | None) -> bool:
+    """Whether ChimeraX volumes should follow the scatter colour covariate.
+
+    Defaults to on. Explicit falsy values (``false``, ``0``, ``off``, …) disable
+    colouring so ChimeraX keeps its default ``cornflowerblue``.
+    """
+    if not isinstance(data, dict) or "color_volumes" not in data:
+        return True
+    raw = data.get("color_volumes")
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(raw)
+
+
+def chimerax_volume_colors_for_slots(
+    marker_colors: list[str | None] | None,
+    slot_indices: list[int] | tuple[int, ...] | None = None,
+) -> list[str | None] | None:
+    """Align full-path marker colours onto decode / cache slot order.
+
+    Returns ``None`` when colouring is inactive or every slot lacks a colour
+    (ChimeraX then uses its default). Sparse ``None`` entries likewise fall back
+    per volume.
+    """
+    if not marker_colors:
+        return None
+    if slot_indices is None:
+        colors = list(marker_colors)
+    else:
+        colors = []
+        n = len(marker_colors)
+        for s in slot_indices:
+            si = int(s)
+            if 0 <= si < n:
+                colors.append(marker_colors[si])
+            else:
+                colors.append(None)
+    if not any(c is not None and str(c).strip() for c in colors):
+        return None
+    return colors
+
+
+def resolve_request_chimerax_volume_colors(
+    e: DashboardExperiment,
+    data: dict,
+    *,
+    traj_rows: list[int] | None = None,
+    traj_particle_indices: list[int | None] | None = None,
+    slot_indices: list[int] | tuple[int, ...] | None = None,
+    marker_colors: list[str | None] | None = None,
+) -> list[str | None] | None:
+    """Resolve per-volume ChimeraX colours from a dashboard request body."""
+    if not request_wants_volume_covariate_colors(data):
+        return None
+    raw_explicit = data.get("volume_colors")
+    if isinstance(raw_explicit, list) and raw_explicit:
+        explicit: list[str | None] = []
+        for c in raw_explicit:
+            if c is None:
+                explicit.append(None)
+            else:
+                s = str(c).strip()
+                explicit.append(s or None)
+        if slot_indices is not None and len(explicit) != len(slot_indices):
+            # Client sent full-path colours; align onto cache / decode slots.
+            return chimerax_volume_colors_for_slots(explicit, slot_indices)
+        if any(c is not None for c in explicit):
+            return explicit
+        return None
+    colors = marker_colors
+    if colors is None:
+        color_col = str(data.get("color") or "none")
+        continuous_palette = data.get("palette")
+        discrete_label_colors = None
+        raw_dlc = data.get("discrete_label_colors")
+        if isinstance(raw_dlc, dict):
+            discrete_label_colors = {
+                str(k): str(v) for k, v in raw_dlc.items() if v is not None
+            }
+        if traj_rows:
+            colors = trajectory_marker_colors_for_rows(
+                e,
+                [int(r) for r in traj_rows],
+                color_col,
+                continuous_palette=continuous_palette,
+                discrete_label_colors=discrete_label_colors,
+            )
+        elif traj_particle_indices:
+            colors = trajectory_marker_colors_for_particle_indices(
+                e,
+                traj_particle_indices,
+                color_col,
+                continuous_palette=continuous_palette,
+                discrete_label_colors=discrete_label_colors,
+            )
+    return chimerax_volume_colors_for_slots(colors, slot_indices)
+
+
+def analyze_volume_covariate_colors(
+    e: DashboardExperiment,
+    vol_ids: list[str],
+    color_col: str | None,
+    *,
+    continuous_palette: str | None = None,
+    discrete_label_colors: dict[str, str] | None = None,
+) -> list[str | None] | None:
+    """Per-analyze-catalog-volume hex colours from nearest-particle plot rows."""
+    if not vol_ids or not color_col or color_col == "none":
+        return None
+    if color_col not in e.plot_df.columns:
+        return None
+    from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_markers
+
+    markers = discover_analyze_volume_markers(e)
+    by_id = {str(m.get("vol_id")): m for m in markers}
+    out: list[str | None] = [None] * len(vol_ids)
+    batch_rows: list[int] = []
+    batch_pos: list[int] = []
+    n_plot = len(e.plot_df)
+    for i, vid in enumerate(vol_ids):
+        marker = by_id.get(str(vid))
+        if marker is None or marker.get("plot_row") is None:
+            continue
+        pr = int(marker["plot_row"])
+        if pr < 0 or pr >= n_plot:
+            continue
+        batch_rows.append(pr)
+        batch_pos.append(i)
+    if not batch_rows:
+        return None
+    batch_colors = _marker_colors_for_plot_rows(
+        e,
+        batch_rows,
+        color_col,
+        continuous_palette=continuous_palette,
+        discrete_label_colors=discrete_label_colors,
+    )
+    for j, pos in enumerate(batch_pos):
+        out[pos] = batch_colors[j]
+    if not any(c is not None for c in out):
+        return None
+    return out
+
+
 def trajectory_shared_json_payload(
     e: DashboardExperiment,
     z_traj: np.ndarray,
@@ -1454,8 +1506,10 @@ def trajectory_anchor_payload_from_indices(
 ) -> dict:
     """Build coords/volume JSON for a list of dataset indices (``z.N.pkl`` rows)."""
     mode = str(mode).strip().lower()
-    if mode not in ("direct", "graph"):
-        mode = "direct"
+
+    if mode not in ("direct", "graph"):  # as trajectory_anchor_mode_params says
+        raise ValueError('anchor mode must be "direct" or "graph".')
+
     if mode == "direct":
         n_points = max(0, min(int(n_points), 20))
     else:
@@ -1531,6 +1585,15 @@ def load_kmeans_center_indices(e: DashboardExperiment) -> list[int]:
     return arr.tolist()
 
 
+def kmeans_center_rows(e: DashboardExperiment) -> list[int]:
+    """The run's k-means centres (``centers_ind.txt``); none without that file."""
+    path = kmeans_centers_ind_path(e)
+    if not os.path.isfile(path):
+        return []
+
+    return np.atleast_1d(np.loadtxt(path)).astype(int).ravel().tolist()
+
+
 def random_dataset_indices(
     e: DashboardExperiment,
     k: int = 10,
@@ -1539,7 +1602,8 @@ def random_dataset_indices(
     """Up to ``k`` distinct random row indices into ``z``.
 
     When ``exclude`` is provided, those indices are omitted so callers can
-    append unused particles to an existing trajectory.
+    append unused particles to an existing trajectory. The run's k-means centres
+    are never drawn: they have volumes of their own (the k-means files).
 
     Sampling avoids materializing an ``O(n)`` candidate list for typical
     large stacks (rejection sampling). A dense fallback is used only when
@@ -1549,6 +1613,7 @@ def random_dataset_indices(
     if n < 2:
         raise ValueError("Dataset has fewer than 2 particles")
     exclude_set = {int(i) for i in (exclude or []) if 0 <= int(i) < n}
+    exclude_set |= {i for i in kmeans_center_rows(e) if 0 <= i < n}
     available = n - len(exclude_set)
     if available < 1:
         raise ValueError("No unused particle indices available to sample")

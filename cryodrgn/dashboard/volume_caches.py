@@ -91,21 +91,35 @@ class VolumeMrcCache:
         return meta
 
 
-class VolumeJobStore:
-    """Progress counters and partial PNG payloads for decode / render pipelines."""
+# The age at which the entries of a job are dropped, when another job registers.
+STALE_JOB_S = 24 * 3600.0
 
-    def __init__(
-        self,
-        *,
-        progress_ttl_s: float = 600.0,
-        partial_ttl_s: float = 600.0,
-    ) -> None:
-        self._progress_ttl_s = progress_ttl_s
-        self._partial_ttl_s = partial_ttl_s
+
+class VolumeJobStore:
+    """Progress counters and partial PNG payloads for decode / render pipelines.
+
+    A job's entries live from its registration until it is unregistered, however long
+    the job runs: the route that registers a job unregisters it when the job ends. The
+    entries of a job registered more than ``stale_after_s`` ago are dropped when another
+    job registers, in case a job was never unregistered.
+    """
+
+    def __init__(self, *, stale_after_s: float = STALE_JOB_S) -> None:
+        self._stale_after_s = stale_after_s
         self._progress_lock = threading.Lock()
         self._partial_lock = threading.Lock()
         self._progress: dict[str, dict[str, object]] = {}
         self._partial: dict[str, dict[str, object]] = {}
+
+    def _drop_stale_unlocked(self, entries: dict[str, dict[str, object]]) -> None:
+        now = time.monotonic()
+        stale = [
+            token
+            for token, entry in entries.items()
+            if now - float(entry["t0"]) > self._stale_after_s
+        ]
+        for token in stale:
+            entries.pop(token, None)
 
     def progress_register(
         self,
@@ -117,6 +131,7 @@ class VolumeJobStore:
         rerender: bool = False,
     ) -> None:
         with self._progress_lock:
+            self._drop_stale_unlocked(self._progress)
             self._progress[token] = {
                 "total": max(0, int(total)),
                 "done": 0,
@@ -138,9 +153,6 @@ class VolumeJobStore:
         with self._progress_lock:
             entry = self._progress.get(token)
             if not entry:
-                return None
-            if time.monotonic() - float(entry["t0"]) > self._progress_ttl_s:
-                self._progress.pop(token, None)
                 return None
             total = int(entry["total"])
             done = int(entry["done"])
@@ -187,6 +199,7 @@ class VolumeJobStore:
         display_total: int | None = None,
     ) -> None:
         with self._progress_lock:
+            self._drop_stale_unlocked(self._progress)
             internal_total = max(0, int(total))
             progress_total = (
                 max(0, int(display_total))
@@ -232,6 +245,7 @@ class VolumeJobStore:
 
     def partial_register(self, token: str, total: int) -> None:
         with self._partial_lock:
+            self._drop_stale_unlocked(self._partial)
             self._partial[token] = {
                 "total": max(0, int(total)),
                 "decode_done": 0,
@@ -277,9 +291,6 @@ class VolumeJobStore:
         with self._partial_lock:
             entry = self._partial.get(token)
             if not entry:
-                return None
-            if time.monotonic() - float(entry["t0"]) > self._partial_ttl_s:
-                self._partial.pop(token, None)
                 return None
             total = int(entry["total"])
             images_raw = entry.get("images")

@@ -11,7 +11,6 @@ import os
 import re
 import secrets
 import shutil
-import tempfile
 import threading
 import time
 from typing import Any
@@ -23,6 +22,7 @@ from cryodrgn import utils
 from cryodrgn.dashboard.covariate_labels import covariate_display_name
 from cryodrgn.dashboard.data import DashboardExperiment
 from cryodrgn.dashboard.plots_color_covariate import numeric_array_to_plotly_hex
+from cryodrgn.dashboard.tempdirs import make_tempdir
 from cryodrgn.dashboard.chimerax_animation import (
     ChimeraxViewTurn,
     DEFAULT_CHIMERAX_PARALLEL,
@@ -35,6 +35,7 @@ from cryodrgn.dashboard.chimerax_animation import (
     chimerax_volume_color_spec,
     format_chimerax_view_matrix_display,
     render_landscape_cycle_static_views,
+    shows_nothing,
 )
 from cryodrgn.dashboard.particle_explorer import montage_cell_label
 from cryodrgn.dashboard.palette_config import normalize_continuous_palette
@@ -861,11 +862,16 @@ def landscape_volpca_scatter_figure(
                 color=colors,
             )
         else:
+            # Over the range of all particles, as the volumes and their badges are
+            # coloured (sketch_vol_marker_hex_by_vol_index), not the points' own.
+            _, cmin, cmax = _continuous_series_stats(df[color_mode])
             marker = dict(
                 size=_VOLSKETCH_SCATTER_MARKER,
                 opacity=_VOLSKETCH_SCATTER_OPACITY,
                 color=ser,
                 colorscale=plotly_cs,
+                cmin=cmin,
+                cmax=cmax,
             )
         color_num = pd.to_numeric(ser, errors="coerce")
         disp: list[Any] = []
@@ -961,9 +967,7 @@ def landscape_volpca_scatter_json(
 def _landscape_anim_root_dir() -> str:
     global _LANDSCAPE_ANIM_ROOT
     if _LANDSCAPE_ANIM_ROOT is None:
-        _LANDSCAPE_ANIM_ROOT = tempfile.mkdtemp(
-            prefix="cryodrgn_dash_landscape_anim_",
-        )
+        _LANDSCAPE_ANIM_ROOT = make_tempdir(prefix="cryodrgn_dash_landscape_anim_")
     return _LANDSCAPE_ANIM_ROOT
 
 
@@ -1106,8 +1110,13 @@ def generate_landscape_volume_animations(
     reuse_rotate_keyframes_token: str | None = None,
     view_rotations: dict[str, Any] | None = None,
     view_matrix: str | None = None,
+    vol_labels: dict[int, str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[int]]:
     """Write GIF(s) under a new token directory.
+
+    ``vol_labels`` gives each volume the letter the page shows for it (letters follow
+    the order the volumes were chosen in); without a letter for every volume rendered,
+    the volumes are lettered A, B, C... in the order of their numbers.
 
     Returns ``(token, file_metadata, rendered_vol_indices)`` — the last list is the
     sketch volume indices actually rendered (after subsampling caps), sorted unique.
@@ -1141,6 +1150,12 @@ def generate_landscape_volume_animations(
     label_for_vol: dict[int, str] = {
         int(v): montage_cell_label(i) for i, v in enumerate(vol_indices)
     }
+    if vol_labels:
+        given = {int(v): str(vol_labels[v]) for v in vol_labels}
+        if set(vol_indices) <= set(given) and len(
+            {given[v] for v in vol_indices}
+        ) == len(vol_indices):
+            label_for_vol = {v: given[v] for v in vol_indices}
 
     pcm = (plot_color_mode or "none").strip()
     pcm_lower = pcm.lower()
@@ -1304,6 +1319,9 @@ def generate_landscape_volume_animations(
                     "path": out_gif,
                     "label": label_for_vol[int(v)],
                     "preview_overlay": _rotate_each_preview_overlay(int(v)),
+                    "nothing_shown": (
+                        [label_for_vol[int(v)]] if shows_nothing(out_gif) else []
+                    ),
                 }
             )
 
@@ -1316,9 +1334,11 @@ def generate_landscape_volume_animations(
         view_turns,
         view_matrix_camera,
     )
-    reuse_pngs = reuse[0] if reuse else None
     if reuse and view_matrix_text is None:
         view_matrix_text = reuse[1]
+    cycle_camera = view_matrix_camera
+    if cycle_camera is None and view_matrix_text:
+        cycle_camera = chimerax_view_matrix_camera_arg(view_matrix_text)
 
     if mode == "cycle" and cyc_vols:
         fpv_c, frame_ms = _landscape_cycle_gif_timing(cycle_frames_per_vol)
@@ -1326,23 +1346,19 @@ def generate_landscape_volume_animations(
         cycle_views: list[LandscapeStaticView] = []
         cycle_render_vols: list[int] = []
         for v in cyc_vols:
-            src = reuse_pngs.get(int(v)) if reuse_pngs else None
-            if src:
-                png_by_vol[int(v)] = src
-            else:
-                mp = vol_mrc_path(kmeans_dir, v)
-                tmp = os.path.join(job_dir, f"_cyc_vol_{int(v):03d}.png")
-                cycle_views.append(
-                    LandscapeStaticView(
-                        mrc_path=mp,
-                        out_png=tmp,
-                        volume_color=_vol_chimerax_color(v),
-                        view_turns=view_turns,
-                        view_matrix_camera=view_matrix_camera,
-                        report_view_matrix=view_matrix_text is None and not cycle_views,
-                    )
+            mp = vol_mrc_path(kmeans_dir, v)
+            tmp = os.path.join(job_dir, f"_cyc_vol_{int(v):03d}.png")
+            cycle_views.append(
+                LandscapeStaticView(
+                    mrc_path=mp,
+                    out_png=tmp,
+                    volume_color=_vol_chimerax_color(v),
+                    view_turns=view_turns,
+                    view_matrix_camera=cycle_camera,
+                    report_view_matrix=view_matrix_text is None and not cycle_views,
                 )
-                cycle_render_vols.append(int(v))
+            )
+            cycle_render_vols.append(int(v))
         if cycle_views:
             rendered_paths, vm = render_landscape_cycle_static_views(
                 cycle_views, chimerax_cpus=chimerax_cpus
@@ -1357,6 +1373,9 @@ def generate_landscape_volume_animations(
                 )
         png_sequence = [png_by_vol[int(v)] for v in cyc_vols]
         tmp_cycle_pngs = [v.out_png for v in cycle_views]
+        white = [
+            label_for_vol[int(v)] for v in cyc_vols if shows_nothing(png_by_vol[int(v)])
+        ]
 
         if len(cyc_vols) == 1:
             v0 = cyc_vols[0]
@@ -1379,6 +1398,7 @@ def generate_landscape_volume_animations(
                         "badge_background": _label_hex(int(v0)),
                         **_cov_preview_fields(int(v0)),
                     },
+                    "nothing_shown": white,
                 }
             )
         else:
@@ -1429,6 +1449,7 @@ def generate_landscape_volume_animations(
                     "path": out_gif,
                     "label": ", ".join(label_for_vol[int(v)] for v in cyc_vols),
                     "preview_overlay": cyc_preview,
+                    "nothing_shown": white,
                 }
             )
         for tpath in tmp_cycle_pngs:

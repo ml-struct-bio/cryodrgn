@@ -7,6 +7,10 @@ trajectory creator).
 
 from __future__ import annotations
 
+import argparse
+import dataclasses
+import json
+import logging
 import os
 import re
 import shutil
@@ -14,9 +18,22 @@ import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from typing import Sequence
+
 import numpy as np
 from cryodrgn.dashboard import chimerax_animation as cx
+from cryodrgn.dashboard import decode_workers
+from cryodrgn.dashboard.analyze_volume_options import (
+    VolumeOptions,
+    analyze_default_apix,
+    analyze_volume_probe,
+    ctf_parameters_file,
+    header_options,
+    options_from_analyze_volume,
+)
 from cryodrgn.dashboard.data import DashboardExperiment
+from cryodrgn.dashboard.tempdirs import make_tempdir, session_root
 from cryodrgn.dashboard.volume_caches import VolumeJobStore, VolumeMrcCache
 
 # Re-export unified ChimeraX animation API (backward compatible).
@@ -56,6 +73,8 @@ _chimerax_render_cmds = cx._chimerax_render_cmds
 _chimerax_rotation_session_cmds = cx._chimerax_rotation_session_cmds
 _mpl_retrim_png = cx._mpl_retrim_png
 
+logger = logging.getLogger(__name__)
+
 _MONTAGE_SAFE_LETTERS: tuple[str, ...] = tuple(
     chr(c)
     for c in range(ord("A"), ord("Z") + 1)
@@ -87,13 +106,15 @@ _VOL_MRC_CACHE = _mrc_cache.entries
 _VOL_CACHE_LOCK = _mrc_cache.lock
 _VOL_CACHE_MAX_ENTRIES = _mrc_cache._max_entries
 
+# The name of the thread that decodes a path drawn as it decodes, as tests see it.
+PIPELINE_DECODE_THREAD = "cryodrgn-decode-while-drawing"
+
+# The name of a volume of analyze's, and its number.
+_VOLUME_NUMBER = re.compile(r"vol_(\d+)\.mrc")
+
 
 def _vol_cache_evict_unlocked(token: str) -> None:
     _mrc_cache.evict_unlocked(token)
-
-
-def _vol_cache_prune_unlocked() -> None:
-    _mrc_cache.prune_unlocked()
 
 
 def _register_vol_mrc_cache(
@@ -126,7 +147,9 @@ def volume_cell_gif_from_cache(
     if cell_index < 0 or cell_index >= len(vfs):
         raise ValueError("cell_index out of range for cached volumes.")
     mrc_path = vfs[cell_index]
-    with tempfile.TemporaryDirectory(prefix="cryodrgn_explorer_gif_") as gif_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="cryodrgn_explorer_gif_", dir=session_root()
+    ) as gif_dir:
         out_gif = os.path.join(gif_dir, "cell.gif")
         cx.render_rotating_gif(
             mrc_path,
@@ -144,8 +167,13 @@ def save_cached_volumes_to_dir(
     out_dir: str,
     *,
     filename_prefix: str = "volume",
+    cache_order: list[int] | None = None,
 ) -> list[str]:
     """Copy cached decoded ``.mrc`` files to a user-selected folder.
+
+    The files are numbered in the order of ``cache_order``, the cached volumes by
+    their place in the decode (from 0), as the path now visits them; without it,
+    in the order they were decoded.
 
     Returns absolute output paths in save order.
     """
@@ -156,6 +184,25 @@ def save_cached_volumes_to_dir(
     vol_files = list(meta["vol_files"])
     if not vol_files:
         raise ValueError("No cached volumes available to save.")
+
+    if cache_order is not None:
+        n = len(vol_files)
+        if not (
+            isinstance(cache_order, list)
+            and cache_order
+            and all(
+                isinstance(i, int) and not isinstance(i, bool) and 0 <= i < n
+                for i in cache_order
+            )
+            and len(set(cache_order)) == len(cache_order)
+        ):
+            raise ValueError(
+                "cache_order must be a list of distinct numbers of cached volumes "
+                f"(0 to {n - 1})."
+            )
+
+        vol_files = [vol_files[i] for i in cache_order]
+
     os.makedirs(out_dir, exist_ok=True)
     saved_paths: list[str] = []
     for i, src in enumerate(vol_files, start=1):
@@ -200,10 +247,6 @@ def _config_yaml_path(workdir: str) -> str:
 
 def _is_drgnai_config(train_configs: dict) -> bool:
     return "data_norm_mean" in train_configs
-
-
-_DECODE_PROGRESS_LOCK = _job_store._progress_lock
-_VOLUME_JOB_PARTIAL_LOCK = _job_store._partial_lock
 
 
 def volume_job_progress_register(
@@ -305,6 +348,10 @@ def _vol_mrc_index_from_name(name: str) -> int | None:
 
 
 def _scan_decoded_mrc_paths(mrc_dir: str) -> dict[int, str]:
+    """The decoded volumes in ``mrc_dir`` by their index, in the order of the indices
+    (not the folder's, which is the file system's): those found together are drawn in
+    the order of the path.
+    """
     out: dict[int, str] = {}
     if not os.path.isdir(mrc_dir):
         return out
@@ -315,7 +362,8 @@ def _scan_decoded_mrc_paths(mrc_dir: str) -> dict[int, str]:
             idx = _vol_mrc_index_from_name(entry.name)
             if idx is not None:
                 out[idx] = entry.path
-    return out
+
+    return dict(sorted(out.items()))
 
 
 _MRC_HEADER_BYTES = 1024
@@ -452,8 +500,287 @@ def _coerce_z_decode_matrix(z_values: np.ndarray, zdim: int) -> np.ndarray:
     return z_values
 
 
+@dataclass(frozen=True)
+class DecodeRun:
+    """What a decode needs of a run: its folder, the epoch of the weights it uses, the
+    latent dimension, the training configuration, and the options analyze made the
+    run's volumes with, which the decode follows (``volume_options_of``).
+
+    Decodes run in the decode workers (:mod:`cryodrgn.dashboard.decode_workers`),
+    which are sent this and nothing else of the run. The loaded run
+    (``DashboardExperiment``) holds a lock, which cannot be pickled, and the run's
+    tables, which the workers do not read.
+    """
+
+    workdir: str
+    epoch: int
+    zdim: int
+    train_configs: dict
+    options: VolumeOptions = VolumeOptions()
+
+    @classmethod
+    def of(cls, exp: DashboardExperiment) -> "DecodeRun":
+        run = cls(exp.workdir, int(exp.epoch), int(exp.z.shape[1]), exp.train_configs)
+
+        return dataclasses.replace(run, options=volume_options_of(exp, run))
+
+
+# Guards the two tables only, never held across a decode: a run whose options are known
+# is not kept waiting by another run's decode of its point.
+_OPTIONS_LOCK = threading.Lock()
+_OPTIONS_OF_RUNS: dict[tuple, VolumeOptions] = {}
+
+# One lock for each key: the first decode that needs the options works them out, and
+# the others of that key wait for it.
+_OPTIONS_WORKED_OUT: dict[tuple, threading.Lock] = {}
+
+
+def _file_stamp(path: str) -> tuple | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+
+    return st.st_mtime_ns, st.st_size
+
+
+def volume_options_of(exp: DashboardExperiment, run: DecodeRun) -> VolumeOptions:
+    """The options analyze made this run's volumes with, for its decodes to follow
+    (:mod:`cryodrgn.dashboard.analyze_volume_options`): read from a volume of
+    analyze's, the k-means folder the dashboard shows first, and reproduced by a decode
+    of its point. Worked out once for each weights, configuration and volume, as the
+    files are (two folders that link them share it); a run with no volume of analyze's
+    is decoded with analyze's defaults. When the decode of the point fails, so does the
+    decode that asked (the next one tries again): its volumes would not be analyze's.
+    """
+    key, probe = _options_key(exp, run)
+    with _OPTIONS_LOCK:
+        if key in _OPTIONS_OF_RUNS:
+            return _OPTIONS_OF_RUNS[key]
+
+        working_out = _OPTIONS_WORKED_OUT.setdefault(key, threading.Lock())
+
+    with working_out:
+        with _OPTIONS_LOCK:
+            if key in _OPTIONS_OF_RUNS:  # worked out meanwhile
+                return _OPTIONS_OF_RUNS[key]
+
+        # An error is not kept: tried again.
+        options = _work_out_options(run, probe, exp.start_folder)
+        with _OPTIONS_LOCK:
+            _OPTIONS_OF_RUNS[key] = options
+
+        return options
+
+
+def _options_key(exp: DashboardExperiment, run: DecodeRun) -> tuple:
+    """What a run's options are kept under (its weights, configuration and analyze's
+    volume, as the files are), and analyze's volume and point they are worked out from
+    (``analyze_volume_probe``; ``None`` for a run of which analyze made no volume).
+    Analyze's defaults are kept for the file of CTF parameters their pixel size is read
+    from, as it is (the run may name it from the folder the dashboard was started in).
+    """
+    probe = analyze_volume_probe(exp.analyze_dir, first=(exp.kmeans_dir,))
+    weights = os.path.realpath(os.path.join(run.workdir, f"weights.{run.epoch}.pkl"))
+
+    if probe:
+        source = ("volume", os.path.realpath(probe[0]), _file_stamp(probe[0]))
+    else:
+        ctf = ctf_parameters_file(run.workdir, run.train_configs, exp.start_folder)
+        source = ("defaults", os.path.realpath(run.workdir), exp.start_folder)
+        source += (os.path.realpath(ctf), _file_stamp(ctf)) if ctf else (None, None)
+
+    key = (
+        weights,
+        _file_stamp(weights),
+        json.dumps(run.train_configs, sort_keys=True, default=str),
+        source,
+    )
+
+    return key, probe
+
+
+def eval_vol_options_of(exp: DashboardExperiment) -> list[str]:
+    """The options of ``cryodrgn eval_vol`` that make this run's volumes as analyze made
+    its own, as the decodes follow them (``volume_options_of``): those worked out
+    already, if a decode has, else those a header of analyze's volumes shows (no
+    decode: the pixel size, box and crop); and the number of analyze's first volume
+    when it is not 1.
+    """
+    run = DecodeRun(exp.workdir, int(exp.epoch), int(exp.z.shape[1]), exp.train_configs)
+    key, probe = _options_key(exp, run)
+    with _OPTIONS_LOCK:
+        options = _OPTIONS_OF_RUNS.get(key)
+
+    if probe is None:
+        if options is None:
+            apix = analyze_default_apix(
+                run.workdir, run.train_configs, exp.start_folder
+            )
+            options = VolumeOptions(apix=apix)
+
+        return options.eval_vol_args()
+
+    if options is None:
+        options = header_options(probe[0], full_box=_full_box(run))
+
+    args = options.eval_vol_args()
+    folder = os.path.dirname(probe[0])
+    numbers = [
+        int(m.group(1)) for m in map(_VOLUME_NUMBER.fullmatch, os.listdir(folder)) if m
+    ]
+    first = min(numbers)  # of analyze's names, whichever volume the options came from
+
+    if first != 1:
+        args += ["--vol-start-index", f"{first}"]
+
+    return args
+
+
+def _full_box(run: DecodeRun) -> int | None:
+    """The box of the run's decoder; ``None`` for a DRGN-AI run, which analyze decodes
+    at its own box only.
+    """
+    if _is_drgnai_config(run.train_configs):
+        return None
+
+    return int(run.train_configs["lattice_args"]["D"]) - 1
+
+
+def _work_out_options(
+    run: DecodeRun, probe, start_folder: str | None = None
+) -> VolumeOptions:
+    """The options of ``volume_options_of``, from ``probe`` (analyze's volume and its
+    point, or ``None``): the decode of the point and the comparison run in the first
+    GPU's decode worker, which writes in a folder of this process's. Without a probe,
+    analyze's defaults, with the folder the dashboard was started in (``start_folder``)
+    for a relative path of the CTF parameters.
+    """
+    if probe is None:
+        options = VolumeOptions(
+            apix=analyze_default_apix(run.workdir, run.train_configs, start_folder)
+        )
+        logger.info(
+            "%s has no volume of analyze's: decodes follow its defaults (%s).",
+            run.workdir,
+            options.describe(),
+        )
+
+        return options
+
+    path, z = probe
+    work_dir = make_tempdir(prefix="cryodrgn_decode_probe_")
+    try:
+        probe_args = (_decode_raw_volume, run, path, z, _full_box(run), work_dir)
+        options, reproduced = decode_workers.call(0, _options_in_a_worker, *probe_args)
+    except Exception as err:  # not kept: the next decode tries again
+        raise RuntimeError(
+            f"Could not work out the options analyze made {path} with, which "
+            f"decodes follow: {err}"
+        ) from err
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    if reproduced:
+        logger.info(
+            "Decodes of %s follow analyze's %s: %s.",
+            run.workdir,
+            path,
+            options.describe(),
+        )
+    else:
+        logger.warning(
+            "A decode of the point of analyze's %s does not reproduce it: "
+            "decodes follow its header only (%s).",
+            path,
+            options.describe(),
+        )
+
+    return options
+
+
+def _options_in_a_worker(decode, run: DecodeRun, path: str, z, full_box, work_dir):
+    """In a decode worker: the options analyze made the volume ``path`` with, and
+    whether they reproduce it, worked out as ``options_from_analyze_volume`` does from
+    decodes of its point ``z`` by ``decode`` (``_decode_raw_volume``, or a test's
+    stand-in) in ``work_dir``.
+    """
+    return options_from_analyze_volume(
+        path,
+        lambda apix, downsample: decode(
+            run, z, apix=apix, downsample=downsample, work_dir=work_dir
+        ),
+        full_box=full_box,
+    )
+
+
+def _decode_raw_volume(
+    run: DecodeRun,
+    z: np.ndarray,
+    *,
+    apix: float,
+    downsample: int | None,
+    work_dir: str | None = None,
+) -> np.ndarray:
+    """The volume at ``z`` as ``cryodrgn eval_vol`` makes it before it processes it,
+    at this pixel size and box, on the GPU of the decode worker it runs in (the CPU
+    without one), written for a moment in a folder of ``work_dir``.
+    """
+    import torch
+
+    device = 0 if torch.cuda.is_available() else None
+
+    if _is_drgnai_config(run.train_configs):
+        from cryodrgn import models_ai as models
+
+        vg = _drgnai_volume_generator(run, device_id=device or 0)
+        vol = models.eval_volume_method(
+            vg.hypervolume,
+            vg.lattice,
+            vg.zdim,
+            vg.data_norm,
+            zval=np.asarray(z),
+            radius=vg.radius_mask,
+        )
+
+        return vol.cpu().numpy().astype(np.float32)
+
+    from cryodrgn.commands import eval_vol
+    from cryodrgn.mrcfile import parse_mrc
+
+    with tempfile.TemporaryDirectory(
+        prefix="cryodrgn_decode_probe_", dir=work_dir or session_root()
+    ) as out_dir:
+        zfile = os.path.join(out_dir, "z_values.txt")
+        np.savetxt(zfile, np.asarray(z, dtype=np.float64).reshape(1, -1))
+        argv = [
+            os.path.join(run.workdir, f"weights.{run.epoch}.pkl"),
+            "--config",
+            _config_yaml_path(run.workdir),
+            "--zfile",
+            zfile,
+            "-o",
+            out_dir,
+            "--Apix",
+            f"{apix}",
+        ]
+
+        if downsample:
+            argv += ["-d", f"{downsample}"]
+
+        if device is not None:
+            argv += ["--device", f"{device}"]
+
+        parser = argparse.ArgumentParser()
+        eval_vol.add_args(parser)
+        eval_vol.main(parser.parse_args(argv))
+        vol, _ = parse_mrc(os.path.join(out_dir, "vol_001.mrc"))
+
+        return np.asarray(vol, dtype=np.float32)
+
+
 def _decode_z_values_classic(
-    exp: DashboardExperiment,
+    run: DecodeRun,
     z_values: np.ndarray,
     out_dir: str,
     device: int = 0,
@@ -463,24 +790,23 @@ def _decode_z_values_classic(
     from cryodrgn import analysis
 
     os.makedirs(out_dir, exist_ok=True)
-    zdim = int(exp.z.shape[1])
-    z_values = _coerce_z_decode_matrix(z_values, zdim)
+    z_values = _coerce_z_decode_matrix(z_values, run.zdim)
     zfile = os.path.join(out_dir, f"z_values_{int(vol_start_index):04d}.txt")
     np.savetxt(zfile, z_values)
-    weights = os.path.join(exp.workdir, f"weights.{exp.epoch}.pkl")
-    cfg = _config_yaml_path(exp.workdir)
+    weights = os.path.join(run.workdir, f"weights.{run.epoch}.pkl")
+    cfg = _config_yaml_path(run.workdir)
     analysis.gen_volumes(
         weights,
         cfg,
         zfile,
         out_dir,
         device=device,
-        Apix=1.0,
         vol_start_index=vol_start_index,
+        **run.options.gen_volumes_kwargs(),
     )
 
 
-def _drgnai_volume_generator(exp: DashboardExperiment, device_id: int = 0):
+def _drgnai_volume_generator(run: DecodeRun, device_id: int = 0):
     """Build a DRGN-AI ``VolumeGenerator`` from checkpoint + train config."""
     import torch
 
@@ -488,7 +814,7 @@ def _drgnai_volume_generator(exp: DashboardExperiment, device_id: int = 0):
     from cryodrgn.analysis_drgnai import VolumeGenerator
     from cryodrgn.lattice import Lattice
 
-    ckpt_path = os.path.join(exp.workdir, f"weights.{exp.epoch}.pkl")
+    ckpt_path = os.path.join(run.workdir, f"weights.{run.epoch}.pkl")
     try:
         checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     except TypeError:
@@ -510,26 +836,27 @@ def _drgnai_volume_generator(exp: DashboardExperiment, device_id: int = 0):
     )
     zdim = int(checkpoint["hypervolume_params"]["z_dim"])
     radius_mask = checkpoint.get("output_mask_radius")
-    tc = exp.train_configs
+    tc = run.train_configs
     data_norm = (
         float(tc.get("data_norm_mean", 0.0)),
         float(tc.get("data_norm_std", 1.0)),
     )
+    # As analyze makes a DRGN-AI run's volumes: of its options, only these two count.
     vg = VolumeGenerator(
         hypervolume,
         lattice,
         zdim,
-        invert=False,
+        invert=run.options.invert,
         radius_mask=radius_mask,
         data_norm=data_norm,
         vol_start_index=1,
-        apix=1.0,
+        apix=run.options.apix,
     )
     return vg
 
 
 def _decode_z_values_drgnai(
-    exp: DashboardExperiment,
+    run: DecodeRun,
     z_values: np.ndarray,
     out_dir: str,
     *,
@@ -541,9 +868,8 @@ def _decode_z_values_drgnai(
     from cryodrgn.mrcfile import write_mrc
 
     os.makedirs(out_dir, exist_ok=True)
-    zdim = int(exp.z.shape[1])
-    z_values = _coerce_z_decode_matrix(z_values, zdim)
-    vg = _drgnai_volume_generator(exp, device_id=device)
+    z_values = _coerce_z_decode_matrix(z_values, run.zdim)
+    vg = _drgnai_volume_generator(run, device_id=device)
     vol_start_index = int(vol_start_index)
     for i, z in enumerate(z_values):
         out_mrc = "{}/{}{:03d}.mrc".format(out_dir, "vol_", i + vol_start_index)
@@ -561,16 +887,16 @@ def _decode_z_values_drgnai(
 
 
 def _decode_z_values_worker(
-    exp: DashboardExperiment,
+    run: DecodeRun,
     z_values: np.ndarray,
     out_dir: str,
     *,
     device: int = 0,
     vol_start_index: int = 1,
 ) -> None:
-    if _is_drgnai_config(exp.train_configs):
+    if _is_drgnai_config(run.train_configs):
         _decode_z_values_drgnai(
-            exp,
+            run,
             z_values,
             out_dir,
             device=device,
@@ -578,12 +904,76 @@ def _decode_z_values_worker(
         )
     else:
         _decode_z_values_classic(
-            exp,
+            run,
             z_values,
             out_dir,
             device=device,
             vol_start_index=vol_start_index,
         )
+
+
+def _decode_in_a_worker(
+    decode, run: DecodeRun, z_values, out_dir: str, vol_start_index: int, shared: bool
+) -> None:
+    """In a decode worker: ``decode`` (``_decode_z_values_worker``, or a test's
+    stand-in) of ``z_values`` into ``out_dir`` on the worker's GPU (the CPU without
+    one), the volumes numbered from ``vol_start_index``. A share of a decode on several
+    GPUs (``shared``) is written to a folder of its own and moved in once whole.
+
+    A request that fails removes its folder: a decode of it that starts after that
+    does nothing, rather than make the folder again (eval_vol makes the folder it
+    writes to), which would be left behind.
+    """
+    if not os.path.isdir(out_dir):
+        return
+
+    import torch
+
+    device = 0 if torch.cuda.is_available() else None  # the one GPU the worker sees
+
+    if not shared:
+        decode(run, z_values, out_dir, device=device, vol_start_index=vol_start_index)
+
+        return
+
+    work_dir = tempfile.mkdtemp(prefix="cryodrgn_decode_", dir=out_dir)
+    try:
+        decode(run, z_values, work_dir, device=device, vol_start_index=vol_start_index)
+        for name in os.listdir(work_dir):
+            if name.endswith(".mrc"):
+                os.replace(os.path.join(work_dir, name), os.path.join(out_dir, name))
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def start_decode_workers(exp: DashboardExperiment) -> None:
+    """Start the decode worker of each GPU as a page that decodes the run ``exp``
+    opens, in the background, and have it import what the run's decodes import: the
+    first decode then waits for none of them. Each GPU's: a path is shared out between
+    them all, and waits for the last. (On two H100s, a first path took 6.3 s with no
+    worker started, 3.8 s with the first GPU's only, and 1.4 s with both; the next
+    ones 0.45 s.) CUDA starts with the first decode: a context would hold some 500 MiB
+    of each GPU, for the 0.15 s it saves.
+    """
+    drgnai = _is_drgnai_config(exp.train_configs)
+    for gpu in range(cuda_gpu_count_for_decode()):
+        decode_workers.start(gpu, _ready_to_decode, drgnai)
+
+
+def _ready_to_decode(drgnai: bool) -> None:
+    """In a decode worker: import what a decode of a DRGN-AI run (``drgnai``), or of
+    a run of cryoDRGN's, imports.
+    """
+    if drgnai:
+        from cryodrgn import analysis_drgnai  # noqa: F401
+    else:
+        from cryodrgn import analysis  # noqa: F401
+
+
+def _decode_on_the_first_gpu(run: DecodeRun, z_values, mrc_dir: str) -> None:
+    """Decode ``z_values`` into ``mrc_dir`` in the decode worker of the first GPU."""
+    whole = (_decode_z_values_worker, run, z_values, mrc_dir, 1, False)
+    decode_workers.call(0, _decode_in_a_worker, *whole)
 
 
 def _decode_z_values_parallel_impl(
@@ -592,49 +982,26 @@ def _decode_z_values_parallel_impl(
     mrc_dir: str,
     n_gpus: int,
 ) -> None:
-    import joblib
-
-    zdim = int(exp.z.shape[1])
-    z_values = _coerce_z_decode_matrix(z_values, zdim)
+    """Decode ``z_values`` into ``mrc_dir``, shared out between the decode workers of
+    ``n_gpus`` GPUs in runs of neighbours, a share for each GPU.
+    """
+    run = DecodeRun.of(exp)  # what goes to the workers: not the loaded run
+    z_values = _coerce_z_decode_matrix(z_values, run.zdim)
     chunks = [c for c in np.array_split(z_values, n_gpus) if len(c)]
     if len(chunks) <= 1:
-        _decode_z_values_worker(exp, z_values, mrc_dir, device=0, vol_start_index=1)
+        _decode_on_the_first_gpu(run, z_values, mrc_dir)
+
         return
 
     os.makedirs(mrc_dir, exist_ok=True)
+    calls = []
     vol_start = 1
-    tasks: list[tuple[int, np.ndarray, int]] = []
-    for device_id, chunk in enumerate(chunks):
-        tasks.append((device_id, chunk, vol_start))
+    for gpu, chunk in enumerate(chunks):
+        # Looked up now, as a test may have put a stand-in in its place.
+        share = (_decode_z_values_worker, run, chunk, mrc_dir, vol_start, True)
+        calls.append((gpu, _decode_in_a_worker, share, {}))
         vol_start += len(chunk)
-
-    def _run_parallel_decode(
-        device_id: int, chunk: np.ndarray, vol_start_index: int
-    ) -> None:
-        work_dir = tempfile.mkdtemp(prefix="cryodrgn_decode_", dir=mrc_dir)
-        try:
-            _decode_z_values_worker(
-                exp,
-                chunk,
-                work_dir,
-                device=device_id,
-                vol_start_index=vol_start_index,
-            )
-            for name in os.listdir(work_dir):
-                if not name.endswith(".mrc"):
-                    continue
-                src = os.path.join(work_dir, name)
-                dst = os.path.join(mrc_dir, name)
-                if os.path.exists(dst):
-                    os.remove(dst)
-                shutil.move(src, dst)
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
-
-    joblib.Parallel(n_jobs=len(tasks))(
-        joblib.delayed(_run_parallel_decode)(device_id, chunk, vol_start_index)
-        for device_id, chunk, vol_start_index in tasks
-    )
+    decode_workers.call_each(calls)
 
 
 def _sorted_vol_mrc_paths(mrc_dir: str, n_take: int) -> list[str]:
@@ -668,16 +1035,37 @@ def _decode_z_values_to_vol_paths(
 
     def _decode() -> None:
         if n_gpus <= 1:
-            _decode_z_values_worker(exp, z_values, mrc_dir, device=0, vol_start_index=1)
+            _decode_on_the_first_gpu(DecodeRun.of(exp), z_values, mrc_dir)
         else:
             _decode_z_values_parallel_impl(exp, z_values, mrc_dir, n_gpus)
 
     if progress_token:
-        volume_job_progress_register(progress_token, n_total, n_gpus, "decode")
+        # The GPUs the decode keeps busy: one share of neighbours a GPU.
+        used = max(1, min(n_gpus, n_total))
+        volume_job_progress_register(progress_token, n_total, used, "decode")
         _run_decode_with_mrc_progress(mrc_dir, n_total, progress_token, _decode)
     else:
         _decode()
     return _sorted_vol_mrc_paths(mrc_dir, n_total)
+
+
+def _remove_decode_folder(folder: str) -> None:
+    """Remove the folder of a request's decode once the request has failed. A decode
+    may still be writing in it (a path drawn as it decodes is answered before its
+    decode ends), so the folder is first moved aside: the decode's next volume then
+    finds no folder and fails. Removed where it is, the folder would be kept by a
+    volume written after its files were listed, and filled with the rest of the path.
+    """
+    aside = f"{folder}.removed"
+    try:
+        os.rename(folder, aside)
+    except OSError:  # gone already, or it cannot be moved: removed where it is
+        aside = folder
+
+    shutil.rmtree(aside, ignore_errors=True)
+
+    if os.path.isdir(aside):  # a volume that was being opened as the folder moved
+        shutil.rmtree(aside, ignore_errors=True)
 
 
 def generate_trajectory_volume_b64_list(
@@ -710,7 +1098,7 @@ def generate_trajectory_volume_b64_list(
     else:
         rows = tuple(range(n_total))
 
-    mrc_dir = tempfile.mkdtemp(prefix="cryodrgn_trajectory_mrc_")
+    mrc_dir = make_tempdir(prefix="cryodrgn_trajectory_mrc_")
     try:
         vol_files = _decode_z_values_to_vol_paths(
             exp, z_values, mrc_dir, progress_token=progress_token
@@ -742,8 +1130,27 @@ def generate_trajectory_volume_b64_list(
         token = _register_vol_mrc_cache(mrc_dir, vol_files, rows)
         return payloads, token
     except Exception:
-        shutil.rmtree(mrc_dir, ignore_errors=True)
+        _remove_decode_folder(mrc_dir)
         raise
+
+
+def _normalize_volume_color_list(
+    volume_colors: Sequence[str | None] | None,
+    n: int,
+) -> list[str | None] | None:
+    """Pad / trim optional per-volume colours to length ``n`` (``None`` = ChimeraX default)."""
+    if volume_colors is None or n < 1:
+        return None
+    out: list[str | None] = []
+    for i in range(n):
+        if i >= len(volume_colors) or volume_colors[i] is None:
+            out.append(None)
+            continue
+        s = str(volume_colors[i]).strip()
+        out.append(s or None)
+    if not any(c is not None for c in out):
+        return None
+    return out
 
 
 def _chimerax_png_bytes_from_mrc_paths(
@@ -753,17 +1160,34 @@ def _chimerax_png_bytes_from_mrc_paths(
     view_matrix_camera: str | None = None,
     view_turns: list[tuple[str, float]] | None = None,
     volume_level: float | None = None,
+    volume_colors: Sequence[str | None] | None = None,
     progress_token: str | None = None,
     rerender: bool = False,
 ) -> tuple[list[bytes], str | None]:
-    """Render ChimeraX PNG bytes from cached ``.mrc`` paths (parallel when ``cpus > 1``)."""
+    """Render ChimeraX PNG bytes from cached ``.mrc`` paths (parallel when ``cpus > 1``).
+
+    Every volume is drawn at one contour level: ``volume_level``, or, when it is
+    ``None``, the level suggested for the first file, which the route's reply brings.
+    """
     if not vol_files:
         return [], None
-    from cryodrgn.dashboard.chimerax_animation import resolve_chimerax_volume_level
+    from cryodrgn.dashboard.chimerax_animation import (
+        mrc_iso_metadata,
+        resolve_chimerax_volume_level,
+    )
 
     level = resolve_chimerax_volume_level(vol_files[0], volume_level)
+    if level is None:
+        # Not ChimeraX's sdLevel 2, a level of each volume's own.
+        try:
+            level = mrc_iso_metadata(vol_files[0])["level"]
+        except Exception:
+            # A first file that cannot be read is left to ChimeraX, which says why.
+            pass
+
     cc = max(1, min(int(chimerax_cpus), 32))
     n_total = len(vol_files)
+    colors = _normalize_volume_color_list(volume_colors, n_total)
 
     def _render(png_dir: str) -> tuple[list[str], str | None]:
         views = [
@@ -771,15 +1195,21 @@ def _chimerax_png_bytes_from_mrc_paths(
                 mrc_path=vf,
                 out_png=os.path.join(png_dir, f"cell_{i}.png"),
                 volume_level=level,
+                volume_color=(colors[i] if colors is not None else None),
                 view_turns=view_turns,
                 view_matrix_camera=view_matrix_camera,
                 report_view_matrix=(i == 0),
             )
             for i, vf in enumerate(vol_files)
         ]
-        return render_landscape_cycle_static_views(views, chimerax_cpus=cc)
+        # One scale and position for every frame: the page crops them all to one box.
+        return render_landscape_cycle_static_views(
+            views, chimerax_cpus=cc, shared_framing=True
+        )
 
-    with tempfile.TemporaryDirectory(prefix="cryodrgn_trajectory_png_") as png_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="cryodrgn_trajectory_png_", dir=session_root()
+    ) as png_dir:
         paths: list[str] = []
         view_matrix: str | None = None
 
@@ -791,7 +1221,7 @@ def _chimerax_png_bytes_from_mrc_paths(
             png_dir,
             n_total,
             progress_token,
-            n_cpus=cc,
+            n_cpus=parallel_jobs(cc, n_total),
             rerender=rerender,
             render_fn=_do_render,
         )
@@ -809,6 +1239,7 @@ def rerender_chimerax_pngs_from_volume_cache(
     view_matrix_camera: str | None = None,
     view_turns: list[tuple[str, float]] | None = None,
     volume_level: float | None = None,
+    volume_colors: Sequence[str | None] | None = None,
     progress_token: str | None = None,
 ) -> tuple[list[bytes], str | None]:
     """Re-render ChimeraX PNGs from a prior trajectory/montage decode cache."""
@@ -820,6 +1251,7 @@ def rerender_chimerax_pngs_from_volume_cache(
         view_matrix_camera=view_matrix_camera,
         view_turns=view_turns,
         volume_level=volume_level,
+        volume_colors=volume_colors,
         progress_token=progress_token,
         rerender=True,
     )
@@ -851,16 +1283,27 @@ def volume_cache_slot_indices(token: str) -> tuple[int, ...]:
 def trajectory_volume_b64_list_from_cache(
     token: str,
     exp: DashboardExperiment,
-) -> list[dict[str, object]]:
-    """Build VTK/slice ``volume_b64`` payloads from a prior decode cache."""
+    *,
+    first: int = 0,
+) -> tuple[list[dict[str, object]], int]:
+    """VTK/slice ``volume_b64`` payloads of a prior decode's cached volumes, from the
+    volume ``first`` on: as many as one reply carries (``VOLUME_REPLY_CHARS``, one at
+    least), and how many volumes the decode has. A page asks for the rest in turn.
+    """
     from cryodrgn.dashboard.volume_slice_viewer import (
+        VOLUME_REPLY_CHARS,
         apply_reconstruction_window,
+        sent_volume_chars,
         vtk_transfer_volume_payload,
     )
     from cryodrgn.mrcfile import parse_mrc
 
     meta = _mrc_cache.require_meta(token)
     vol_files = list(meta["vol_files"])
+
+    if vol_files and not 0 <= first < len(vol_files):
+        raise ValueError(f"first must be from 0 to {len(vol_files) - 1}.")
+
     # Align dense cache order onto trajectory slider slots (partial decode of
     # interiors leaves endpoints out of the MRC cache).
     try:
@@ -870,18 +1313,27 @@ def trajectory_volume_b64_list_from_cache(
     if slot_indices and len(slot_indices) != len(vol_files):
         slot_indices = ()
 
+    if not all(os.path.isfile(vf) for vf in vol_files[first:]):
+        raise ValueError(
+            "Cached volume files are no longer available. Regenerate first."
+        )
+
     payloads: list[dict[str, object]] = []
-    for i, vf in enumerate(vol_files):
-        if not os.path.isfile(vf):
-            raise ValueError(
-                "Cached volume files are no longer available. Regenerate first."
-            )
-        vol, _ = parse_mrc(vf)
+    chars = 0
+    for i in range(first, len(vol_files)):
+        size = sent_volume_chars(vol_files[i])
+
+        if payloads and chars + size > VOLUME_REPLY_CHARS:
+            break
+
+        chars += size
+        vol, _ = parse_mrc(vol_files[i])
         vol = apply_reconstruction_window(np.asarray(vol, dtype=np.float32), exp)
         transfer = vtk_transfer_volume_payload(vol)
         slot_idx = int(slot_indices[i]) if slot_indices else int(i)
         payloads.append({"index": slot_idx, **transfer})
-    return payloads
+
+    return payloads, len(vol_files)
 
 
 def _pipelined_decode_and_chimerax_pngs(
@@ -894,6 +1346,7 @@ def _pipelined_decode_and_chimerax_pngs(
     view_matrix_camera: str | None = None,
     view_turns: list[tuple[str, float]] | None = None,
     volume_level: float | None = None,
+    volume_colors: Sequence[str | None] | None = None,
     progress_token: str | None = None,
     trajectory_slot_indices: list[int] | None = None,
     n_trajectory_total: int | None = None,
@@ -911,6 +1364,7 @@ def _pipelined_decode_and_chimerax_pngs(
     )
     if len(slot_indices) != n_total:
         raise ValueError("trajectory_slot_indices length must match z_values rows.")
+    colors = _normalize_volume_color_list(volume_colors, n_total)
     n_partial_ui = (
         int(n_trajectory_total) if n_trajectory_total is not None else n_total
     )
@@ -924,29 +1378,33 @@ def _pipelined_decode_and_chimerax_pngs(
         volume_job_progress_register_pipeline(
             progress_token,
             n_total,
-            n_gpus=n_gpus,
-            n_cpus=cc,
+            n_gpus=max(1, min(n_gpus, n_total)),  # the GPUs the decode keeps busy
+            n_cpus=n_jobs,
             display_total=progress_display_total,
         )
         volume_job_partial_register(progress_token, n_partial_ui)
 
     decode_exc: list[BaseException] = []
     decode_done = threading.Event()
+    # Once a render has failed, or the decode, no other render starts: the request is
+    # answered with the failure's words.
+    render_failed = threading.Event()
 
     def _decode() -> None:
         try:
             if n_gpus <= 1:
-                _decode_z_values_worker(
-                    exp, z_values, mrc_dir, device=0, vol_start_index=1
-                )
+                _decode_on_the_first_gpu(DecodeRun.of(exp), z_values, mrc_dir)
             else:
                 _decode_z_values_parallel_impl(exp, z_values, mrc_dir, n_gpus)
         except BaseException as err:
             decode_exc.append(err)
+            render_failed.set()
         finally:
             decode_done.set()
 
-    decode_thread = threading.Thread(target=_decode, daemon=True)
+    decode_thread = threading.Thread(
+        target=_decode, daemon=True, name=PIPELINE_DECODE_THREAD
+    )
     decode_thread.start()
 
     scheduled: set[int] = set()
@@ -955,7 +1413,10 @@ def _pipelined_decode_and_chimerax_pngs(
     iso_level: float | None = None
     render_lock = threading.Lock()
     # Lock framing across the batch: one volume bootstraps ``view orient`` and
-    # the resulting camera matrix is reused so every frame shares centering.
+    # the resulting camera matrix is reused so every frame shares centering and
+    # scale. That camera is framed on the grid's box (``fit_grid``), so that frames
+    # drawn in other requests share it too. No frame is cropped on its own: the page
+    # crops them all to one box.
     framing_lock = threading.Lock()
     shared_view_matrix_camera: str | None = view_matrix_camera
     framing_bootstrap_claimed = view_matrix_camera is not None
@@ -963,9 +1424,27 @@ def _pipelined_decode_and_chimerax_pngs(
     if view_matrix_camera is not None:
         framing_ready.set()
 
-    def _render_one(idx: int, mrc_path: str) -> tuple[int, bytes, str | None]:
+    frame_dpi: list[int] = []
+
+    def _frame_dpi(mrc_path: str) -> int:
+        """One size for every frame: worked out once, from the view the request asked
+        for (not from the camera of its first frame, printed to five digits)."""
+        with framing_lock:
+            if not frame_dpi:
+                frame_dpi.append(
+                    cx.trajectory_frame_dpi(
+                        mrc_path,
+                        view_turns=view_turns,
+                        view_matrix_camera=view_matrix_camera,
+                    )
+                )
+
+            return frame_dpi[0]
+
+    def _render_one(idx: int, mrc_path: str) -> tuple[int, bytes | None, str | None]:
         nonlocal shared_view_matrix_camera, view_matrix, framing_bootstrap_claimed
         out_png = os.path.join(png_dir, f"cell_{idx}.png")
+        vol_color = colors[idx] if colors is not None else None
         is_bootstrap = False
         if shared_view_matrix_camera is None:
             with framing_lock:
@@ -973,17 +1452,29 @@ def _pipelined_decode_and_chimerax_pngs(
                     framing_bootstrap_claimed = True
                     is_bootstrap = True
         if is_bootstrap:
-            vm = render_static_png(
-                mrc_path,
-                out_png,
-                dpi=100,
-                volume_level=iso_level,
-                view_turns=view_turns,
-                view_matrix_camera=None,
-                report_view_matrix=True,
-            )
+            try:
+                vm = render_static_png(
+                    mrc_path,
+                    out_png,
+                    dpi=_frame_dpi(mrc_path),
+                    volume_level=iso_level,
+                    volume_color=vol_color,
+                    view_turns=view_turns,
+                    view_matrix_camera=None,
+                    report_view_matrix=True,
+                    fit_grid=True,
+                    crop_content=False,
+                    stop=render_failed,
+                )
+            except BaseException:
+                # No camera will come: the renders waiting for it start no ChimeraX.
+                render_failed.set()
+                framing_ready.set()
+                raise
             cam = None
-            if vm:
+            # A first volume that shows nothing leaves ChimeraX's camera where it was,
+            # perhaps never fitted to a map: then each volume is oriented on its own.
+            if vm and not cx.shows_nothing(out_png):
                 try:
                     cam = chimerax_view_matrix_camera_arg(vm)
                 except ValueError:
@@ -1004,20 +1495,44 @@ def _pipelined_decode_and_chimerax_pngs(
             # Shared camera already includes any seed turns.
             use_turns = None if use_camera is not None else view_turns
 
+        if render_failed.is_set():
+            return idx, None, None
+
         vm = render_static_png(
             mrc_path,
             out_png,
-            dpi=100,
+            dpi=_frame_dpi(mrc_path),
             volume_level=iso_level,
+            volume_color=vol_color,
             view_turns=use_turns,
             view_matrix_camera=use_camera,
             report_view_matrix=False,
+            fit_grid=True,
+            crop_content=False,
+            stop=render_failed,
         )
         with open(out_png, "rb") as fh:
             data = fh.read()
         return idx, data, vm
 
-    pending: dict[Future[tuple[int, bytes, str | None]], int] = {}
+    def _render_unless_one_failed(
+        idx: int, mrc_path: str
+    ) -> tuple[int, bytes | None, str | None]:
+        """``_render_one``, but not once another render of the request has failed,
+        also while it waited for a ChimeraX slot: then no image (``None``).
+        """
+        if render_failed.is_set():
+            return idx, None, None
+
+        try:
+            return _render_one(idx, mrc_path)
+        except cx.RenderSkipped:
+            return idx, None, None
+        except BaseException:
+            render_failed.set()
+            raise
+
+    pending: dict[Future[tuple[int, bytes | None, str | None]], int] = {}
     mrc_stable_sizes: dict[str, int] = {}
 
     def _collect_finished(*, block: bool = False) -> None:
@@ -1034,6 +1549,10 @@ def _pipelined_decode_and_chimerax_pngs(
         for fut in done:
             i, data, vm = fut.result()
             pending.pop(fut, None)
+
+            if data is None:  # not drawn: another render failed, and its error comes
+                continue
+
             with render_lock:
                 rendered[i] = data
                 if vm and view_matrix is None:
@@ -1042,7 +1561,8 @@ def _pipelined_decode_and_chimerax_pngs(
             if progress_token:
                 volume_job_partial_set_image(progress_token, slot_indices[i], data)
 
-    with ThreadPoolExecutor(max_workers=n_jobs) as executor:
+    def _pipeline_loop(executor: ThreadPoolExecutor) -> None:
+        nonlocal iso_level, mrc_stable_sizes
         while len(rendered) < n_total:
             if decode_exc:
                 raise decode_exc[0]
@@ -1069,7 +1589,7 @@ def _pipelined_decode_and_chimerax_pngs(
                 if idx in scheduled or idx < 0 or idx >= n_total:
                     continue
                 scheduled.add(idx)
-                fut = executor.submit(_render_one, idx, mrc_path)
+                fut = executor.submit(_render_unless_one_failed, idx, mrc_path)
                 pending[fut] = idx
 
             _collect_finished()
@@ -1104,6 +1624,19 @@ def _pipelined_decode_and_chimerax_pngs(
                     render_done=len(rendered),
                 )
 
+    executor = ThreadPoolExecutor(max_workers=n_jobs)
+    try:
+        _pipeline_loop(executor)
+    except BaseException:
+        # A render failed, or the decode did: the renders not yet started never do,
+        # and those under way end. The request is answered at once, and its folder
+        # removed: a share of the decode that has not started finds it gone and does
+        # nothing, and one under way stops at its next volume, which it cannot write.
+        render_failed.set()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+
+    executor.shutdown(wait=True)
     vol_files = _sorted_vol_mrc_paths(mrc_dir, n_total)
     png_bytes_list = [rendered[i] for i in range(n_total)]
 
@@ -1127,6 +1660,7 @@ def generate_trajectory_volume_pngs(
     view_matrix_camera: str | None = None,
     view_turns: list[tuple[str, float]] | None = None,
     volume_level: float | None = None,
+    volume_colors: Sequence[str | None] | None = None,
     progress_token: str | None = None,
     pipeline: bool | None = None,
     trajectory_slot_indices: list[int] | None = None,
@@ -1145,14 +1679,14 @@ def generate_trajectory_volume_pngs(
             f"z_values must be (n, {exp.z.shape[1]}); got shape {z_values.shape}"
         )
 
-    mrc_dir = tempfile.mkdtemp(prefix="cryodrgn_trajectory_mrc_")
+    mrc_dir = make_tempdir(prefix="cryodrgn_trajectory_mrc_")
     use_pipeline = (
         trajectory_volume_pipeline_enabled() if pipeline is None else bool(pipeline)
     )
     try:
         if use_pipeline:
             with tempfile.TemporaryDirectory(
-                prefix="cryodrgn_trajectory_png_"
+                prefix="cryodrgn_trajectory_png_", dir=session_root()
             ) as png_dir:
                 (
                     png_bytes_list,
@@ -1167,6 +1701,7 @@ def generate_trajectory_volume_pngs(
                     view_matrix_camera=view_matrix_camera,
                     view_turns=view_turns,
                     volume_level=volume_level,
+                    volume_colors=volume_colors,
                     progress_token=progress_token,
                     trajectory_slot_indices=trajectory_slot_indices,
                     n_trajectory_total=n_trajectory_total,
@@ -1181,7 +1716,7 @@ def generate_trajectory_volume_pngs(
                 volume_job_progress_register(
                     progress_token,
                     len(vol_files),
-                    cc,
+                    parallel_jobs(cc, len(vol_files)),
                     "chimerax",
                     rerender=False,
                 )
@@ -1191,6 +1726,7 @@ def generate_trajectory_volume_pngs(
                 view_matrix_camera=view_matrix_camera,
                 view_turns=view_turns,
                 volume_level=volume_level,
+                volume_colors=volume_colors,
                 progress_token=progress_token,
                 rerender=False,
             )
@@ -1206,7 +1742,7 @@ def generate_trajectory_volume_pngs(
         token = _register_vol_mrc_cache(mrc_dir, vol_files, rows)
         return png_bytes_list, token
     except Exception:
-        shutil.rmtree(mrc_dir, ignore_errors=True)
+        _remove_decode_folder(mrc_dir)
         raise
 
 
@@ -1226,12 +1762,14 @@ def generate_montage_volume_pngs(
     if not rows or any(r < 0 or r >= n for r in rows):
         raise ValueError("Invalid plot row indices for volume generation.")
 
-    mrc_dir = tempfile.mkdtemp(prefix="cryodrgn_explorer_mrc_")
+    mrc_dir = make_tempdir(prefix="cryodrgn_explorer_mrc_")
     try:
         zsel = exp.z[np.asarray(rows, dtype=int)]
         vol_files = _decode_z_values_to_vol_paths(exp, zsel, mrc_dir)
         cc = max(1, min(int(chimerax_cpus), 32))
-        with tempfile.TemporaryDirectory(prefix="cryodrgn_explorer_png_") as png_dir:
+        with tempfile.TemporaryDirectory(
+            prefix="cryodrgn_explorer_png_", dir=session_root()
+        ) as png_dir:
             tasks = [
                 (i, vf, os.path.join(png_dir, f"cell_{i}.png"), 100)
                 for i, vf in enumerate(vol_files)
@@ -1244,5 +1782,5 @@ def generate_montage_volume_pngs(
         token = _register_vol_mrc_cache(mrc_dir, vol_files, tuple(rows))
         return png_bytes_list, token
     except Exception:
-        shutil.rmtree(mrc_dir, ignore_errors=True)
+        _remove_decode_folder(mrc_dir)
         raise

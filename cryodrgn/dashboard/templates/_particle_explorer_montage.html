@@ -79,6 +79,9 @@
       <fieldset id="cryo-explorer-image-cache-fieldset" class="cryo-explorer-montage-group cryo-explorer-montage-group--panel-body">
         <legend class="cryo-explorer-montage-group__legend--visually-hidden">Load particle images into cache to display in grid</legend>
         <div id="cryo-explorer-cache-load-body" class="cryo-explorer-cache-load-body">
+        {% if particle_images_notice %}
+        <p id="particle-images-notice" class="cryo-dash-legend-note">{{ particle_images_notice }}</p>
+        {% endif %}
         <div class="cryo-explorer-load-images-toolbar">
           <label class="cryo-explorer-cache-size-label" for="montage-cache-size-input">
             <span class="cryo-explorer-cache-size-label__text" id="montage-cache-size-label-text">Cache size</span>
@@ -192,6 +195,16 @@
                       </span>
                     </span>
                   </div>
+                  <label id="image-grid-tilt-switch" class="cryo-image-grid-tilt-switch" hidden>
+                    <span class="cryo-image-grid-tilt-switch__text">Choose tilt</span>
+                    <span class="cryo-image-grid-invert-switch">
+                      <input type="checkbox" id="image-grid-tilt-check" role="switch"
+                        aria-label="Choose a tilt image for each particle"/>
+                      <span class="cryo-image-grid-invert-switch__track" aria-hidden="true">
+                        <span class="cryo-image-grid-invert-switch__thumb"></span>
+                      </span>
+                    </span>
+                  </label>
                   <button type="button" id="btn-montage-resample-cache" class="btn cryo-image-grid-resample-btn"
                     aria-label="Randomly reselect 9 grid images" disabled>
                     <span class="cryo-image-grid-resample-btn__label">

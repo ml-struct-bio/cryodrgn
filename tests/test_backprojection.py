@@ -2,8 +2,11 @@ import pytest
 import os
 import shutil
 import argparse
+import logging
+import re
 from cryodrgn.commands import backproject_voxel
 from cryodrgn.commands_utils import plot_fsc
+from cryodrgn.starfile import parse_star
 
 
 # TODO: test different Apix values, both given and found in the CTF file
@@ -221,7 +224,7 @@ class TestTiltBackprojection:
     @pytest.mark.parametrize("indices", [None, "just-5"], indirect=True)
     @pytest.mark.parametrize("ntilts", [None, 5, 20])
     def test_train(
-        self, tmpdir_factory, particles, poses, ctf, indices, datadir, ntilts
+        self, tmpdir_factory, particles, poses, ctf, indices, datadir, ntilts, caplog
     ):
         outdir = self.get_outdir(
             tmpdir_factory, particles, poses, ctf, indices, datadir, ntilts
@@ -248,7 +251,24 @@ class TestTiltBackprojection:
 
         parser = argparse.ArgumentParser()
         backproject_voxel.add_args(parser)
-        backproject_voxel.main(parser.parse_args(args))
+        with caplog.at_level(
+            logging.INFO, logger="cryodrgn.commands.backproject_voxel"
+        ):
+            backproject_voxel.main(parser.parse_args(args))
+
+        # each particle is counted once, however its tilts fall into batches
+        done = [
+            r.getMessage() for r in caplog.records if "Backprojected" in r.getMessage()
+        ]
+        assert len(done) == 1, done
+        npart = int(
+            re.search(r"from ([\d,]+) particles", done[0]).group(1).replace(",", "")
+        )
+        star_df, _ = parse_star(particles.path)
+        nall = star_df["_rlnGroupName"].nunique()
+        assert 0 < npart <= nall
+        if indices.path is None:
+            assert npart == nall
 
         assert os.path.exists(os.path.join(outpath, "backproject.mrc"))
         assert os.path.exists(os.path.join(outpath, "half_map_a.mrc"))

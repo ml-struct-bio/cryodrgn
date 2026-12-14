@@ -2,8 +2,8 @@
 
 Example usage
 -------------
-$ cryodrgn abinit_homo particles.256.txt --ctf ctf.pkl --ind chosen-particles.pkl \
-                                         -o cryodrgn-out/256_abinit-homo
+$ cryodrgn abinit_homo_old particles.256.txt --ctf ctf.pkl --ind chosen-particles.pkl \
+                                             -o cryodrgn-out/256_abinit-homo
 
 """
 import argparse

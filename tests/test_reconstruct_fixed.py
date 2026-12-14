@@ -500,6 +500,9 @@ class TestFixedHetero:
             ]
             anchors += ["35"]
 
+        # The latent spaces of these toy models can leave some particles far from the
+        # rest, so use a dense nearest-neighbor graph to keep every anchor reachable;
+        # `graph_traversal` raises an error when two anchors are not connected
         parser = argparse.ArgumentParser()
         graph_traversal.add_args(parser)
         args = parser.parse_args(
@@ -508,7 +511,7 @@ class TestFixedHetero:
                 "--anchors",
             ]
             + anchors
-            + ["--max-neighbors", "20", "--avg-neighbors", "10"]
+            + ["--max-neighbors", "50", "--avg-neighbors", "50"]
             + [
                 "--outind",
                 os.path.join(outdir, f"graph_traversal_path.{epoch}.txt"),

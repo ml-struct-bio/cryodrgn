@@ -6,8 +6,10 @@ Mirrors ``add_argument_group`` titles and flags from:
 ``--ctf`` and ``--datadir`` are rendered in the template (required row and
 top-row dataset column), not listed here. Other required fields are template-only.
 
-When CLI argument groups change, update this module and
-``command_builder_cli_help`` together so the dashboard stays aligned.
+Each field takes what its option takes in the command's parser: its kind, its choices,
+and its default (the choice pre-selected, or the placeholder shown). When a command's
+arguments change, update this module and ``command_builder_cli_help`` together; the
+dashboard tests compare the schema with the parsers.
 """
 
 from __future__ import annotations
@@ -15,6 +17,8 @@ from __future__ import annotations
 import copy
 import os
 from typing import Any
+
+from markupsafe import Markup
 
 from cryodrgn.dashboard.command_builder_cli_help import (
     attach_help_to_groups,
@@ -29,6 +33,8 @@ from cryodrgn.dashboard.command_builder_cli_help import (
 #   flag_false — append cli[0] when unchecked (default-on feature disabled)
 #   no_amp — checked = omit (use AMP); unchecked = --no-amp
 #   norm2 — two text fields id + "_a" and id + "_b" (values after the flag)
+# A field whose command reads it only in tilt mode has ``enabled_by`` (see
+# ``_TILT_MODE_FIELDS``): until that mode is on the page disables it and leaves it out.
 
 Arg = dict[str, Any]
 
@@ -44,22 +50,23 @@ def default_outdir_for_command(cmd: str, workdir: str | None = None) -> str:
 
 
 def arg_is_num_epochs(arg: object) -> bool:
-    """True for ``-n`` / ``--num-epochs`` (total training epoch count)."""
+    """True for ``-n`` / ``--num-epochs`` (total training epoch count).
+
+    Short flags keep their case: ``-N`` is another option (e.g. a number of volumes).
+    """
     if not isinstance(arg, dict):
         return False
     cli = arg.get("cli")
     if not isinstance(cli, (list, tuple)):
         return False
-    flags = {str(flag).lower() for flag in cli}
-    return "-n" in flags or "--num-epochs" in flags
-
-
-_EPOCH_COUNT_FLAGS = frozenset({"--pose-only-phase"})
+    flags = {str(flag) for flag in cli}
+    return "-n" in flags or "--num-epochs" in {flag.lower() for flag in flags}
 
 
 def arg_is_epoch_denominated(arg: object) -> bool:
-    """True when any CLI flag name contains ``epoch`` (value is a count of epochs)."""
-    if arg_is_num_epochs(arg):
+    """True when a CLI flag name contains ``epoch`` (value is a count of epochs), but
+    not ``per-epoch``: such a value counts something else, added at each epoch."""
+    if arg_is_num_epochs(arg) or arg_is_image_count(arg):
         return False
     if not isinstance(arg, dict):
         return False
@@ -68,9 +75,23 @@ def arg_is_epoch_denominated(arg: object) -> bool:
         return False
     for flag in cli:
         s = str(flag).lower()
-        if s in _EPOCH_COUNT_FLAGS or "epoch" in s:
+        if "epoch" in s and "per-epoch" not in s:
             return True
     return False
+
+
+#: Options that count images without being a batch size.
+_IMAGE_COUNT_FLAGS = frozenset({"--pose-only-phase"})
+
+
+def arg_is_image_count(arg: object) -> bool:
+    """True for an option that counts images seen in training, not a batch size."""
+    if not isinstance(arg, dict):
+        return False
+    cli = arg.get("cli")
+    if not isinstance(cli, (list, tuple)):
+        return False
+    return any(str(flag).lower() in _IMAGE_COUNT_FLAGS for flag in cli)
 
 
 def arg_has_unit_suffix(arg: object) -> bool:
@@ -79,6 +100,7 @@ def arg_has_unit_suffix(arg: object) -> bool:
         arg_is_num_epochs(arg)
         or arg_is_epoch_denominated(arg)
         or arg_is_batch_size_denominated(arg)
+        or arg_is_image_count(arg)
     )
 
 
@@ -176,9 +198,12 @@ def attach_group_descriptions(schema: Schema) -> None:
 
 
 # Argument factories for common patterns
-def _text(id: str, cli: list[str]) -> Arg:
-    """Text widget argument."""
-    return {"id": id, "cli": cli, "w": "text"}
+def _text(id: str, cli: list[str], placeholder: str | None = None) -> Arg:
+    """Text widget argument with optional placeholder."""
+    arg: Arg = {"id": id, "cli": cli, "w": "text"}
+    if placeholder is not None:
+        arg["placeholder"] = placeholder
+    return arg
 
 
 def _num(id: str, cli: list[str], placeholder: str | None = None) -> Arg:
@@ -211,51 +236,6 @@ def _select(id: str, cli: list[str], choices: list[str], **extra: Any) -> Arg:
     return arg
 
 
-# Common argument groups shared across commands
-def _io_logging_group(prefix: str) -> Group:
-    """I/O & logging group shared across training commands."""
-    return _g(
-        "I/O & logging",
-        [
-            _text(f"{prefix}_load", ["--load"]),
-            _flag_false(f"{prefix}_no_analysis", ["--no-analysis"]),
-            _num(f"{prefix}_checkpoint", ["--checkpoint"], "1"),
-            _num(f"{prefix}_log_interval", ["--log-interval"], "1000"),
-            _flag(f"{prefix}_verbose", ["-v"]),
-            _num(f"{prefix}_seed", ["--seed"]),
-            _num(f"{prefix}_shuffle_seed", ["--shuffle-seed"]),
-        ],
-    )
-
-
-def _dataset_loading_group(prefix: str) -> Group:
-    """Dataset loading group shared across training commands."""
-    return _g(
-        "Dataset loading",
-        [
-            _flag(f"{prefix}_uninvert", ["--uninvert-data"]),
-            _flag_false(f"{prefix}_window", ["--no-window"]),
-            _num(f"{prefix}_window_r", ["--window-r"], "0.85"),
-            _text(f"{prefix}_ind", ["--ind"]),
-            _flag(f"{prefix}_lazy", ["--lazy"]),
-            _num(f"{prefix}_shuffler_size", ["--shuffler-size"], "0"),
-        ],
-    )
-
-
-def _pose_sgd_group(prefix: str) -> Group:
-    """Pose SGD group shared across training commands."""
-    return _g(
-        "Pose SGD",
-        [
-            _flag(f"{prefix}_pose_sgd", ["--do-pose-sgd"]),
-            _num(f"{prefix}_pretrain", ["--pretrain"], "1"),
-            _select(f"{prefix}_emb_type", ["--emb-type"], ["s2s2", "quat"]),
-            _num(f"{prefix}_pose_lr", ["--pose-lr"], "1e-4"),
-        ],
-    )
-
-
 ABINIT_GROUPS: list[Group] = [
     _g(
         "Checkpoint & seed",
@@ -270,6 +250,7 @@ ABINIT_GROUPS: list[Group] = [
         "Dataset loading",
         [
             _text("ab_ind", ["--ind"]),
+            _text("ab_tilt_ind", ["--tilt-ind"]),
             _flag("ab_relion31", ["--relion31"]),
             _flag("ab_uninvert", ["--uninvert-data"]),
             _flag("ab_lazy", ["--lazy"]),
@@ -330,6 +311,8 @@ ABINIT_GROUPS: list[Group] = [
                 ["--conf-encoder-optimizer-type"],
                 ["adam"],
             ),
+            _num("ab_lr_rot_table", ["--lr-rot-table"]),
+            _num("ab_lr_trans_table", ["--lr-trans-table"]),
         ],
     ),
     _g(
@@ -404,6 +387,24 @@ ABINIT_GROUPS: list[Group] = [
         ],
     ),
     _g(
+        "Subtomogram averaging",
+        [
+            _flag("ab_subtomogram_averaging", ["--subtomogram-averaging"]),
+            _num("ab_ntilts", ["--ntilts"], "11"),
+            _num("ab_dose_per_tilt", ["-d", "--dose-per-tilt"]),
+            _num("ab_angle_per_tilt", ["-a", "--angle-per-tilt"]),
+            _select("ab_tilt_scheme", ["--tilt-scheme"], ["hagen", "paired"]),
+            _num("ab_ntilts_pose_search", ["--ntilts-pose-search"]),
+            _num("ab_tilt_axis_angle", ["--tilt-axis-angle"], "0"),
+            _flag_false(
+                "ab_dose_exposure_correction", ["--no-dose-exposure-correction"]
+            ),
+            _flag_false(
+                "ab_dose_exposure_pose_search", ["--no-dose-exposure-pose-search"]
+            ),
+        ],
+    ),
+    _g(
         "Normalization & analysis",
         [
             {"id": "ab_norm", "cli": ["--norm"], "w": "norm2"},
@@ -434,7 +435,7 @@ TRAIN_VAE_GROUPS: list[Group] = [
             _num("vae_window_r", ["--window-r"], "0.85"),
             _flag("vae_lazy", ["--lazy"]),
             _num("vae_shuffler_size", ["--shuffler-size"], "0"),
-            _num("vae_num_workers", ["--num-workers"], "0"),
+            _num("vae_num_workers", ["--num-workers"]),
             _num("vae_max_threads", ["--max-threads"], "16"),
         ],
     ),
@@ -446,8 +447,9 @@ TRAIN_VAE_GROUPS: list[Group] = [
             _num("vae_t_emb_dim", ["--t-emb-dim"], "64"),
             _num("vae_tlayers", ["--tlayers"], "3"),
             _num("vae_tdim", ["--tdim"], "1024"),
-            _text("vae_dose_per_tilt", ["-d", "--dose-per-tilt"]),
+            _num("vae_dose_per_tilt", ["-d", "--dose-per-tilt"]),
             _num("vae_angle_per_tilt", ["-a", "--angle-per-tilt"], "3"),
+            _select("vae_tilt_scheme", ["--tilt-scheme"], ["hagen", "paired"]),
         ],
     ),
     _g(
@@ -458,7 +460,7 @@ TRAIN_VAE_GROUPS: list[Group] = [
             _num("vae_wd", ["--wd"], "0"),
             _num("vae_lr", ["--lr"], "1e-4"),
             _text("vae_beta", ["--beta"]),
-            _text("vae_beta_control", ["--beta-control"]),
+            _num("vae_beta_control", ["--beta-control"]),
             {"id": "vae_norm", "cli": ["--norm"], "w": "norm2"},
             _no_amp("vae_use_amp"),
             _flag("vae_multigpu", ["--multigpu"]),
@@ -469,7 +471,7 @@ TRAIN_VAE_GROUPS: list[Group] = [
         [
             _flag("vae_pose_sgd", ["--do-pose-sgd"]),
             _num("vae_pretrain", ["--pretrain"], "1"),
-            _select("vae_emb_type", ["--emb-type"], ["s2s2", "quat"]),
+            _select("vae_emb_type", ["--emb-type"], ["s2s2", "quat"], default="quat"),
             _num("vae_pose_lr", ["--pose-lr"], "3e-4"),
         ],
     ),
@@ -479,7 +481,10 @@ TRAIN_VAE_GROUPS: list[Group] = [
             _num("vae_enc_layers", ["--enc-layers"], "3"),
             _num("vae_enc_dim", ["--enc-dim"], "1024"),
             _select(
-                "vae_encode_mode", ["--encode-mode"], ["conv", "resid", "mlp", "tilt"]
+                "vae_encode_mode",
+                ["--encode-mode"],
+                ["conv", "resid", "mlp", "tilt"],
+                default="resid",
             ),
             _num("vae_enc_mask", ["--enc-mask"]),
             _flag("vae_use_real", ["--use-real"]),
@@ -502,10 +507,13 @@ TRAIN_VAE_GROUPS: list[Group] = [
                     "gaussian",
                     "none",
                 ],
+                default="gaussian",
             ),
             _num("vae_feat_sigma", ["--feat-sigma"], "0.5"),
             _num("vae_pe_dim", ["--pe-dim"]),
-            _select("vae_domain", ["--domain"], ["hartley", "fourier"]),
+            _select(
+                "vae_domain", ["--domain"], ["hartley", "fourier"], default="fourier"
+            ),
             _select("vae_activation", ["--activation"], ["relu", "leaky_relu"]),
         ],
     ),
@@ -551,7 +559,7 @@ TRAIN_NN_GROUPS: list[Group] = [
         [
             _flag("nn_pose_sgd", ["--do-pose-sgd"]),
             _num("nn_pretrain", ["--pretrain"], "5"),
-            _select("nn_emb_type", ["--emb-type"], ["s2s2", "quat"]),
+            _select("nn_emb_type", ["--emb-type"], ["s2s2", "quat"], default="quat"),
             _num("nn_pose_lr", ["--pose-lr"], "1e-4"),
         ],
     ),
@@ -573,9 +581,12 @@ TRAIN_NN_GROUPS: list[Group] = [
                     "gaussian",
                     "none",
                 ],
+                default="gaussian",
             ),
             _num("nn_pe_dim", ["--pe-dim"]),
-            _select("nn_domain", ["--domain"], ["hartley", "fourier"]),
+            _select(
+                "nn_domain", ["--domain"], ["hartley", "fourier"], default="fourier"
+            ),
             _select("nn_activation", ["--activation"], ["relu", "leaky_relu"]),
             _num("nn_feat_sigma", ["--feat-sigma"], "0.5"),
         ],
@@ -631,7 +642,7 @@ TRAIN_DEC_GROUPS: list[Group] = [
         [
             _flag("dec_pose_sgd", ["--do-pose-sgd"]),
             _num("dec_pretrain_pose", ["--pretrain-pose"], "5"),
-            _select("dec_emb_type", ["--emb-type"], ["s2s2", "quat"]),
+            _select("dec_emb_type", ["--emb-type"], ["s2s2", "quat"], default="quat"),
             _num("dec_pose_lr", ["--pose-lr"], "1e-4"),
         ],
     ),
@@ -653,9 +664,12 @@ TRAIN_DEC_GROUPS: list[Group] = [
                     "gaussian",
                     "none",
                 ],
+                default="gaussian",
             ),
             _num("dec_pe_dim", ["--pe-dim"]),
-            _select("dec_domain", ["--domain"], ["hartley", "fourier"]),
+            _select(
+                "dec_domain", ["--domain"], ["hartley", "fourier"], default="fourier"
+            ),
             _select("dec_activation", ["--activation"], ["relu", "leaky_relu"]),
             _num("dec_feat_sigma", ["--feat-sigma"], "0.5"),
         ],
@@ -687,7 +701,7 @@ BACKPROJECT_VOXEL_GROUPS: list[Group] = [
             ),
             _num("bpv_reg_weight", ["--reg-weight"], "1.0"),
             _flag("bpv_output_sumcount", ["--output-sumcount"]),
-            _num("bpv_log_interval", ["--log-interval"], "5000"),
+            _text("bpv_log_interval", ["--log-interval"], "5000"),
         ],
     ),
     _g(
@@ -696,8 +710,9 @@ BACKPROJECT_VOXEL_GROUPS: list[Group] = [
             _flag("bpv_tilt", ["--tilt"]),
             _num("bpv_ntilts", ["--ntilts"], "10"),
             _flag("bpv_force_ntilts", ["--force-ntilts"]),
-            _text("bpv_dose_per_tilt", ["-d", "--dose-per-tilt"]),
+            _num("bpv_dose_per_tilt", ["-d", "--dose-per-tilt"]),
             _num("bpv_angle_per_tilt", ["-a", "--angle-per-tilt"], "3"),
+            _select("bpv_tilt_scheme", ["--tilt-scheme"], ["hagen", "paired"]),
         ],
     ),
 ]
@@ -736,6 +751,14 @@ def _filter_groups_to_help_map(
     return filtered
 
 
+def _set_in_groups(groups: list[Group], changes: dict[str, dict[str, Any]]) -> None:
+    """Change fields, by id, where an old command's parser differs from the command its
+    groups are copied from (its default epochs, widths and domain)."""
+    for g in groups:
+        for a in g["args"]:
+            a.update(changes.get(a["id"], {}))
+
+
 def _build_abinit_het_old_groups() -> list[Group]:
     """Schema for deprecated ``abinit_het_old`` (VAE + hierarchical pose search)."""
     groups = _remap_group_ids(TRAIN_VAE_GROUPS, "vae_", "ahet_")
@@ -760,15 +783,21 @@ def _build_abinit_het_old_groups() -> list[Group]:
     for i, g in enumerate(groups):
         if g["title"] == "Tilt series parameters":
             g["title"] = "Tilt series"
-            g["args"].append(_flag("ahet_enc_only", ["--enc-only"]))
+            g["args"].extend(
+                [
+                    _flag("ahet_enc_only", ["--enc-only"]),
+                    _text("ahet_tilt", ["--tilt"]),
+                    _num("ahet_tilt_deg", ["--tilt-deg"], "45"),
+                ]
+            )
         elif g["title"] == "I/O & logging":
             g["args"].insert(1, _text("ahet_load_poses", ["--load-poses"]))
         elif g["title"] == "Training parameters":
             g["args"].extend(
                 [
-                    _text("ahet_equivariance", ["--equivariance"]),
-                    _num("ahet_eq_start_it", ["--eq-start-it"]),
-                    _num("ahet_eq_end_it", ["--eq-end-it"]),
+                    _num("ahet_equivariance", ["--equivariance"]),
+                    _num("ahet_eq_start_it", ["--eq-start-it"], "100000"),
+                    _num("ahet_eq_end_it", ["--eq-end-it"], "200000"),
                     _num("ahet_l_ramp_epochs", ["--l-ramp-epochs"], "0"),
                     _num("ahet_l_ramp_model", ["--l-ramp-model"], "0"),
                     _num("ahet_reset_model_every", ["--reset-model-every"]),
@@ -781,6 +810,15 @@ def _build_abinit_het_old_groups() -> list[Group]:
             )
             groups.insert(i + 1, pose_search)
             break
+    _set_in_groups(
+        groups,
+        {
+            "ahet_n": {"placeholder": "30"},
+            "ahet_enc_dim": {"placeholder": "256"},
+            "ahet_dec_dim": {"placeholder": "256"},
+            "ahet_domain": {"default": "hartley"},
+        },
+    )
     hm = load_cli_help_maps().get("abinit_het_old", {})
     return _filter_groups_to_help_map(groups, hm)
 
@@ -818,15 +856,28 @@ def _build_abinit_homo_old_groups() -> list[Group]:
         _num("ahom_pretrain_train", ["--pretrain"], "10000"),
         _num("ahom_ps_freq", ["--ps-freq"], "5"),
     ]
+    homo_resets: list[Arg] = [
+        _num("ahom_reset_model_every", ["--reset-model-every"]),
+        _num("ahom_reset_optim_every", ["--reset-optim-every"]),
+        _num("ahom_reset_optim_after_pretrain", ["--reset-optim-after-pretrain"]),
+    ]
     for i, g in enumerate(groups):
         if g["title"] == "I/O & logging":
             g["args"].insert(1, _text("ahom_load_poses", ["--load-poses"]))
         elif g["title"] == "Dataset loading":
             groups.insert(i + 1, tilt)
         elif g["title"] == "Training parameters":
-            g["args"] = homo_train_extra + g["args"]
+            g["args"] = homo_train_extra + g["args"] + homo_resets
             groups.insert(i + 1, pose_search)
             break
+    _set_in_groups(
+        groups,
+        {
+            "ahom_n": {"placeholder": "30"},
+            "ahom_dim": {"placeholder": "256"},
+            "ahom_domain": {"default": "hartley"},
+        },
+    )
     hm = load_cli_help_maps().get("abinit_homo_old", {})
     return _filter_groups_to_help_map(groups, hm)
 
@@ -854,11 +905,11 @@ ANALYZE_GROUPS: list[Group] = [
     _g(
         "Volume post-processing",
         [
-            _text("ana_apix", ["--Apix"]),
+            _num("ana_apix", ["--Apix"]),
             _flag("ana_flip", ["--flip"]),
             _flag("ana_invert", ["--invert"]),
             _num("ana_downsample", ["-d", "--downsample"]),
-            _text("ana_low_pass", ["--low-pass"]),
+            _num("ana_low_pass", ["--low-pass"]),
             _num("ana_crop", ["--crop"]),
             _num("ana_vol_start_index", ["--vol-start-index"], "1"),
         ],
@@ -889,7 +940,7 @@ ANALYZE_LANDSCAPE_GROUPS: list[Group] = [
     _g(
         "Extra arguments for mask generation",
         [
-            _text("alsc_thresh", ["--thresh"]),
+            _num("alsc_thresh", ["--thresh"]),
             _num("alsc_dilate", ["--dilate"], "5"),
             _num("alsc_cosine_edge", ["--cosine-edge"], "0"),
             _text("alsc_mask", ["--mask"]),
@@ -898,7 +949,7 @@ ANALYZE_LANDSCAPE_GROUPS: list[Group] = [
     _g(
         "Extra arguments for clustering",
         [
-            _num("alsc_linkage", ["--linkage"], "average"),
+            _text("alsc_linkage", ["--linkage"], "average"),
             _num("alsc_n_clusters", ["-M"], "10"),
         ],
     ),
@@ -1030,6 +1081,91 @@ _attach_help("analyze", ANALYZE_GROUPS)
 _attach_help("analyze_landscape", ANALYZE_LANDSCAPE_GROUPS)
 _attach_help("analyze_landscape_full", ANALYZE_LANDSCAPE_FULL_GROUPS)
 attach_group_descriptions(COMMAND_BUILDER_SCHEMA)
+
+#: The fields each command reads only in tilt mode (its code ignores them, or refuses
+#: them, otherwise), by what turns that mode on: the field of the switch and, for a
+#: choice, the value that does; a box does when ticked and a text field when filled in.
+#: The old commands' tilt pairs come with ``--tilt``, which abinit_het_old takes only
+#: with ``--encode-mode tilt``. ``abinit --tilt-ind`` is not here: a tilt-series star
+#: file takes it in either mode.
+_TILT_MODE_FIELDS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("ab_subtomogram_averaging", ""): (
+        "ab_ntilts",
+        "ab_dose_per_tilt",
+        "ab_angle_per_tilt",
+        "ab_tilt_scheme",
+        "ab_ntilts_pose_search",
+        "ab_tilt_axis_angle",
+        "ab_dose_exposure_correction",
+        "ab_dose_exposure_pose_search",
+    ),
+    ("vae_encode_mode", "tilt"): (
+        "vae_ntilts",
+        "vae_random_tilts",
+        "vae_t_emb_dim",
+        "vae_tlayers",
+        "vae_tdim",
+        "vae_dose_per_tilt",
+        "vae_angle_per_tilt",
+        "vae_tilt_scheme",
+    ),
+    ("bpv_tilt", ""): (
+        "bpv_ntilts",
+        "bpv_force_ntilts",
+        "bpv_dose_per_tilt",
+        "bpv_angle_per_tilt",
+        "bpv_tilt_scheme",
+    ),
+    ("ahet_encode_mode", "tilt"): ("ahet_tilt",),
+    ("ahet_tilt", ""): ("ahet_enc_only", "ahet_tilt_deg"),
+    ("ahom_tilt", ""): ("ahom_tilt_deg",),
+}
+
+
+def attach_tilt_modes(schema: Schema) -> None:
+    """Give each field of ``_TILT_MODE_FIELDS`` its ``enabled_by``: ``{"id": ...}`` and,
+    for a choice, ``"value"``; and each group holding such fields a ``mode_note`` that
+    says what they need, naming the group of a switch kept elsewhere (HTML, its
+    options set as code)."""
+    mode_of = {
+        field_id: mode
+        for mode, field_ids in _TILT_MODE_FIELDS.items()
+        for field_id in field_ids
+    }
+    code = Markup("<code>{}</code>").format  # options are set as code on the page
+    for groups in schema.values():
+        group_of = {a["id"]: g for g in groups for a in g["args"]}
+        arg_of = {a["id"]: a for g in groups for a in g["args"]}
+        for g in groups:
+            waiting: dict[tuple[str, str], list[str]] = {}
+            for a in g["args"]:
+                if a["id"] in mode_of:
+                    switch, value = mode_of[a["id"]]
+                    a["enabled_by"] = {
+                        "id": switch,
+                        **({"value": value} if value else {}),
+                    }
+                    waiting.setdefault((switch, value), []).append(a["cli"][0])
+            notes = []
+            for (switch, value), options in waiting.items():
+                needs = code(f"{arg_of[switch]['cli'][0]} {value}".strip())
+                elsewhere = group_of[switch] is not g
+                if elsewhere:
+                    needs += f" ({group_of[switch]['title']})"
+                if len(options) == 1:
+                    notes.append(Markup("{} needs {}.").format(code(options[0]), needs))
+                elif len(options) == len(g["args"]) - (not elsewhere):
+                    which = "These" if elsewhere else "The other"
+                    notes.append(Markup("{} options need {}.").format(which, needs))
+                else:
+                    listed = Markup(", ").join(map(code, options[:-1]))
+                    listed += Markup(" and ") + code(options[-1])
+                    notes.append(Markup("{} need {}.").format(listed, needs))
+            if notes:
+                g["mode_note"] = Markup(" ").join(notes)
+
+
+attach_tilt_modes(COMMAND_BUILDER_SCHEMA)
 
 
 def _required_field_titles(

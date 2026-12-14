@@ -23,6 +23,8 @@ For any feedback, questions, or bugs, please file a Github issue or start a Gith
 
 * [NEW] end-to-end interactive dashboard web application for visualizing cryoDRGN results
         launched with `cryodrgn dashboard`
+* tilt-reconstruction extension for cryoDRGN-AI *ab initio* with `cryodrgn abinit --subtomogram-averaging`
+* 3-4x faster implementation of pose search and 2x faster SGD epochs in `cryodrgn abinit`
 * [NEW] [command builder page](https://ml-struct-bio.github.io/cryodrgn/) for assembling
         cryoDRGN commands in your browser
 * [NEW] `cryodrgn_utils parse_warptools` command to help process WarpTools `.star` files into cryoDRGN-compatible inputs
@@ -35,7 +37,7 @@ A full list of cryoDRGN version updates can be found at our
 ## Installation
 
 `cryodrgn` may be installed via `pip`, and we recommend installing `cryodrgn` in a clean conda environment.
-Our package is compatible with Python versions 3.10 through 3.14;
+Our package is compatible with Python versions 3.10 through 3.15;
 we recommend using the latest available Python version:
 
     # Create and activate conda environment

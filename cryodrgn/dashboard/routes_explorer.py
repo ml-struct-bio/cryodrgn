@@ -177,7 +177,9 @@ _LEAD_LATENT_3D = (
 def index():
     """Landing page: feature flags and links.
 
-    Depends on workdir / GPU / landscape outputs.
+    Depends on workdir / GPU / landscape outputs. When the run in use fails to load, it
+    says why, with no card of the run active (``_answer_without_the_run``); the
+    navigation bar keeps its menus of run folders and epochs.
     """
     if not active_workdir(current_app):
         return render_template(
@@ -190,6 +192,20 @@ def index():
             exp_epoch=0,
             command_builder_only=True,
         )
+
+    load_error = getattr(g, "dashboard_load_error", None)
+
+    if load_error is not None:
+        return render_template(
+            "index.html",
+            can_images=False,
+            zdim=0,
+            show_trajectory_creator=False,
+            landscape_volpca_active=False,
+            landscape_full_3d_active=False,
+            run_load_error=load_error,
+        )
+
     e: DashboardExperiment = g.dashboard_exp
     zdim = int(e.z.shape[1])
     landscape_full_3d_active = landscape_full_3d_ready(e.workdir, e.epoch)
@@ -208,11 +224,12 @@ def index():
 def command_builder_page():
     """CryoDRGN CLI command builder.
 
-    Optional experiment defaults when a workdir is selected.
+    Optional experiment defaults when a workdir is selected, and its run loads (none
+    when it fails to: ``PAGES_WITHOUT_THE_RUN``).
     """
     e: DashboardExperiment | None = None
     if active_workdir(current_app):
-        e = g.dashboard_exp
+        e = getattr(g, "dashboard_exp", None)
     return render_template(
         "command_builder.html",
         **command_builder_template_kwargs(e),

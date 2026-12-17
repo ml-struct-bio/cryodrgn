@@ -21,10 +21,12 @@ Loading and switching runs:
   A ``--kmeans K`` that no analysis has, which the command refuses before it prints the
   link.
 - An ``-e N`` that cannot be opened, replaced with a warning. A run folder removed while
-  a browser shows it. A browser whose run fails to load switching away. An epoch chosen
-  as the first request after a restart. Two dashboards of one process started in two
-  folders on one run. A run folder named with brackets. A run without CTF parameters
-  whose datadir is gone.
+  a browser shows it. A run that fails to load (its CTF file moved): its pages lead to
+  the landing page, which says why and keeps the menus to leave it, the command builder
+  opens without it, and the scripts of its pages get the reason. A browser whose run
+  fails to load switching away. An epoch chosen as the first request after a restart.
+  Two dashboards of one process started in two folders on one run. A run folder named
+  with brackets. A run without CTF parameters whose datadir is gone.
 
 The navigation bar: the epochs its menu offers meanwhile, and with ``--kmeans K``.
 
@@ -61,6 +63,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import html
 import http.client
 import json
 import os
@@ -260,6 +263,16 @@ def landing_page_of(app, browser):
         context.close()
 
 
+def run_error_shown(reply) -> str | None:
+    """The reason a landing page gives for the run in use failing to load, as a user
+    reads it, or None when it gives none.
+    """
+    page = reply.get_data(as_text=True)
+    found = re.search(r'class="landing-run-error-reason">(.*?)</p>', page, re.S)
+
+    return html.unescape(found.group(1)) if found else None
+
+
 def runs_held(parent) -> set:
     """The runs under ``parent`` the server has loaded, as ``(folder name, epoch)``."""
     return {
@@ -428,6 +441,57 @@ class TestSwitchingRunAndEpoch:
         said = landing.nav.choose_epoch_refused(2)
         assert said == f"Could not switch the epoch: {message}"
         assert landing.state() == before
+        assert runs_held(two_runs) == {("first", 3)}
+
+    def test_a_run_that_fails_to_load_is_left_from_the_landing_page_that_says_why(
+        self, browser_page, two_runs_url, two_runs
+    ) -> None:
+        """Every page of the browser answered Internal Server Error, with no menu to
+        leave the run: the user had to restart the dashboard."""
+        landing = LandingPage(browser_page, two_runs_url).open()
+        landing.nav.choose_run("first")
+        landing.open_card("Particle explorer")
+        nav = NavigationBar.of_open_page(browser_page, two_runs_url, plot_id="scatter")
+
+        # The CTF file of the second run has moved since it was trained.
+        config = two_runs / "second" / "config.yaml"
+        trained = config.read_text(encoding="utf-8")
+        moved = str(two_runs / "moved" / "ctf.pkl")
+        config.write_text(
+            with_its_ctf_moved(two_runs / "second", moved), encoding="utf-8"
+        )
+        try:
+            landing = nav.choose_run_that_fails_to_load("second")
+            state = landing.state()
+            said = landing.run_error()
+        finally:
+            config.write_text(trained, encoding="utf-8")
+
+        # The explorer has sent the browser to the landing page, which says why; only
+        # the command builder opens, and the bar still offers the runs and the epochs.
+        missing = f"No such file or directory: {moved!r}"
+        cards = state["cards"]
+        bar = state["nav"]
+        assert (browser_page.url, said) == (
+            f"{two_runs_url}/",
+            f"FileNotFoundError: [Errno 2] {missing}",
+        )
+        assert {title: c["opens"] for title, c in cards.items() if c["opens"]} == {
+            "Command builder": "/command-builder"
+        }
+        assert {c["note"] for c in cards.values() if not c["opens"]} == {
+            "Opens once the run in use loads."
+        }
+        assert (bar["runs"], bar["run"], bar["epochs"]) == (
+            ["first", "second"],
+            "second",
+            [2],
+        )
+
+        # The user picks the first run again, and its pages open.
+        landing.nav.choose_run("first")
+        assert landing.run_error() is None
+        assert landing.active_cards()["Particle explorer"] == "/explorer"
         assert runs_held(two_runs) == {("first", 3)}
 
 
@@ -1140,6 +1204,28 @@ def plain_run(dashboard_workdir, tmp_path_factory) -> str:
     return linked_run(dashboard_workdir, tmp_path_factory.mktemp("plain") / "run")
 
 
+def with_its_ctf_moved(run, moved: str) -> str:
+    """The ``config.yaml`` of ``run`` as text, naming ``moved`` for its CTF file."""
+    with open(os.path.join(run, "config.yaml"), encoding="utf-8") as fh:
+        dataset = yaml.safe_load(fh)["dataset_args"]
+
+    return config_of(run, dataset_args={**dataset, "ctf": moved})
+
+
+@pytest.fixture(scope="module")
+def ctf_moved(dashboard_workdir, tmp_path_factory) -> tuple[str, str]:
+    """A run whose CTF file has moved since it was trained, and the reason it fails to
+    load with, as the dashboard gives it."""
+    moved = str(tmp_path_factory.mktemp("moved") / "ctf.pkl")
+    run = linked_run(
+        dashboard_workdir,
+        tmp_path_factory.mktemp("ctf_moved") / "run",
+        own={"config.yaml": with_its_ctf_moved(dashboard_workdir, moved)},
+    )
+
+    return run, f"FileNotFoundError: [Errno 2] No such file or directory: {moved!r}"
+
+
 @pytest.fixture(scope="module")
 def flat_run(tmp_path_factory) -> str:
     """A run with two latent dimensions and 60,000 particles (see ``synthetic_run``)."""
@@ -1238,6 +1324,49 @@ class TestPagesAndTheirAddresses:
         monkeypatch.chdir(tmp_path)
         reply = dash_app.create_app(workdir=None).test_client().get(address)
         assert (reply.status_code, reply.headers.get("Location")) == (status, leads_to)
+
+    @pytest.mark.parametrize(
+        "address, status, leads_to",
+        [
+            ("/", 200, None),
+            ("/command-builder", 200, None),
+            ("/abinit-builder", 302, "/command-builder"),
+            ("/explorer", 302, "/"),
+            ("/pairplot", 302, "/"),
+            ("/latent-3d", 302, "/"),
+            ("/trajectory", 302, "/"),
+            ("/landscape-volpca", 302, "/"),
+            ("/landscape-full-3d", 302, "/"),
+            ("/filter", 302, "/"),
+            ("/vendor/plotly.min.js", 200, None),
+            ("/no/such/page", 404, None),
+        ],
+    )
+    def test_a_run_that_fails_to_load_opens_only_the_landing_page_and_the_builder(
+        self, ctf_moved, monkeypatch, address, status, leads_to
+    ) -> None:
+        """Every page answered Internal Server Error, the landing page included, with no
+        menu to leave the run. It now says why (``TestSwitchingRunAndEpoch``)."""
+        run, _ = ctf_moved
+        app = dash_app.create_app(workdir=run)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        reply = app.test_client().get(address)
+        assert (reply.status_code, reply.headers.get("Location")) == (status, leads_to)
+
+    def test_a_script_of_a_page_whose_run_fails_to_load_gets_the_reason(
+        self, ctf_moved, monkeypatch
+    ) -> None:
+        """It got an Internal Server Error page, which it cannot read."""
+        run, reason = ctf_moved
+        app = dash_app.create_app(workdir=run)
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
+        client = app.test_client()
+        replies = [
+            client.get("/api/scatter?x=UMAP1&y=UMAP2"),
+            client.post("/api/pairplot", json={}),
+        ]
+        said = {"error": f"Could not load the run in {run}: {reason}"}
+        assert [(r.status_code, r.get_json()) for r in replies] == [(500, said)] * 2
 
 
 @pytest.fixture(scope="class")
@@ -2347,14 +2476,17 @@ class TestSwitchingRoutes:
         switched = client.post(f"/api/{route}", json=body)
         landing_page = client.get("/")
         assert {
-            "its run": failed.status_code,
+            "its run": (failed.status_code, run_error_shown(failed)),
             "the switch": switched.status_code,
-            "the run it switched to": landing_page.status_code,
+            "the run it switched to": (
+                landing_page.status_code,
+                run_error_shown(landing_page),
+            ),
             "held": runs_held(runs),
         } == {
-            "its run": 500,
+            "its run": (200, "EOFError: Ran out of input"),
             "the switch": 200,
-            "the run it switched to": 200,
+            "the run it switched to": (200, None),
             "held": {shown},
         }
 
@@ -2375,7 +2507,7 @@ class TestSwitchingRoutes:
         assert (chosen.status_code, shown) == (200, os.path.join(run, "analyze.1"))
 
     def test_a_run_started_while_its_only_analysis_is_under_way_says_what_is_missing(
-        self, dashboard_workdir, tmp_path
+        self, dashboard_workdir, tmp_path, monkeypatch
     ) -> None:
         """Its pages failed with "No z.N.pkl epochs in workdir." (The folder menu's
         words for such a run are in the test of a run that cannot be loaded.)
@@ -2383,23 +2515,22 @@ class TestSwitchingRoutes:
         run = linked_run(dashboard_workdir, tmp_path / "run", epochs=())
         analysis_under_way(run, dashboard_workdir, ANALYZE_EPOCH)
         app = dash_app.create_app(workdir=run)
-        app.testing = True  # the error reaches the test
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
         missing = (
             f"No epoch of {run} has an analysis with k-means outputs yet (is cryodrgn "
             "analyze still running?)"
         )
-        with pytest.raises(RuntimeError, match=re.escape(missing)):
-            app.test_client().get("/")
+        assert run_error_shown(app.test_client().get("/")) == f"RuntimeError: {missing}"
 
     def test_a_run_whose_folder_is_removed_says_it_has_no_analysed_epoch_any_more(
-        self, dashboard_workdir, tmp_path
+        self, dashboard_workdir, tmp_path, monkeypatch
     ) -> None:
         """Its pages asked whether cryodrgn analyze was still running."""
         runs = tmp_path / "runs"
         gone = linked_run(dashboard_workdir, runs / "gone")
         other = linked_run(dashboard_workdir, runs / "other")
         app = on_folder(runs)
-        app.testing = True  # the error reaches the test
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
         mine, theirs = app.test_client(), app.test_client()
         assert mine.post("/api/set_workdir", json={"workdir": gone}).status_code == 200
         assert mine.get("/").status_code == 200
@@ -2407,8 +2538,7 @@ class TestSwitchingRoutes:
         assert picked.status_code == 200
         shutil.rmtree(gone)
         missing = f"{gone} has no analysed epoch (z.N.pkl beside analyze.N/) any more."
-        with pytest.raises(RuntimeError, match=re.escape(missing)):
-            mine.get("/")
+        assert run_error_shown(mine.get("/")) == f"RuntimeError: {missing}"
 
     def test_a_run_picked_in_the_folder_menu_stays_open_while_an_epoch_is_analysed(
         self, dashboard_workdir, tmp_path, monkeypatch
@@ -2548,7 +2678,7 @@ class TestSwitchingRoutes:
         )
 
     def test_a_switch_before_the_analysis_in_use_is_removed_does_not_move_the_browser(
-        self, dashboard_workdir, tmp_path
+        self, dashboard_workdir, tmp_path, monkeypatch
     ) -> None:
         """Another browser's switch dropped the run in use while its analysis could
         still be loaded. Once that analysis was removed to be made again, the pages
@@ -2557,7 +2687,7 @@ class TestSwitchingRoutes:
         """
         run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
         app = dash_app.create_app(workdir=run)  # on its latest epoch
-        app.testing = True  # the error reaches the test
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
         mine, theirs, newcomer = (app.test_client() for _ in range(3))
         assert mine.get("/").status_code == 200
         assert theirs.post("/api/set_epoch", json={"epoch": 1}).status_code == 200
@@ -2567,8 +2697,7 @@ class TestSwitchingRoutes:
             f"The analysis of epoch {ANALYZE_EPOCH} has no k-means outputs now (is "
             "cryodrgn analyze making it again?)"
         )
-        with pytest.raises(RuntimeError, match=re.escape(missing)):
-            mine.get("/")
+        assert run_error_shown(mine.get("/")) == f"RuntimeError: {missing}"
         opened_meanwhile = self.analysis_shown(newcomer)
         analysis_done(analysis, dashboard_workdir)
         assert (
@@ -2578,7 +2707,7 @@ class TestSwitchingRoutes:
         ) == ("analyze.1", f"analyze.{ANALYZE_EPOCH}", "analyze.1")
 
     def test_a_browser_whose_k_means_are_made_again_for_another_k_says_what_makes_them(
-        self, dashboard_workdir, tmp_path
+        self, dashboard_workdir, tmp_path, monkeypatch
     ) -> None:
         """Started with ``--kmeans 5``, another browser's switch dropped the run in use
         while its analysis could still be loaded, and that analysis was then made again
@@ -2587,7 +2716,7 @@ class TestSwitchingRoutes:
         """
         run = linked_run(dashboard_workdir, tmp_path / "run", epochs=(1, ANALYZE_EPOCH))
         app = dash_app.create_app(workdir=run, kmeans=5)  # on its latest epoch
-        app.testing = True  # the error reaches the test
+        monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
         mine, theirs = app.test_client(), app.test_client()
         assert mine.get("/").status_code == 200
         assert theirs.post("/api/set_epoch", json={"epoch": 1}).status_code == 200
@@ -2596,8 +2725,7 @@ class TestSwitchingRoutes:
             f"The analysis of epoch {ANALYZE_EPOCH} has no k-means outputs for k=5 "
             "(cryodrgn analyze --ksample 5 makes them)"
         )
-        with pytest.raises(RuntimeError, match=re.escape(missing)):
-            mine.get("/")
+        assert run_error_shown(mine.get("/")) == f"RuntimeError: {missing}"
 
     def test_a_browser_whose_analysis_is_removed_for_good_moves_once_and_stays(
         self, dashboard_workdir, tmp_path
@@ -3218,9 +3346,10 @@ class TestLoadingARun:
         app = dash_app.create_app(workdir=run)
         monkeypatch.setattr(app.logger, "disabled", True)  # no trace of the failure
         client = app.test_client()
-        assert client.get("/").status_code == 500
+        assert run_error_shown(client.get("/")) == "EOFError: Ran out of input"
         shutil.copyfile(os.path.join(dashboard_workdir, umap), os.path.join(run, umap))
-        assert client.get("/").status_code == 200
+        landing_page = client.get("/")
+        assert (landing_page.status_code, run_error_shown(landing_page)) == (200, None)
 
     def test_requests_that_arrive_together_load_the_run_once(
         self, monkeypatch, plain_run

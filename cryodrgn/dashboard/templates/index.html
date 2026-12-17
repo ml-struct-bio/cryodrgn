@@ -338,19 +338,54 @@
     outline: 2px solid var(--accent, #c4703a);
     outline-offset: 3px;
   }
+  /* The run in use failed to load: why, above the cards (``_answer_without_the_run``). */
+  .landing-run-error {
+    width: var(--landing-cards-width);
+    margin: 0 auto 1rem;
+    padding: 0.7rem 1.1rem;
+    border: 1px solid rgba(140, 29, 64, 0.45);
+    border-left: 6px solid #8c1d40;
+    border-radius: 6px;
+    background: #fff4f6;
+    color: #4a1022;
+    box-sizing: border-box;
+  }
+  .landing-run-error p {
+    margin: 0.2rem 0;
+  }
+  .landing-run-error-title {
+    font-weight: 700;
+  }
+  .landing-run-error-reason {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.92rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
 </style>
 {% endblock %}
 {% block content %}
 <div class="landing-hub">
+{% if run_load_error %}
+<div class="landing-run-error" role="alert">
+  <p class="landing-run-error-title">Could not open the run in <code>{{ run_load_error.workdir }}</code></p>
+  <p class="landing-run-error-reason">{{ run_load_error.reason }}</p>
+  <p class="landing-run-error-hint">Its interfaces open once it loads: fix the cause and reload this page
+    {%- if discovered_workdirs or dashboard_epochs|length > 1 %}, or choose another output folder or epoch in
+    the bar above{% endif %}.</p>
+</div>
+{% endif %}
 <div class="landing-cards-viewport">
 <div class="landing-cards-scroll">
 <div class="landing-cards">
-  {% set explorer_active = can_images and not command_builder_only %}
-  {% set pair_active = not command_builder_only %}
-  {% set latent3d_active = (zdim >= 3) and (not command_builder_only) %}
-  {% set vol_landscape_3d_active = landscape_full_3d_active and (not command_builder_only) %}
-  {% set trajectory_active = show_trajectory_creator and not command_builder_only %}
-  {% set landscape_card_active = landscape_volpca_active and not command_builder_only %}
+  {# No card of a run is active before one is chosen, nor when the one chosen fails to load. #}
+  {% set no_run = command_builder_only or run_load_error %}
+  {% set explorer_active = can_images and not no_run %}
+  {% set pair_active = not no_run %}
+  {% set latent3d_active = (zdim >= 3) and (not no_run) %}
+  {% set vol_landscape_3d_active = landscape_full_3d_active and (not no_run) %}
+  {% set trajectory_active = show_trajectory_creator and not no_run %}
+  {% set landscape_card_active = landscape_volpca_active and not no_run %}
 
   {# Active interfaces first #}
   {% if explorer_active %}
@@ -439,7 +474,9 @@
       <p>Plot dataset particles by model outputs such as z-latent-space dimensions or analysis covariates such as UMAP
         embeddings.<br /><br />
          Use lasso selection to write <code>--ind</code> <code>.pkl</code> files.</p>
-      {% if command_builder_only %}
+      {% if run_load_error %}
+      <p class="muted">Opens once the run in use loads.</p>
+      {% elif command_builder_only %}
       <p class="muted">Activate this interface by running<br /><code>cryodrgn dashboard &lt;outdir&gt;</code>.</p>
       {% else %}
       <p class="muted">Activate this interface by loading an output directory with single-particle image previews.</p>
@@ -454,7 +491,11 @@
     <img class="landing-card-thumb" alt="" src="{{ url_for('static', filename='thumb_pair.png') }}"/>
     <div class="landing-card-text-scroll" tabindex="0">
       <p>Grid of scatters across latent dimensions and embeddings (PCA / UMAP on the diagonal when available).</p>
+      {% if run_load_error %}
+      <p class="muted">Opens once the run in use loads.</p>
+      {% else %}
       <p class="muted">Activate this interface by running<br /><code>cryodrgn dashboard &lt;outdir&gt;</code>.</p>
+      {% endif %}
     </div>
   </article>
   {% endif %}
@@ -466,7 +507,9 @@
     <div class="landing-card-text-scroll" tabindex="0">
       <p>Interactive 3D scatter of three latent axes, with optional color from analysis columns when you have at least
         three <code>z</code> dimensions.</p>
-      {% if command_builder_only %}
+      {% if run_load_error %}
+      <p class="muted">Opens once the run in use loads.</p>
+      {% elif command_builder_only %}
       <p class="muted">Activate this interface by running<br /><code>cryodrgn dashboard &lt;outdir&gt;</code>.</p>
       {% else %}
       <p class="muted">Activate this interface by loading a run with at least three latent dimensions (current:
@@ -483,7 +526,9 @@
     <div class="landing-card-text-scroll" tabindex="0">
       <p>Draw a line through the latent scatter to generate volumes along a trajectory — direct interpolation or
         nearest-neighbor mode — with ChimeraX previews.</p>
-      {% if command_builder_only %}
+      {% if run_load_error %}
+      <p class="muted">Opens once the run in use loads.</p>
+      {% elif command_builder_only %}
       <p class="muted">Activate this interface by running<br /><code>cryodrgn dashboard &lt;outdir&gt;</code>.</p>
       {% else %}
       <p class="muted">Activate this interface by running <code>dashboard</code> on a CUDA-enabled machine.</p>
@@ -500,7 +545,9 @@
       <p>3D scatter in <code>vol_pca_all.pkl</code> space for <code>z.sampled.pkl</code> from
         <code>cryodrgn analyze_landscape_full</code>, with colour from particle and
         landscape covariates (scatter only).</p>
-      {% if command_builder_only %}
+      {% if run_load_error %}
+      <p class="muted">Opens once the run in use loads.</p>
+      {% elif command_builder_only %}
       <p class="muted">Activate this interface by running<br /><code>cryodrgn dashboard &lt;outdir&gt;</code><br />on
         an <code>outdir</code> for which<br /><code>cryodrgn analyze_landscape_full</code><br />
         has been run for at least one epoch.</p>
@@ -520,7 +567,9 @@
     <div class="landing-card-text-scroll" tabindex="0">
       <p>Explore k-means sketch volumes in PCA space from <code>analyze_landscape</code>, select volumes, preview GIFs
         (cycle or rotate), and save under <code>landscape.N/kmeansK/</code>.</p>
-      {% if command_builder_only %}
+      {% if run_load_error %}
+      <p class="muted">Opens once the run in use loads.</p>
+      {% elif command_builder_only %}
       <p class="muted">Activate this interface by running<br /><code>cryodrgn dashboard &lt;outdir&gt;</code><br />on
         an <code>outdir</code> for which<br /><code>cryodrgn analyze_landscape</code><br />has been
         run for at least one epoch.</p>

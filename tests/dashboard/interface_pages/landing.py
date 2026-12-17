@@ -2,7 +2,8 @@
 
 ``NavigationBar`` goes with any page driver: it reads the bar (run folder, training
 command, epoch, the run's stamps) and switches run or epoch the way a user does, from
-its menus. ``LandingPage`` adds the cards that lead to the other pages.
+its menus. ``LandingPage`` adds the cards that lead to the other pages, and the reason
+it gives when the run in use fails to load.
 """
 
 from __future__ import annotations
@@ -136,6 +137,20 @@ class NavigationBar:
     def choose_run_refused(self, label: str) -> str:
         return self._refused(lambda: self._pick_run(label))
 
+    def choose_run_that_fails_to_load(self, label: str) -> LandingPage:
+        """Pick a run folder whose run the server takes but cannot load: the page loads
+        again as the landing page, which says why."""
+        with self.page.expect_navigation(
+            wait_until="domcontentloaded", timeout=self.driver.timeout_ms
+        ):
+            self._pick_run(label)
+        landing = LandingPage(
+            self.page, self.driver.base_url, timeout_ms=self.driver.timeout_ms
+        )
+        landing.wait_ready()
+
+        return landing
+
     def choose_no_run(self) -> None:
         """Pick the menu's first entry, "No output folder"."""
         self._reloads(lambda: self.page.select_option("#dash-workdir", ""))
@@ -226,6 +241,14 @@ class LandingPage(DashboardPage):
         """Title and address of the cards a user can open."""
         cards = self.state()["cards"]
         return {title: c["opens"] for title, c in cards.items() if c["opens"]}
+
+    def run_error(self) -> str | None:
+        """The reason the page gives for the run in use failing to load, or None when
+        it gives none."""
+        return self.page.evaluate(
+            "() => { var reason = document.querySelector('.landing-run-error-reason');"
+            " return reason ? reason.textContent : null; }"
+        )
 
     def open_card(self, title: str) -> None:
         """Click a card's title; the page it leads to starts loading."""

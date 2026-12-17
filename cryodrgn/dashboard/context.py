@@ -502,6 +502,12 @@ STATIC_ASSET_ENDPOINTS = frozenset({"static", "bundled_plotly_js"})
 # Endpoints that switch the run or the epoch: they read neither the experiment in use
 # nor ``flask.g``, and a browser whose run fails to load must be able to switch away.
 SWITCH_ENDPOINTS = frozenset({"api_set_epoch", "api_set_workdir"})
+# Pages that open without the run in use when it fails to load: the landing page, which
+# says why, and the command builder, which then has none of the run's defaults, as
+# before a run is chosen (with its old address, which leads there).
+PAGES_WITHOUT_THE_RUN = frozenset(
+    {"index", "command_builder_page", "abinit_builder_redirect"}
+)
 
 
 def bind_dashboard_exp() -> None:
@@ -509,7 +515,8 @@ def bind_dashboard_exp() -> None:
 
     Static assets are skipped, so stylesheets and scripts neither wait for the
     experiment to load nor trigger a load themselves; so are the switches of run and
-    epoch, which work whether or not the run in use loads (``SWITCH_ENDPOINTS``).
+    epoch, which work whether or not the run in use loads (``SWITCH_ENDPOINTS``). A run
+    that fails to load is answered by ``_answer_without_the_run``.
     """
     if request.endpoint in STATIC_ASSET_ENDPOINTS:
         return
@@ -524,7 +531,47 @@ def bind_dashboard_exp() -> None:
     if request.endpoint in SWITCH_ENDPOINTS:
         return
 
-    g.dashboard_exp = get_dashboard_exp(current_app)
+    # A file of the run moved or unreadable, an analysis under way, made again or
+    # removed (``resolve_epoch``): the request is answered without the run.
+    try:
+        g.dashboard_exp = get_dashboard_exp(current_app)
+    except Exception as err:
+        return _answer_without_the_run(wd, err)
+
+
+def _answer_without_the_run(workdir: str, err: Exception):
+    """What a request is answered when the run in use (``workdir``) fails to load with
+    ``err``: the landing page says why, with the menus that switch to another run folder
+    or epoch, and the command builder opens without the run (``PAGES_WITHOUT_THE_RUN``);
+    every other page sends the browser to the landing page; a request of a page's script
+    (``/api/...``) gets the reason as its error; an address that names no page stays a
+    404. Those that do not send the browser on log the failure, as an Internal Server
+    Error was logged: a page sent to the landing page leaves that to it.
+
+    Every page used to answer Internal Server Error, with no menu to leave the run.
+    """
+    name = type(err).__name__
+    reason = f"{name}: {err}" if str(err) else name
+
+    if request.endpoint is None:
+        return None
+
+    if request.endpoint in PAGES_WITHOUT_THE_RUN:
+        current_app.logger.error("Could not load the run in %s", workdir, exc_info=err)
+        g.dashboard_load_error = {"workdir": workdir, "reason": reason}
+        return None
+
+    if request.path.startswith("/api/"):
+        current_app.logger.error(
+            "Could not load the run in %s for %s %s",
+            workdir,
+            request.method,
+            request.path,
+            exc_info=err,
+        )
+        return jsonify(error=f"Could not load the run in {workdir}: {reason}"), 500
+
+    return redirect(url_for("index"), code=302)
 
 
 # ---------------------------------------------------------------------------
@@ -992,7 +1039,12 @@ def command_builder_template_kwargs(
 
 
 def inject_meta() -> dict:
-    """Template context with a loaded experiment (default mode)."""
+    """Template context with a loaded experiment (default mode), or without one when
+    the run in use failed to load (``_meta_without_run``).
+    """
+    if not hasattr(g, "dashboard_exp"):  # the landing page says why
+        return _meta_without_run()
+
     e: DashboardExperiment = g.dashboard_exp
     discovered_workdirs = current_app.config.get("DASHBOARD_DISCOVERED_WORKDIRS", [])
     discovery_cwd = current_app.config["DASHBOARD_DISCOVERY_CWD"]
@@ -1046,15 +1098,41 @@ def inject_meta() -> dict:
 def inject_meta_command_builder_only() -> dict:
     """Template context for the command-builder-only launch mode.
 
-    Falls back to :func:`inject_meta` once a workdir has been selected.
+    Falls back to :func:`inject_meta` once a workdir has been selected and its run
+    loaded.
+    """
+    if active_workdir(current_app) and hasattr(g, "dashboard_exp"):
+        return inject_meta()
+
+    return _meta_without_run()
+
+
+def _epoch_named(listed: list[int]) -> int:
+    """The epoch that a page drawn without its run names: the browser's
+    (``resolve_epoch``), or, when the failure is in telling it, the one its session
+    holds, else the latest of ``listed``, else 0.
+    """
+    try:
+        return resolve_epoch(current_app)
+    except Exception:  # the reason the landing page gives
+        pass
+
+    held = session.get("dashboard_epoch")
+
+    return held if isinstance(held, int) else max(listed, default=0)
+
+
+def _meta_without_run() -> dict:
+    """Template context of a page drawn without a loaded run: none is chosen yet
+    (command-builder-only launch mode), or the one in use failed to load, whose landing
+    page says why (``_answer_without_the_run``), with its epochs in the menu.
     """
     active_wd = active_workdir(current_app)
-    if active_wd and hasattr(g, "dashboard_exp"):
-        return inject_meta()
     discovered_workdirs = current_app.config.get("DASHBOARD_DISCOVERED_WORKDIRS", [])
     discovery_cwd = current_app.config["DASHBOARD_DISCOVERY_CWD"]
-    epochs = epochs_for_workdir(active_wd) if active_wd else []
-    exp_epoch = resolve_epoch(current_app) if active_wd and epochs else 0
+    kmeans = int(current_app.config["DASHBOARD_KMEANS"])
+    epochs = epochs_for_workdir(active_wd, kmeans) if active_wd else []
+    exp_epoch = _epoch_named(epochs) if active_wd else 0
     stamp_short, stamp_title = (
         _epoch_output_stamp(active_wd, exp_epoch)
         if active_wd and exp_epoch
@@ -1068,7 +1146,7 @@ def inject_meta_command_builder_only() -> dict:
         "exp_epoch": exp_epoch,
         "exp_kmeans": -1,
         "filter_plot_inds_default": "",
-        "dashboard_epochs": epochs or [0],
+        "dashboard_epochs": sorted({*epochs, exp_epoch}) if active_wd else [0],
         "cfg_model_type": "cryodrgn",
         "cfg_zdim": "",
         "cfg_train_command": "",

@@ -306,6 +306,8 @@ class TestAbinitHetero:
         "--nkeptposes",
         "4",
     ]
+    quarter_turn = TestAbinitHomo.quarter_turn
+    run_abinit = TestAbinitHomo.run_abinit
 
     def get_outdir(self, tmpdir_factory, particles, ctf, indices):
         dirname = os.path.join("AbinitHet", particles.label, ctf.label, indices.label)
@@ -412,8 +414,114 @@ class TestAbinitHetero:
         assert not os.path.exists(os.path.join(new_outdir, "analyze.4"))
         assert os.path.exists(os.path.join(new_outdir, "analyze.5"))
 
+    def test_load_pose_search_checkpoint(self, tmpdir_factory, particles, ctf, indices):
+        """Continue from the checkpoint of the last epoch of pose search.
+
+        The poses that pose search found are in the pose file saved with it, and
+        the conformations trained with them are in its conformation table.
+        """
+
+        outdir = self.get_outdir(tmpdir_factory, particles, indices, ctf)
+        stopped = os.path.join(outdir, "stopped-after-pose-search")
+        os.makedirs(stopped)
+        shutil.copy(os.path.join(outdir, "weights.1.pkl"), stopped)
+        shutil.copy(os.path.join(outdir, "pose.1.pkl"), stopped)
+        epochs = ["--num-epochs", "2", "--epochs-pose-search", "1"]
+        log = self.run_abinit(
+            particles, ctf, indices, stopped, "--load", "latest", *epochs
+        )
+
+        # its first SGD epoch has the poses and the conformations of the first run
+        rots, trans = utils.load_pkl(os.path.join(outdir, "pose.2.pkl"))
+        new_rots, new_trans = utils.load_pkl(os.path.join(stopped, "pose.2.pkl"))
+        assert np.abs(rots - np.eye(3)).max() > 0.5  # not those of a new table
+        np.testing.assert_allclose(new_rots, rots, atol=0.05)
+        np.testing.assert_allclose(new_trans, trans, atol=1e-3)
+        pose_file = os.path.join(stopped, "pose.1.pkl")
+        assert f"Initializing pose table from {pose_file}" in log
+        z = utils.load_pkl(os.path.join(outdir, "z.2.pkl"))
+        new_z = utils.load_pkl(os.path.join(stopped, "z.2.pkl"))
+        np.testing.assert_allclose(new_z, z, atol=1e-6)
+
+    def test_load_checkpoint_with_poses_and_rates(
+        self, tmpdir_factory, particles, ctf, indices
+    ):
+        """Continue from an SGD checkpoint with other poses and learning rates."""
+
+        outdir = self.get_outdir(tmpdir_factory, particles, indices, ctf)
+        checkpoint = os.path.join(outdir, "weights.2.pkl")
+        epochs = ["--num-epochs", "3", "--epochs-pose-search", "1"]
+        rots, trans = utils.load_pkl(os.path.join(outdir, "pose.2.pkl"))
+        given_rots, given_trans = rots @ self.quarter_turn, trans + 0.01
+        given = os.path.join(outdir, "given.2.pkl")
+        utils.save_pkl((given_rots, given_trans), given)
+        # the conformations of epoch 3 are those in the conformation table saved
+        # in the checkpoint
+        z = utils.load_pkl(os.path.join(outdir, "z.3.pkl"))
+
+        # poses given with --load-poses replace those of the trained pose table,
+        # and the conformation table goes on training
+        new_outdir = os.path.join(outdir, "checkpoint-given-poses")
+        args = ["--load", checkpoint, "--load-poses", given, *epochs, "--lr", "0.002"]
+        args += ["--lr-rot-table", "0.0005", "--lr-trans-table", "0.02"]
+        args += ["--lr-conf-table", "0.02"]
+        log = self.run_abinit(particles, ctf, indices, new_outdir, *args)
+        new_rots, new_trans = utils.load_pkl(os.path.join(new_outdir, "pose.3.pkl"))
+        np.testing.assert_allclose(new_rots, given_rots, atol=0.05)
+        np.testing.assert_allclose(new_trans, given_trans, atol=1e-3)
+        assert f"pose table of {checkpoint} with those in {given}." in log
+        new_z = utils.load_pkl(os.path.join(new_outdir, "z.3.pkl"))
+        np.testing.assert_allclose(new_z, z, atol=1e-6)
+
+        # the learning rates given replace those saved with the optimizers
+        new_weights = os.path.join(new_outdir, "weights.3.pkl")
+        new = torch.load(new_weights, weights_only=False)["optimizers_state_dict"]
+        rates = {
+            key: [g["lr"] for g in opt["param_groups"]] for key, opt in new.items()
+        }
+        assert rates == {
+            "hypervolume": [0.002],
+            "pose_table": [0.0005, 0.02],
+            "conf_table": [0.02],
+        }
+        for option, saved_rate in [
+            ("--lr 0.002", 0.001),
+            ("--lr-rot-table 0.0005", 0.001),
+            ("--lr-trans-table 0.02", 0.001),
+            ("--lr-conf-table 0.02", 0.01),
+        ]:
+            assert f"Training with {option}, not with the {saved_rate} saved in" in log
+        # unlike that of the pose table, the optimizer of the conformation table
+        # keeps its moments: it ends where it did in the first run
+        weights = os.path.join(outdir, "weights.3.pkl")
+        first = torch.load(weights, weights_only=False)["optimizers_state_dict"]
+        steps = new["conf_table"]["state"][0]["step"]
+        assert steps == first["conf_table"]["state"][0]["step"]
+
+        # without --load-poses the trained pose table goes on training too
+        new_outdir = os.path.join(outdir, "checkpoint-new-rates")
+        args = ["--load", checkpoint, *epochs, "--lr-pose-table", "0.0005"]
+        log = self.run_abinit(particles, ctf, indices, new_outdir, *args)
+        rots, trans = utils.load_pkl(os.path.join(outdir, "pose.3.pkl"))
+        new_rots, new_trans = utils.load_pkl(os.path.join(new_outdir, "pose.3.pkl"))
+        np.testing.assert_allclose(new_rots, rots, atol=0.05)
+        np.testing.assert_allclose(new_trans, trans, atol=1e-3)
+        new_z = utils.load_pkl(os.path.join(new_outdir, "z.3.pkl"))
+        np.testing.assert_allclose(new_z, z, atol=1e-6)
+        assert "Loading poses from" not in log
+        assert "Training with --lr-conf-table" not in log
+
+        # a run that uses a conformation encoder cannot go on from this one
+        new_outdir = os.path.join(outdir, "checkpoint-conf-encoder")
+        args = ["--load", checkpoint, *epochs, "--use-conf-encoder"]
+        with pytest.raises(ValueError, match="state of the `conf_encoder` optimizer"):
+            self.run_abinit(particles, ctf, indices, new_outdir, *args)
+
     def test_load_poses(self, tmpdir_factory, particles, ctf, indices):
-        """Load poses and continue training."""
+        """Start training from given poses and conformations.
+
+        Pose search replaces the poses; without it SGD starts from them.
+        """
 
         outdir = self.get_outdir(tmpdir_factory, particles, indices, ctf)
         new_outdir = os.path.join(outdir, "checkpoint-poses")
@@ -443,6 +551,37 @@ class TestAbinitHetero:
         assert not os.path.exists(os.path.join(new_outdir, "weights.3.pkl"))
         assert os.path.exists(os.path.join(new_outdir, "weights.4.pkl"))
         assert not os.path.exists(os.path.join(new_outdir, "analyze.4"))
+
+        # pose search replaces the given poses, and SGD starts from those it finds
+        with open(os.path.join(new_outdir, "run.log")) as f:
+            log = f.read()
+        poses = os.path.join(outdir, "pose.1.pkl")
+        assert f"Pose search in epochs 1 to 2 replaces the poses in {poses}." in log
+        assert "Taking the shifts in" not in log
+        rots, _ = utils.load_pkl(os.path.join(new_outdir, "pose.2.pkl"))
+        new_rots, _ = utils.load_pkl(os.path.join(new_outdir, "pose.4.pkl"))
+        np.testing.assert_allclose(new_rots, rots, atol=0.05)
+
+        # without pose search, SGD starts from the given poses and conformations
+        rots, trans = utils.load_pkl(poses)
+        given_rots, given_trans = rots @ self.quarter_turn, trans + 0.01
+        given = os.path.join(outdir, "given.1.pkl")
+        utils.save_pkl((given_rots, given_trans), given)
+        given_conf = os.path.join(outdir, "z.3.pkl")
+        new_outdir = os.path.join(outdir, "given-poses-and-conformations")
+        args = ["--load-poses", given, "--initial-conf", given_conf]
+        args += ["--num-epochs", "1", "--epochs-pose-search", "0"]
+        log = self.run_abinit(particles, ctf, indices, new_outdir, *args)
+        new_rots, new_trans = utils.load_pkl(os.path.join(new_outdir, "pose.0.pkl"))
+        np.testing.assert_allclose(new_rots, given_rots, atol=1e-6)
+        np.testing.assert_allclose(new_trans, given_trans, atol=1e-6)
+        new_rots, new_trans = utils.load_pkl(os.path.join(new_outdir, "pose.1.pkl"))
+        np.testing.assert_allclose(new_rots, given_rots, atol=0.05)
+        np.testing.assert_allclose(new_trans, given_trans, atol=1e-3)
+        assert f"Taking the shifts in {given} as fractions of the box" in log
+        new_z = utils.load_pkl(os.path.join(new_outdir, "z.1.pkl"))
+        np.testing.assert_allclose(new_z, utils.load_pkl(given_conf), atol=1e-6)
+        assert "Initializing conformation table from given z's" in log
 
     @pytest.mark.parametrize("nb_lbl", ["cryoDRGN_figures", "cryoDRGN_filtering"])
     def test_notebooks(self, tmpdir_factory, particles, ctf, indices, nb_lbl):

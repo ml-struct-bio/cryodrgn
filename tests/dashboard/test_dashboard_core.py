@@ -3880,6 +3880,46 @@ class TestVolumeNumbers:
             "halved": blocks.ravel().tolist(),
         }
 
+    def test_a_large_map_is_sampled_through_the_whole_box(self) -> None:
+        """A map larger than the sample cap is subsampled, the same voxels in the page
+        and on the server, and the default level and slider range of those samples
+        are those of the whole map, even with the object far from the x = 0 face."""
+        from cryodrgn.dashboard import chimerax_animation as cx
+
+        size = 128
+        rng = np.random.default_rng(0)
+        volume = rng.normal(0.0, 0.01, (size,) * 3).astype(np.float32)
+        x, y, z = np.ogrid[:size, :size, :size]
+        blob = (x - 90) ** 2 + (y - 64) ** 2 + (z - 64) ** 2 < 20**2
+        volume[blob] += 1.0
+
+        samples = cx.volume_percentile_samples(volume)
+        assert samples.size == cx._PERCENTILE_SAMPLES < volume.size
+        whole = cx.volume_percentile_samples(volume, max_samples=volume.size)
+        level = cx.suggest_iso_data_value(samples)
+        assert level == pytest.approx(cx.suggest_iso_data_value(whole), rel=0.01)
+        low, high = cx.iso_slider_data_range(samples)
+        assert (low, high) == pytest.approx(cx.iso_slider_data_range(whole), abs=0.01)
+
+        got = self.js.evaluate(
+            """([sent, size]) => {
+              var U = window.CryoVolume3dUtils;
+              var samples = U.volumePercentileSamples(
+                U.decodeFloat32Volume(sent, size)
+              );
+              var range = U.isoSliderDataRange(samples);
+              return {
+                count: samples.length,
+                level: U.suggestIsoDataValue(samples),
+                range: [range.min, range.max]
+              };
+            }""",
+            [base64.standard_b64encode(volume.tobytes()).decode("ascii"), size],
+        )
+        assert got["count"] == samples.size
+        assert got["level"] == pytest.approx(level, rel=1e-6)
+        assert got["range"] == pytest.approx([low, high], rel=1e-6)
+
 
 @pytest.mark.jsunit
 class TestRenderedFrameCache:

@@ -927,7 +927,7 @@ class TestTrajectoryPageDoesNotRepeatARequest:
 class TestTheIsoLevelIsTheFirstVolumes:
     """Waypoint tab, ten PC1 volumes loaded for the slice viewer, then rendered with
     ChimeraX. The contour level the page asks ChimeraX for is suggested by one volume's
-    values; the ten volumes suggest ten different levels (0.142 for the first, 0.127 for
+    values; the ten volumes suggest ten different levels (0.137 for the first, 0.126 for
     the last).
     """
 
@@ -995,6 +995,16 @@ class TestTheIsoLevelIsTheFirstVolumes:
             traj.decode()
         else:
             traj.rotate_view()
+
+    @staticmethod
+    def _slider_place(level: float, iso_range: dict) -> int:
+        """The place (0 to 100) of the level slider that shows ``level`` on
+        ``iso_range``, rounded as the page rounds it (``isoDataValueToSlider``).
+        """
+        low = iso_range["min"]
+        share = max(0.0, min(1.0, (level - low) / (iso_range["max"] - low)))
+
+        return int(np.floor(100 * share + 0.5))
 
     def _level_redrawn(
         self, traj: TrajectoryPage, change: str, *, during: bool
@@ -1359,12 +1369,21 @@ class TestTheIsoLevelIsTheFirstVolumes:
         self, traj, change, viewer
     ):
         """In the ChimeraX viewer the level slider shows the level of the images on
-        screen, and the next drawing brings the changed path's level. (A Reverse or a
-        waypoint taken off, in that viewer or in the slice viewer, moved it at once, over
-        images still drawn at the level before. Another set hides the slider until it is
-        drawn.)
+        screen. After the change it keeps its place until the next drawing, whose first
+        reply brings the changed path's level, shown on the range of the path's first
+        volume; then it keeps that place while the rest of the drawing comes. A new level
+        may leave it in place: the slider has 101 places. (A Reverse or a waypoint taken
+        off, in that viewer or in the slice viewer, moved it at once, over images still
+        drawn at the level before; each reply of a drawing put it on the range of its own
+        first volume, which could move it within a drawing at one level. Another set hides
+        the slider until it is drawn.)
         """
         renders = requests_to(traj, "chimerax_batch")
+        replies = []
+        traj.page.on(
+            "response",
+            lambda r: replies.append(r) if "chimerax_batch" in r.url else None,
+        )
         traj.choose_viewer("slice")
         traj.settle()
         traj.choose_viewer("chimerax")
@@ -1374,16 +1393,35 @@ class TestTheIsoLevelIsTheFirstVolumes:
         self._put_another_volume_first(traj, change)
         traj.choose_viewer("chimerax")
         changed = traj.state("level_slider")["level_slider"]
-        self._draw_again(traj, change)
-        redrawn = traj.state("level_slider")["level_slider"]
+        before = len(replies)
+        asked = []
+
+        def second(request) -> bool:
+            asked.append(request)
+
+            return len(asked) == 2
+
+        # The drawing asks for a few volumes at a time, one request after the other:
+        # while its second request is held, the reply for the first is in.
+        with HeldReplies(traj.page, _CATALOG_RENDER, second) as held:
+            with traj.overlapping():
+                self._draw_again(traj, change)
+            held.wait_for(1)
+            first_in = traj.state("level_slider")["level_slider"]
+        traj.settle()
+        level = renders[-1]["iso_level"]
         assert {
             "after the change": changed,
-            "moved when drawn": redrawn != drawn,
-            "drawn at another level": renders[-1]["iso_level"] != drawn_at["iso_level"],
+            "drawn at another level": level != drawn_at["iso_level"],
+            "once the first images are in": first_in,
+            "once all are in": traj.state("level_slider")["level_slider"],
         } == {
             "after the change": drawn,
-            "moved when drawn": True,
             "drawn at another level": True,
+            "once the first images are in": self._slider_place(
+                level, replies[before].json()["iso_range"]
+            ),
+            "once all are in": first_in,
         }
 
     def test_a_level_set_while_the_first_volume_loads_is_kept(self, traj):

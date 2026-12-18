@@ -1627,7 +1627,11 @@
       this._syncIsoSliderFromState();
       return;
     }
-    if (seedLevel && firstIn) vol = first;
+    // The samples, and so the slider's range, are those of the path's first volume when
+    // its values are in the page, as is the level the slider shows: the first slot with
+    // values can hold another volume (after a Reverse, say), whose range would move the
+    // slider while the level stays.
+    if (firstIn) vol = first;
     // Skip full float32 decode when the iso source blob is unchanged (e.g. waypoint
     // append remounts the slider with the same decoded volumes plus empty slots).
     if (!seedLevel
@@ -1660,7 +1664,16 @@
   TrajectoryVolumeDisplay.prototype.setChimeraxIsoRange = function (min, max, level, forId) {
     min = Number(min);
     max = Number(max);
-    if (isFinite(min) && isFinite(max) && max > min) {
+    // A reply's range is that of its request's first volume (forId). The slider spans the
+    // range of the path's first volume, whose level it shows: a drawing asks for a few
+    // volumes at a time, and a reply for a request that begins with another volume keeps
+    // the range, so that the slider keeps its place while the level stays. A reply that
+    // names no volume gives its range, as does any while the page has none.
+    var firstId = typeof this.pathFirstVolumeId === "function"
+      ? this.pathFirstVolumeId()
+      : null;
+    var ofFirst = forId == null || firstId == null || String(forId) === String(firstId);
+    if (isFinite(min) && isFinite(max) && max > min && (ofFirst || !this.isoSliderRange)) {
       this.isoSliderRange = { min: min, max: max };
     }
     // A reply gives back the level its request carried; to a request that carried none,

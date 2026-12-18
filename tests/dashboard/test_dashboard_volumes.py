@@ -986,8 +986,10 @@ class TestTrajectoryCatalogVolumes:
         """The drawing's first request carries no level: the server draws its volumes at
         the level it suggests for the first of them, which its reply brings and the
         drawing's other requests carry. Every image is drawn at one level, the one the
-        slider shows. (On a page's first drawing ChimeraX drew the first request's
-        volumes each at a level of its own, its sdLevel 2.)
+        slider shows on the range of that first volume, which the reply brings too. (On
+        a page's first drawing ChimeraX drew the first request's volumes each at a level
+        of its own, its sdLevel 2. The slider stood on the range of the first volume of
+        the drawing's last request.)
         """
         page = trajectory_page
         replies = drawing_replies(page)
@@ -995,7 +997,11 @@ class TestTrajectoryCatalogVolumes:
             page.click(press)
             state = at_rest(page)
 
-        assert levels_seen(page, state) == all_at_the_level_of(replies[-1].json())
+        asked = [
+            r for r in replies if r.request.post_data_json.get("iso_level") is None
+        ]
+
+        assert levels_seen(page, state) == all_at_the_level_of(asked[-1].json())
 
 
 class TestTrajectoryDecodedPath:

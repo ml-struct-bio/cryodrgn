@@ -144,13 +144,31 @@
     return out;
   }
 
+  /**
+   * The most voxels of a volume its level and slider range are taken from: a map of up
+   * to 64^3 voxels whole, as its mean + 2 SD can hang on a few hundred voxels. Mirrors
+   * ``_PERCENTILE_SAMPLES`` in chimerax_animation.py, which says more.
+   */
+  var PERCENTILE_SAMPLES = 262144;
+
+  /**
+   * Where the subsample of a larger volume is taken: the golden-ratio sequence over its
+   * raveled voxels, which spreads any number of points evenly over the box. Every
+   * (length / count)-th voxel does not: of a 256-pixel box that is a few planes of x
+   * (one face with 65,536 samples), all background. Mirrors
+   * ``volume_percentile_samples`` in chimerax_animation.py.
+   */
+  var SAMPLE_GOLDEN_RATIO = 0.6180339887498949;
+
   function volumePercentileSamples(values, maxSamples) {
-    maxSamples = maxSamples || 65536;
+    maxSamples = maxSamples || PERCENTILE_SAMPLES;
     var flat = values;
     var samples = [];
-    var step = Math.max(1, Math.floor(flat.length / maxSamples));
-    for (var i = 0; i < flat.length; i += step) {
-      var v = flat[i];
+    var all = flat.length <= maxSamples;
+    var count = all ? flat.length : maxSamples;
+    for (var i = 0; i < count; i++) {
+      var at = all ? i : Math.floor((((i + 0.5) * SAMPLE_GOLDEN_RATIO) % 1) * flat.length);
+      var v = flat[at];
       if (isFinite(v)) samples.push(v);
     }
     samples.sort(function(a, b) { return a - b; });

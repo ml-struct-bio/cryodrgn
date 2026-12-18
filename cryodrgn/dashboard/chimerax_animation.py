@@ -1161,17 +1161,33 @@ _ISO_SLIDER_RANK_HI = 99.5
 _DEFAULT_CHIMERAX_SD_LEVEL = 2.0
 
 
+# The most voxels of a volume its level and slider range are taken from. A map of up to
+# 64**3 voxels is taken whole: in a small map, mean + 2 SD hangs on a few hundred voxels
+# (in the 64-pixel maps of the dashboard tests the top 100 hold half the variance), and a
+# quarter of its voxels can put the level 5-10% off. Larger maps come within 0.2% of the
+# level of all their voxels at 128 and at 256 pixels.
+_PERCENTILE_SAMPLES = 262144
+# Where the subsample of a larger volume is taken: the golden-ratio sequence over its
+# raveled voxels, which spreads any number of points evenly over the box. Every
+# (size // count)-th voxel does not: of a 256-pixel box that is a few planes of x (one
+# face with 65,536 samples), and the contour level and the slider's range then come from
+# background alone.
+_SAMPLE_GOLDEN_RATIO = 0.6180339887498949
+
+
 def volume_percentile_samples(
-    values: np.ndarray, max_samples: int = 65536
+    values: np.ndarray, max_samples: int = _PERCENTILE_SAMPLES
 ) -> np.ndarray:
     """Sorted subsample of finite voxel values (matches dashboard JS helper)."""
     flat = np.asarray(values, dtype=np.float64).ravel()
+    count = max(1, int(max_samples))
+    if flat.size > count:
+        spots = np.mod((np.arange(count) + 0.5) * _SAMPLE_GOLDEN_RATIO, 1.0)
+        flat = flat[(spots * flat.size).astype(np.int64)]
     flat = flat[np.isfinite(flat)]
     if flat.size == 0:
         return np.array([0.0, 1.0], dtype=np.float64)
-    step = max(1, flat.size // max(1, int(max_samples)))
-    samples = flat[::step]
-    return np.sort(samples)
+    return np.sort(flat)
 
 
 def iso_slider_data_range(samples: np.ndarray) -> tuple[float, float]:

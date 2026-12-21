@@ -2150,12 +2150,36 @@ RENDER_POOL_CHECK_S = 1.0
 # 0.3 to 0.8 s on della-rse at a load of 50 to 80.
 RENDER_POOL_END_S = 60.0
 
+# How long ``stop`` (and ``close``, when no render is under way as it begins) waits for
+# the renders under way to end before it ends them with their processes, as ``close``
+# does at once (``_RenderPool._shut_down``). A render waits for one ChimeraX start at a
+# time, which takes 4 to 80 s (``chimerax_time_limit``), and the tests' stand-in a
+# fraction of a second. One still under way then may never end: a ChimeraX start is
+# waited for with no time limit until its program is running, and on della-rse a
+# security agent that checks each program run (fanotify) left such starts waiting for
+# days. loky would wait for that render for ever.
+RENDER_POOL_STOP_S = 120.0
+
 # What the renders left in a pool whose manager thread died fail with
 # (``_RenderPool._shut_down``).
 _NO_MANAGER = (
     "The render processes were ended, as the thread that hands them their renders had "
     "stopped (the dashboard's terminal says why); the next drawing starts new ones."
 )
+
+# What a render still under way ``RENDER_POOL_STOP_S`` after the render processes were
+# told to stop fails with (``_RenderPool._end_under_way``).
+_STOPPED_UNDER_WAY = (
+    "The render was ended with its render process: the render processes were told to "
+    "stop, and it was still under way {:g} s later."
+)
+
+
+class _RenderStopped(Exception):
+    """The failure of a render ended with its process as the render processes were
+    stopped (``_STOPPED_UNDER_WAY``).
+    """
+
 
 # The thread counts that the render processes, and the ChimeraX they start, are given.
 _THREAD_VARIABLES = (
@@ -2293,6 +2317,8 @@ def _outcome_of(future) -> tuple:
         ok, value, found = future.result()
     except BrokenProcessPool as err:
         return False, ("broken", f"A render process ended while it drew: {err}")
+    except _RenderStopped as err:
+        return False, ("stopped", str(err))
     except BaseException as err:  # also a Ctrl-C that loky sends back from a process
         return False, ("error", f"The render did not run ({type(err).__name__}): {err}")
 
@@ -2671,7 +2697,7 @@ class _RenderPool:
         return sorted(processes.copy())
 
     @staticmethod
-    def _shut_down(executor, *, kill: bool) -> None:
+    def _shut_down(executor, *, kill: bool, wait_s: float | None = None) -> None:
         """Shut ``executor`` down: its processes killed with what they run when
         ``kill``, else let go once the tasks in it are done. loky's manager thread does
         that and answers each task; what it leaves as it ends, nothing ever will. That
@@ -2687,26 +2713,30 @@ class _RenderPool:
         (``KeyError``, with a traceback in the terminal): they are taken from it before.
         It would die too on a task taken back before it handed it out (``_take_back``),
         which it cannot fail (``InvalidStateError``): such a task is taken out of the
-        executor with its id.
+        executor with its id (``_unqueue``).
+
+        With ``wait_s``, the tasks under way when it is not to kill are waited for that
+        long at most: those still under way then never end, and loky's thread would
+        wait for them for ever. They fail, saying so, and the processes are killed with
+        what they run, as when ``kill`` (``_end_under_way``).
         """
         from joblib.externals.loky.backend.utils import kill_process_tree
         from joblib.externals.loky.process_executor import ShutdownExecutorError
 
         if kill:
-            items = executor._pending_work_items
-            with contextlib.suppress(queue.Empty):
-                while True:
-                    work_id = executor._work_ids.get_nowait()
-                    item = items.get(work_id)
-
-                    # Taken back (``_take_back``): loky's thread, told to kill, would
-                    # try to fail it, and die on it.
-                    if item is not None and item.future.cancelled():
-                        items.pop(work_id, None)
+            _RenderPool._unqueue(executor)
 
         thread = getattr(executor, "_executor_manager_thread", None)
         joinable = thread is None or thread.ident is not None
-        executor.shutdown(wait=joinable, kill_workers=kill)
+        bounded = wait_s is not None and not kill and thread is not None and joinable
+        wakeup = executor._executor_manager_thread_wakeup  # shutdown lets go of it
+        executor.shutdown(wait=joinable and not bounded, kill_workers=kill)
+
+        if bounded:
+            thread.join(wait_s)
+
+            if thread.is_alive():
+                _RenderPool._end_under_way(executor, thread, wakeup, wait_s)
 
         processes, tasks = executor._processes, executor._pending_work_items
         try:
@@ -2723,25 +2753,79 @@ class _RenderPool:
                 with contextlib.suppress(InvalidStateError):  # cancelled
                     task.future.set_exception(ShutdownExecutorError(_NO_MANAGER))
 
+    @staticmethod
+    def _unqueue(executor) -> None:
+        """Take from loky's manager thread of ``executor`` the tasks that it has not
+        handed out yet, before it is told to kill: it would look them up, once it has
+        failed the executor's tasks, and die on the first it no longer finds. Of those,
+        a task taken back (``_take_back``) is taken out of the executor too: told to
+        kill, loky's thread would try to fail it, and die on it.
+        """
+        items = executor._pending_work_items
+        with contextlib.suppress(queue.Empty):
+            while True:
+                work_id = executor._work_ids.get_nowait()
+                item = items.get(work_id)
+
+                if item is not None and item.future.cancelled():
+                    items.pop(work_id, None)
+
+    @staticmethod
+    def _end_under_way(executor, thread, wakeup, waited_s: float) -> None:
+        """End the tasks of ``executor`` still under way ``waited_s`` after it was shut
+        down to let its processes go: loky's manager ``thread`` waits for them, and
+        would for ever. They fail here, saying so (``_STOPPED_UNDER_WAY``), rather than
+        in loky's words: they are taken from the thread first (``_unqueue``). Then the
+        thread is told to kill, as ``close`` tells it, and woken (``wakeup``, its own,
+        which ``shutdown`` let go of): it kills the processes with what they run, and
+        ends. It is waited for ``RENDER_POOL_END_S`` at most: the processes it leaves
+        are killed after (``_shut_down``).
+        """
+        _RenderPool._unqueue(executor)
+        items = executor._pending_work_items
+        while items:
+            try:
+                _, item = items.popitem()
+            except KeyError:  # the thread answered the last one meanwhile
+                break
+
+            with contextlib.suppress(InvalidStateError):  # cancelled, or answered
+                item.future.set_exception(
+                    _RenderStopped(_STOPPED_UNDER_WAY.format(waited_s))
+                )
+
+        executor._flags.flag_as_shutting_down(kill_workers=True)
+        with executor._shutdown_lock, contextlib.suppress(OSError):
+            wakeup.wakeup()  # nothing once the thread has ended: it closed its wakeup
+
+        thread.join(RENDER_POOL_END_S)
+
     def stop(self) -> None:
         """Let the render processes go once the renders under way are done. The next
         render starts new ones, which take on the environment of that moment. After a
         failed submit, with no process left to take its task, the pool is shut down
-        without waiting for that task (``_send``).
+        without waiting for that task (``_send``). A render still under way
+        ``RENDER_POOL_STOP_S`` later is ended with the processes: it fails, saying so,
+        and so does the request that waits for it (``_end_under_way``).
         """
         with self._lock:
             executor, self._executor = self._executor, None
             failed = self._submit_failed
 
         if executor is not None:
-            self._shut_down(executor, kill=failed and not executor._processes)
+            self._shut_down(
+                executor,
+                kill=failed and not executor._processes,
+                wait_s=RENDER_POOL_STOP_S,
+            )
 
     def close(self) -> None:
         """End the render processes and refuse later renders, without waiting for a
         render under way: while one is, or once a submit failed (its task may wait for a
         process that never starts, ``_send``), they are killed with what they started
-        (a request under way fails), else they are let go. The server's virtual display,
-        which they drew on, ends as the server exits.
+        (a request under way fails), else they are let go, and those sent meanwhile are
+        waited for ``RENDER_POOL_STOP_S`` at most (``stop``). The server's virtual
+        display, which they drew on, ends as the server exits.
         """
         with self._lock:
             executor, self._executor = self._executor, None
@@ -2752,7 +2836,7 @@ class _RenderPool:
             busy = self._under_way > 0
 
         if executor is not None:
-            self._shut_down(executor, kill=busy or failed)
+            self._shut_down(executor, kill=busy or failed, wait_s=RENDER_POOL_STOP_S)
 
 
 _RENDER_POOL = _RenderPool()

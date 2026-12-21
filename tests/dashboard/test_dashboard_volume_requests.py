@@ -4434,6 +4434,63 @@ class TestPagesThatDrawAtOnce:
             "files left": [],
         }
 
+    def test_a_render_that_never_ends_is_ended_once_the_render_processes_are_stopped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A volume whose render never ends while a drawing waits for it, as in two
+        full ``-n 24`` runs under load on della-rse (Dec 21), where the
+        ``TestTrajectoryCatalogVolumes`` dashboard then never stopped. Told to stop, the
+        render processes are let go once the renders under way are done, but they are
+        waited for ``RENDER_POOL_STOP_S`` at most: then the render is ended with the
+        processes, and the drawing fails, saying so.
+        """
+        from cryodrgn.dashboard.tempdirs import session_root
+
+        def alive(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+
+            return True
+
+        pool = chimerax_animation._RENDER_POOL
+        monkeypatch.setattr(chimerax_animation, "RENDER_POOL_STOP_S", 2.0)
+        chimerax_animation.stop_render_workers()  # new processes
+        drawing: dict = {}
+
+        def draw() -> None:
+            try:
+                chimerax_animation.render_in_pool(time.sleep, [(10**6,)], n_jobs=1)
+            except RuntimeError as err:
+                drawing["error"] = str(err)
+
+        page = threading.Thread(target=draw, daemon=True)
+        page.start()
+        # Under way once a render process has taken the volume's leave to begin.
+        begun = soon(
+            lambda: pool._under_way == 1
+            and not [f for f in os.listdir(session_root()) if "_task_" in f]
+        )
+        pids = chimerax_animation.render_worker_pids()
+        stopping = threading.Thread(
+            target=chimerax_animation.stop_render_workers, daemon=True
+        )
+        stopping.start()
+        stopping.join(60)
+        page.join(10)
+        assert {
+            "under way": begun,
+            "stopped": not stopping.is_alive(),
+            "error": drawing.get("error"),
+            "render processes left": [pid for pid in pids if alive(pid)],
+        } == {
+            "under way": True,
+            "stopped": True,
+            "error": chimerax_animation._STOPPED_UNDER_WAY.format(2.0),
+            "render processes left": [],
+        }
+
     @pytest.mark.skipif(not sys.platform.startswith("linux"), reason=LINUX_ONLY)
     def test_a_render_process_killed_while_it_draws_takes_its_chimerax_with_it(
         self, client, stand_ins

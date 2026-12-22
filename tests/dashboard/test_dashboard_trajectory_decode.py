@@ -27,6 +27,7 @@ Who may ask these routes, and the path a request names, are tested in
 from __future__ import annotations
 
 import base64
+import filecmp
 import logging
 import os
 import threading
@@ -600,25 +601,33 @@ class TestTrajectoryVolumes:
         assert "taken" in failed["error"]
 
     @pytest.mark.parametrize(
-        "cache_order, saved",
+        "volume_order, saved",
         [
             (None, [0, 1, 2, 3, 4]),
             ([4, 3, 2, 1, 0], [4, 3, 2, 1, 0]),
             ([3, 1, 4, 0, 2], [3, 1, 4, 0, 2]),
             ([2, 0], [2, 0]),
+            ([0, 0, 1], [0, 0, 1]),
         ],
-        ids=["not given", "the path reversed", "another visit order", "two of them"],
+        ids=[
+            "not given",
+            "the path reversed",
+            "another visit order",
+            "two of them",
+            "one of them twice",
+        ],
     )
     def test_the_volumes_are_saved_in_the_order_the_page_gives(
-        self, decoding_client, zdim, tmp_path, cache_order, saved
+        self, decoding_client, zdim, tmp_path, volume_order, saved
     ):
         """After a Reverse or a visit order the page lists the decode's volumes in the
-        order of its path, each by its place in the decode (``cache_order``): file i is
-        the i-th of them. Without the list, the files follow the decode.
+        order of its path, each by its place in the decode (``volume_order``): file i
+        is the i-th of them, and a volume the path visits twice (one particle at two of
+        its points) is written for both. Without the list, the files follow the decode.
         """
         decoded = self.rendered(decoding_client)
         out = tmp_path / "out"
-        ordered = {} if cache_order is None else {"cache_order": cache_order}
+        ordered = {} if volume_order is None else {"volume_order": volume_order}
         reply = ask(
             decoding_client,
             "trajectory_save_volumes",
@@ -638,20 +647,30 @@ class TestTrajectoryVolumes:
         )
 
     @pytest.mark.parametrize(
-        "cache_order",
-        ["4,3,2,1,0", [], [0, 0, 1], [0, 5], [-1, 0], [True, False], [0.0, 1.0]],
+        "volume_order",
+        [
+            "4,3,2,1,0",
+            [],
+            [0, 5],
+            [-1, 0],
+            [True, False],
+            [0.0, 1.0],
+            ["pc9:0", 0],
+            ["PC1·1", 0],
+        ],
         ids=[
             "text",
             "empty",
-            "a volume twice",
             "past the last volume",
             "negative",
             "booleans",
             "fractions",
+            "no volume of cryodrgn analyze",
+            "a volume's label",
         ],
     )
     def test_an_order_of_other_than_the_decoded_volumes_is_refused(
-        self, decoding_client, tmp_path, cache_order
+        self, decoding_client, tmp_path, volume_order
     ):
         token = {"volume_cache_id": self.rendered(decoding_client)["volume_cache_id"]}
         out = tmp_path / "out"
@@ -660,13 +679,82 @@ class TestTrajectoryVolumes:
             "trajectory_save_volumes",
             **token,
             out_dir=str(out),
-            cache_order=cache_order,
+            volume_order=volume_order,
         )
         assert (message, out.exists()) == (
-            "cache_order must be a list of distinct numbers of cached volumes "
-            "(0 to 4).",
+            "volume_order must be a list of numbers of cached volumes (0 to 4) and ids "
+            "of volumes of cryodrgn analyze.",
             False,
         )
+
+    @pytest.mark.parametrize(
+        "decoded_on", ["their grid", "another grid", "another pixel"]
+    )
+    def test_volumes_of_cryodrgn_analyze_are_saved_as_analyze_wrote_them(
+        self,
+        decoding_client,
+        dashboard_experiment,
+        zdim,
+        tmp_path,
+        monkeypatch,
+        decoded_on,
+    ):
+        """A path that shows volumes of cryodrgn analyze (the PC1 volumes at the ends of
+        the direct tab's line): the page names each by its id in its place, and the
+        server copies its file there, once it finds it on the grid and at the pixel
+        size of the decoded volumes. On another grid or at another pixel size they would
+        be maps of another kind on one path: nothing is written, and the reply says
+        why. (They were not written, and the files after them took their numbers.)
+        """
+        from cryodrgn.dashboard import particle_explorer
+        from cryodrgn.mrcfile import MRCHeader
+
+        catalog = {
+            entry["id"]: entry
+            for entry in discover_analyze_volume_catalog(dashboard_experiment)
+        }
+        first, last = catalog["pc1:0"], catalog["pc1:9"]
+        header = MRCHeader.parse(first["path"])
+        grid, apix = int(header.fields["nx"]), header.apix
+        made = {
+            "their grid": (grid, apix),
+            "another grid": (VOLUME_SIZE, apix),
+            "another pixel": (grid, 2 * apix),
+        }[decoded_on]
+        monkeypatch.setattr(
+            particle_explorer, "_decode_z_values_to_vol_paths", _fake_decoder(*made)
+        )
+        decoded = self.rendered(decoding_client)
+        out = tmp_path / "out"
+        order = {"volume_order": ["pc1:0", 1, 2, 3, "pc1:9"]}
+        asked = dict(volume_cache_id=decoded["volume_cache_id"], out_dir=str(out))
+
+        if decoded_on == "their grid":
+            reply = ask(decoding_client, "trajectory_save_volumes", **asked, **order)
+            files = reply["files"]
+            assert {
+                "n_saved": reply["n_saved"],
+                "ends": [
+                    filecmp.cmp(files[0], first["path"], shallow=False),
+                    filecmp.cmp(files[-1], last["path"], shallow=False),
+                ],
+            } == {"n_saved": 5, "ends": [True, True]}
+            np.testing.assert_allclose(
+                latents_saved(files[1:-1], zdim),
+                np.asarray(decoded["z_traj"])[1:4],
+                rtol=1e-6,
+            )
+        else:
+            size = f"{grid}x{grid}x{grid} voxels of {apix:g} Å"
+            other = "x".join([str(made[0])] * 3) + f" of {made[1]:g} Å"
+            message = refused(
+                decoding_client, "trajectory_save_volumes", **asked, **order
+            )
+            assert (message, out.exists()) == (
+                f"The volume of cryodrgn analyze for {first['title']} is {size}, the "
+                f"decoded volumes {other}: they cannot be saved as one path.",
+                False,
+            )
 
     @staticmethod
     def two_points_decoded(client) -> dict:

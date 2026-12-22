@@ -96,8 +96,10 @@ def _fake_volume(z: np.ndarray, row: int, size: int) -> np.ndarray:
     return vol
 
 
-def _fake_decoder(volume_size: int):
-    """Stand-in for ``particle_explorer._decode_z_values_to_vol_paths`` (the GPU decode)."""
+def _fake_decoder(volume_size: int, apix: float = 1.0):
+    """Stand-in for ``particle_explorer._decode_z_values_to_vol_paths`` (the GPU
+    decode), writing ``volume_size`` voxels a side of ``apix`` Å.
+    """
 
     def decode(exp, z_values, mrc_dir, *, progress_token=None):
         from cryodrgn.mrcfile import write_mrc
@@ -109,7 +111,7 @@ def _fake_decoder(volume_size: int):
             gap = np.abs(z_all - z).max(axis=1)
             row = int(np.argmin(gap)) if float(gap.min()) < 1e-6 else -1
             path = os.path.join(mrc_dir, f"vol_{i + 1:03d}.mrc")
-            write_mrc(path, _fake_volume(z, row, volume_size))
+            write_mrc(path, _fake_volume(z, row, volume_size), Apix=apix)
             paths.append(path)
         return paths
 
@@ -198,12 +200,20 @@ def stand_in_dashboard(dashboard_workdir: str):
 
     exp = load_experiment(dashboard_workdir)
     zdim = int(np.asarray(exp.z).shape[1])
+    # Decoded as the run's own decode would be: on the grid and at the pixel size of
+    # the volumes of cryodrgn analyze, which Save writes beside them.
     pc1 = os.path.join(dashboard_workdir, "analyze.2", "pc1", "vol_001.mrc")
-    size = int(np.asarray(parse_mrc(pc1)[0]).shape[0]) if os.path.isfile(pc1) else 16
+    size, apix = 16, 1.0
+    if os.path.isfile(pc1):
+        volume, header = parse_mrc(pc1)
+        size, apix = int(np.asarray(volume).shape[0]), header.apix
+
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("CRYODRGN_DASHBOARD_VOLUME_PIPELINE", "0")
         mp.setattr(
-            particle_explorer, "_decode_z_values_to_vol_paths", _fake_decoder(size)
+            particle_explorer,
+            "_decode_z_values_to_vol_paths",
+            _fake_decoder(size, apix),
         )
         render = _fake_renderer(zdim)
         mp.setattr(particle_explorer, "render_landscape_cycle_static_views", render)

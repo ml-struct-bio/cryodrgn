@@ -10,7 +10,9 @@ direct line after Inexact and a Reverse (as many as the PC samples chosen). Each
 position with its own label and volume after Decode, the point each is drawn at, and the
 particle taken off and put back. The PC1 points once particles are typed beside them. A
 k-means volume picked, which stays chosen when an Other particle at its centre goes,
-also after random indices in the direct tab.
+also after random indices in the direct tab. A particle taken off the direct tab's line
+once it is snapped to particles and decoded, and put back: the others keep their places
+and their volumes.
 
 The server decodes and renders with the stand-ins of ``tests/dashboard/stand_ins.py``, which
 keep the one property these journeys need, identity: every image and every saved volume
@@ -53,9 +55,12 @@ from tests.dashboard.trajectory_page_support import (
     _body,
     _first,
     controls,
+    decode_button,
     decoded_rows,
     named,
+    particles_passed,
     plain_particles,
+    put_on,
     requests_to,
     run_with_pc1_particles_as_kmeans_centres,
 )
@@ -120,11 +125,21 @@ def pc1_volumes(dashboard_experiment) -> list:
 @pytest.fixture
 def as_shown(catalog):
     """What the viewer shows for a particle of the run served: its decoded volume, or,
-    for the particle a k-means volume was made from, that catalog volume.
+    for the particle a k-means volume was made from, that catalog volume where the path
+    takes it as that volume: the direct tab's line passed it, or the k-means set is
+    chosen. A particle put on as itself (typed, drawn by Random, double-clicked) is
+    decoded like any other: given ``line``, the particles the line passed, only those
+    show their k-means volumes.
     """
     centres = {c["plot_row"]: c["hash"] for c in catalog if c["kind"] == "kmeans"}
 
-    return lambda rows: [centres.get(row, row) for row in rows]
+    def shown(rows, line=None) -> list:
+        return [
+            centres.get(row, row) if line is None or row in line else row
+            for row in rows
+        ]
+
+    return shown
 
 
 @pytest.fixture(scope="module")
@@ -470,9 +485,12 @@ class TestTrajectoryCreatorJourneys:
         """The particle nearest PC1·1 typed beside another particle: a position of its
         own, at the particle, with its own volume, which its button, the Other set or
         PC1 taken off leaves as it should; its button or the Other set put back gives it
-        that position again, after PC1·10's as typed. PC1·1's position used to stand
-        for it (11 positions for 12 waypoints), its button stayed on and changed
-        nothing, and the Other set taken off read "Other (some)".
+        a position again, after PC1·10's: the waypoints are in the order they were put
+        on, so its button puts it after the other particle, and the Other set puts both
+        back as typed. PC1·1's position used to stand for it (11 positions for 12
+        waypoints), its button stayed on and changed nothing, and the Other set taken
+        off read "Other (some)". (Its button put it back where it had been typed, before
+        the other particle, which a path typed without it then answered otherwise.)
         """
         nearest = next(c["plot_row"] for c in catalog if c["label"] == "PC1·1")
         also_there = [
@@ -537,8 +555,10 @@ class TestTrajectoryCreatorJourneys:
         # Put back. The list is not compared: it leaves out a particle put back.
         if taken_off == "its button":
             traj.toggle_volume(f"p{nearest}")
+            back = typed[1:] + typed[:1]
         else:
             traj.toggle_particle_set("custom")
+            back = typed
 
         state = traj.state("positions", "path_points", "particle_sets", "picker")
         assert {
@@ -553,7 +573,7 @@ class TestTrajectoryCreatorJourneys:
             "path_points": 12,
             "particle_sets": ["PC1 (all)", "PC2", "Other (all)"],
             "on": True,
-            "volumes": pc1_volumes + typed,
+            "volumes": pc1_volumes + back,
         }
 
     @pytest.mark.parametrize("stand_in_server", RUNS, indirect=True)
@@ -571,24 +591,26 @@ class TestTrajectoryCreatorJourneys:
         self, traj, catalog, plot_xy, order, then
     ):
         """The particle nearest PC1·2 typed beside another: PC1·2's position and the
-        particle's own are at one particle (on the other run a k-means centre, shown
-        with its k-means volume). Original order or Inexact, then Reverse, which puts
-        the particle's position first there. Then Decode what is owed, or (decoded
-        first) the direct tab and back: each position keeps the waypoint the Reverse
-        put there, and its slider label, the list, the path (PC1 samples at their
-        markers) and the volume shown agree; in Original order with Decode after
+        particle's own are at one particle (on the other run a k-means centre, decoded
+        as itself like any typed particle). Original order or Inexact, then Reverse,
+        which puts the particle's position first there. Then Decode what is owed, or
+        (decoded first) the direct tab and back: each position keeps the waypoint the
+        Reverse put there, and its slider label, the list, the path (PC1 samples at
+        their markers) and the volume shown agree; in Original order with Decode after
         the Reverse the path is compared at the typed particles only. Or Original
-        order: the typed particles keep their places. (Taken in path order, PC1·2
-        came first there again. After the Reverse the button offered to render only;
-        the decode then moved PC1·2 to the particle's position, or on the other run
-        swapped the two labels and volumes under the list. Back from the direct tab
-        the labels, the list and the path swapped them while the volumes stayed.
-        Original order gave the other typed particle another place.)
+        order: the waypoints in the order they were put on, the PC1 volumes and then
+        the typed particles as typed, whatever order showed them before. (Taken in
+        path order, PC1·2 came first there again. After the Reverse the button offered
+        to render only; the decode then moved PC1·2 to the particle's position, or on
+        the other run swapped the two labels and volumes under the list. Back from the
+        direct tab the labels, the list and the path swapped them while the volumes
+        stayed. Original order gave the other typed particle another place, and then
+        left the typed particles where the Inexact order and the Reverse had put them.
+        A typed k-means centre showed its k-means volume.)
         """
         particle = {c["label"]: c["plot_row"] for c in catalog}
         marker = {c["label"]: c["xy"] for c in catalog}
         hashes = {c["label"]: c["hash"] for c in catalog}
-        centres = {c["plot_row"]: c["label"] for c in catalog if c["label"][0] == "K"}
         typed = [particle["PC1·2"]] + plain_particles([50], catalog, len(plot_xy))
         traj.type_anchors(typed)
 
@@ -604,12 +626,8 @@ class TestTrajectoryCreatorJourneys:
         if then == "Decode":
             traj.decode_all()
         elif then == "Original order":
-            # The PC1 volumes in their own order, the typed particles in the places
-            # they hold, in the order typed.
             traj.choose_visit_order("preserve")
-            others = iter(f"#{row}" for row in typed)
-            pc1 = iter(PC1)
-            listed = [next(others if n[0] == "#" else pc1) for n in listed]
+            listed = [*PC1, *(f"#{row}" for row in typed)]
         else:
             traj.choose_tab("direct")
             traj.choose_tab("waypoint")
@@ -618,20 +636,13 @@ class TestTrajectoryCreatorJourneys:
             if name in particle:
                 return name.replace("·", " vol")
 
-            row = int(name.lstrip("#"))
-
-            if row in centres:
-                return f"Kmeans vol{centres[row][1:]}"
-
             return f"traj vol{j + 1}"
 
         def volume(name: str):
             if name in hashes:
                 return hashes[name]
 
-            row = int(name.lstrip("#"))
-
-            return hashes[centres[row]] if row in centres else row
+            return int(name.lstrip("#"))
 
         def drawn_there(point, name: str) -> bool:
             if name in marker:
@@ -795,11 +806,13 @@ class TestTrajectoryCreatorJourneys:
     ):
         """PC2 beside two typed particles, where PC2·3 to PC2·6 have one nearest
         particle and PC2·7 and PC2·8 another; Inexact, Reverse and Original order, then
-        Decode what is owed (or, decoded first, nothing). The PC2 samples are in their
-        own order again, the typed particles in the places they hold, and at each
-        position the list, the slider label, the point drawn and the volume shown
-        agree. (Original order kept the reversed order at those particles: PC2·6 to
-        PC2·3, then PC2·8 and PC2·7, listed, labelled, drawn and shown so.)
+        Decode what is owed (or, decoded first, nothing). The waypoints are in the
+        order they were put on, whatever order showed them before: the PC2 samples in
+        their own order, then the typed particles as typed; and at each position the
+        list, the slider label, the point drawn and the volume shown agree. (Original
+        order kept the reversed order at those particles: PC2·6 to PC2·3, then PC2·8
+        and PC2·7, listed, labelled, drawn and shown so; and then it left the typed
+        particles where the Inexact order and the Reverse had put them.)
         """
         particle = {c["label"]: c["plot_row"] for c in catalog}
         marker = {c["label"]: c["xy"] for c in catalog}
@@ -816,12 +829,9 @@ class TestTrajectoryCreatorJourneys:
 
         traj.choose_visit_order("heuristic")
         traj.reverse()
-        reversed_tour = traj.state("list_ids")["list_ids"]
         traj.choose_visit_order("preserve")
         traj.decode_all()
-        others = iter(f"#{row}" for row in typed)
-        samples = iter(pc2)
-        listed = [next(others if n[0] == "#" else samples) for n in reversed_tour]
+        listed = [*pc2, *(f"#{row}" for row in typed)]
 
         def label(j: int, name: str) -> str:
             return name.replace("·", " vol") if name in particle else f"traj vol{j + 1}"
@@ -965,10 +975,10 @@ class TestTrajectoryCreatorJourneys:
     def along_the_path(traj, catalog) -> dict:
         """The list, the slider labels and the volumes shown along the path (each
         position clicked), with what each should be: a PC2 sample's own label and
-        volume, a k-means centre's catalog volume, any other particle's decoded one.
+        volume, any particle's decoded one, a k-means centre's too (typed or added
+        along the line, it is a particle like the others).
         """
         hashes = {c["label"]: c["hash"] for c in catalog}
-        centres = {c["plot_row"]: c["label"] for c in catalog if c["label"][0] == "K"}
         state = traj.state("list_ids", "positions")
         listed = state["list_ids"]
 
@@ -976,21 +986,13 @@ class TestTrajectoryCreatorJourneys:
             if name in hashes:
                 return name.replace("·", " vol")
 
-            row = int(name[1:])
-
-            return (
-                f"Kmeans vol{centres[row][1:]}"
-                if row in centres
-                else f"traj vol{j + 1}"
-            )
+            return f"traj vol{j + 1}"
 
         def volume(name: str):
             if name in hashes:
                 return hashes[name]
 
-            row = int(name[1:])
-
-            return hashes[centres[row]] if row in centres else row
+            return int(name[1:])
 
         return {
             "listed": listed,
@@ -1148,9 +1150,10 @@ class TestTrajectoryCreatorJourneys:
         traj.toggle_volume(f"p{typed[0]}")
         traj.toggle_volume(f"p{typed[0]}")
         path = traj.path_xy()
+        own = traj.state("list_ids")["list_ids"].index(f"#{typed[0]}")
         assert {
             "PC1·2": bool(np.abs(path[1] - sample["xy"]).max() < 5e-3),
-            "the particle": bool(np.abs(path[10] - plot_xy[typed[0]]).max() < 5e-3),
+            "the particle": bool(np.abs(path[own] - plot_xy[typed[0]]).max() < 5e-3),
         } == {"PC1·2": True, "the particle": True}
 
     @pytest.mark.xfail(
@@ -1189,6 +1192,72 @@ class TestTrajectoryCreatorJourneys:
         assert {
             name: drawn_at(point, name) for point, name in zip(path, PC1)
         } == dict.fromkeys(PC1, "its sample")
+
+    @pytest.mark.parametrize(
+        "tab, volume", [("waypoint", "K2"), ("direct", "K2"), ("direct", "PC2·3")]
+    )
+    def test_a_double_click_on_a_particle_takes_the_volumes_standing_on_it_off(
+        self, traj, catalog, tab, volume
+    ):
+        """A particle set chosen, then a double click on a particle a volume of it
+        stands on: K2's, which K2 was made from, or on the direct tab, whose path goes
+        through each volume's particle, the particle nearest PC2·3. Every volume chosen
+        there goes, and the set reads "(some)". (The double click changed nothing there,
+        and on the direct tab gave the particle an Other button.)
+        """
+        particle = {c["label"]: c["plot_row"] for c in catalog}
+        group, prefix, label = (
+            ("kmeans", "K", "Kmeans vol")
+            if volume[0] == "K"
+            else ("pc2", "PC2·", "PC2 vol")
+        )
+
+        if tab == "direct":
+            traj.choose_tab("direct")
+
+        traj.toggle_particle_set(group)
+        traj.double_click_particle(particle[volume])
+        traj.settle()
+        left = [
+            c["label"]
+            for c in catalog
+            if c["label"].startswith(prefix) and c["plot_row"] != particle[volume]
+        ]
+        assert traj.state("particle_sets", "positions") == {
+            "particle_sets": [
+                "Kmeans5 (some)" if group == "kmeans" else "Kmeans5",
+                "PC1",
+                "PC2 (some)" if group == "pc2" else "PC2",
+                "Other",
+            ],
+            "positions": [label + name[len(prefix) :] for name in left],
+        }
+
+    @pytest.mark.parametrize(
+        "tab, volume", [("waypoint", "K2"), ("direct", "K2"), ("direct", "PC2·3")]
+    )
+    def test_a_second_double_click_puts_the_volumes_standing_there_back_as_they_were(
+        self, traj, catalog, tab, volume
+    ):
+        """A particle set chosen, then two double clicks on the particle a volume of it
+        stands on: the volumes the first took off come back as themselves, each at its
+        place in its set, K2 as K2 and PC2·3 to PC2·6 as those four, and the set reads
+        "(all)" again. (The second double click put the particle on as an Other
+        particle, last on the waypoint tab, and the set stayed "(some)".)
+        """
+        particle = {c["label"]: c["plot_row"] for c in catalog}
+
+        if tab == "direct":
+            traj.choose_tab("direct")
+
+        traj.toggle_particle_set("kmeans" if volume[0] == "K" else "pc2")
+        chosen = traj.state("particle_sets", "positions", "list_ids")
+
+        for _ in range(2):
+            traj.double_click_particle(particle[volume])
+            traj.settle()
+
+        assert traj.state("particle_sets", "positions", "list_ids") == chosen
 
     @pytest.mark.parametrize(
         "taken_off", ["the Other set", "one of them", "a particle beside one"]
@@ -1266,42 +1335,55 @@ class TestTrajectoryCreatorJourneys:
     @pytest.mark.parametrize("stand_in_server", RUNS[1:], indirect=True)
     @pytest.mark.parametrize("interpolation", ["direct", "nearest"])
     def test_random_indices_on_a_decoded_line_through_centres_decode_what_is_owed(
-        self, traj, catalog, as_shown, interpolation
+        self, traj, catalog, plot_xy, as_shown, interpolation
     ):
         """The direct tab's line, which passes the particles nearest PC1·2 and PC1·5
         (k-means centres on this run), decoded; random indices added, Inexact, and
         decoded again. The line's points are particles now, the centres too: each
-        position shows its particle's volume (a centre's, its k-means volume), and only
-        particles without one are decoded, at the particles: the random ones, and on a
-        Direct line its own points, which were decoded at their places on the line. The
-        centres join no selection, and the "Points" menu stays. (The centres joined the
-        selection with the random indices, which made the path a particle set's, and
-        each centre took the image of another point.)
+        position shows its particle's volume (a centre the line passed, its k-means
+        volume; a random particle, its own), and only particles without one are
+        decoded: the random ones, and on a Direct line its ends, which were PC1·1's and
+        PC1·10's volumes (its other points decoded the particles nearest them). The
+        centres join no selection: the path is one of particles, with Remove indices
+        and no "Points" menu, and its interpolation radios, locked, show the line's.
+        (The centres joined the selection with the random indices, which made the path
+        a particle set's, and each centre took the image of another point. A Direct
+        line's particles were decoded again. The radios of a snapped line read Direct.)
         """
         centres = {c["plot_row"] for c in catalog if c["kind"] == "kmeans"}
         traj.choose_tab("direct")
         traj.choose_interpolation(interpolation)
         traj.decode_all()
-        line = len(traj.state("ready")["ready"])
+        snapped = interpolation == "nearest"
+        passed = particles_passed(traj, plot_xy)
+        line = passed if snapped else passed[1:-1]
         traj.add_random_indices()
         added = rows_of(traj.state("list_ids")["list_ids"])
         asked = requests_to(traj, "/api/trajectory_volumes")
         traj.choose_visit_order("heuristic")
         traj.decode_all()
-        state = traj.state("list_ids", "list_z", "ready", "enabled")
+        state = traj.state("list_ids", "list_z", "ready", "enabled", "interpolation")
         rows = rows_of(state["list_ids"])
         shown = traj.clicked_volumes()
-        owed = added[line:] if interpolation == "nearest" else added
+        # The random particles, wherever double clicks on them would put them, and a
+        # Direct line's own points.
+        owed = [row for row in added if row not in line]
         assert {
             "ready": state["ready"],
+            "remove indices": state["enabled"]["remove_indices"],
             "points menu": state["enabled"]["points"],
+            "interpolation": [state["interpolation"], state["enabled"]["snap"]],
             "shown": named(shown),
             "decoded": sorted(decoded_rows(asked)),
         } == {
             "ready": [True] * len(rows),
-            "points menu": True,
-            "shown": as_shown(rows),
-            "decoded": sorted(row for row in owed if row not in centres),
+            "remove indices": True,
+            "points menu": False,
+            "interpolation": [interpolation, False],
+            "shown": as_shown(rows, line=passed),
+            "decoded": sorted(
+                row for row in owed if row not in centres or row not in passed
+            ),
         }
         for row, volume, z in zip(rows, shown, state["list_z"]):
             if "z" in volume:
@@ -1323,9 +1405,17 @@ class TestTrajectoryCreatorJourneys:
         state = traj.state("list_ids", "ready", "enabled")
         rows = rows_of(state["list_ids"])
         assert set(typed) <= set(rows)
-        assert state["enabled"]["points"]
-        assert state["ready"] == [True] * len(rows)
-        assert named(traj.clicked_volumes()) == as_shown(rows)
+        assert {
+            "remove indices": state["enabled"]["remove_indices"],
+            "points menu": state["enabled"]["points"],
+            "ready": state["ready"],
+            "shown": named(traj.clicked_volumes()),
+        } == {
+            "remove indices": True,
+            "points menu": False,
+            "ready": [True] * len(rows),
+            "shown": as_shown(rows),
+        }
 
     @pytest.mark.parametrize("stand_in_server", RUNS[1:], indirect=True)
     def test_reset_after_random_indices_on_a_line_through_centres_gives_points_back(
@@ -1333,17 +1423,21 @@ class TestTrajectoryCreatorJourneys:
     ):
         """The direct tab, whose line passes the particles nearest PC1·2 and PC1·5
         (k-means centres on this run); random indices added and Inexact chosen: the
-        centres stay particles of the path, and its "Points" menu stays there. Then
-        Reset: the tab is as it opened. (The centres joined the selection with the
-        random indices, which hid the menu as on a particle set's path, and Reset left
-        it hidden.)
+        centres stay particles of the path, a path of particles with Remove indices and
+        no "Points" menu. Then Reset: the tab is as it opened, the menu there to use.
+        (The centres joined the selection with the random indices, which made the path
+        a particle set's, and Reset left the menu hidden.)
         """
         traj.choose_tab("direct")
         shown = ("tab", "points_menu", "interpolation", "visit_order", "path_points")
         opened = {**traj.state(*shown), **traj.state("enabled")}
         traj.add_random_indices()
         traj.choose_visit_order("heuristic")
-        assert traj.state("enabled")["enabled"]["points"]
+        enabled = traj.state("enabled")["enabled"]
+        assert {"remove indices": True, "points menu": False} == {
+            "remove indices": enabled["remove_indices"],
+            "points menu": enabled["points"],
+        }
         traj.reset()
         assert {**traj.state(*shown), **traj.state("enabled")} == opened
         traj.choose_points(2)
@@ -1392,9 +1486,9 @@ class TestTrajectoryCreatorJourneys:
         } == {
             "particle_sets": ["Kmeans5 (some)", "PC1 (all)", "PC2", "Other (some)"],
             "chosen": ["K2"] + PC1 + [f"p{typed[1]}"],
-            "positions": ["Kmeans vol2"]
-            + [f"PC1 vol{i}" for i in range(1, 11)]
-            + ["traj vol12"],
+            # K2, picked beside PC1, goes last, where a double click on it puts it.
+            "positions": [f"PC1 vol{i}" for i in range(1, 11)]
+            + ["Kmeans vol2", "traj vol12"],
         }
 
     def test_the_kmeans_set_and_no_set_at_all(
@@ -1512,23 +1606,22 @@ class TestTrajectoryCreatorJourneys:
         traj.decode()
         assert named(traj.shown_volumes()) == as_shown(centres)
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="no particle set chosen: typed k-means centre particles are drawn at "
-        "their k-means volumes, which nothing renders. Typed alone they get no slider "
-        "positions and nothing to press; beside other particles their positions stay "
-        "not ready, and 'Render 1 volume' is offered again after every press.",
-    )
+    @pytest.mark.parametrize("tab", ["waypoint", "direct"])
     @pytest.mark.parametrize(
         "beside", [False, True], ids=["centres alone", "a centre and two particles"]
     )
-    def test_kmeans_centres_typed_with_no_set_chosen_show_their_volumes(
-        self, traj, dashboard_experiment, catalog, plot_xy, as_shown, beside
+    def test_kmeans_centres_typed_with_no_set_chosen_show_their_decoded_volumes(
+        self, traj, dashboard_experiment, catalog, plot_xy, beside, tab
     ):
-        """The PC1 set taken off, then k-means centre particles typed (two of them, or
-        the first one beside two other particles), and what is owed decoded and
-        rendered: each position shows its own volume, a centre's its k-means volume.
+        """K-means centre particles typed (two of them, or the first one beside two
+        other particles), with the PC1 set taken off on the waypoint tab, and what is
+        owed decoded and rendered: each position shows the volume decoded at its
+        particle's latent vector, a centre's like any other particle's. A typed particle
+        is itself; a centre is its k-means volume only where that volume is chosen or
+        a line of the direct tab passes it (on the waypoint tab typed centres were drawn
+        at their k-means volumes, which nothing rendered: alone they got no slider
+        positions and nothing to press, beside other particles their positions stayed
+        not ready; the direct tab showed a typed centre's k-means volume, not decoded).
         """
         markers = discover_analyze_volume_markers(dashboard_experiment)
         centres = [int(m["plot_row"]) for m in markers if m["kind"] == "kmeans"]
@@ -1537,14 +1630,17 @@ class TestTrajectoryCreatorJourneys:
         if beside:
             rows = centres[:1] + plain_particles([7, 33], catalog, len(plot_xy))
 
-        traj.toggle_particle_set("pc1")
+        if tab == "direct":
+            traj.choose_tab("direct")
+        else:
+            traj.toggle_particle_set("pc1")
         traj.type_anchors(rows)
         traj.decode_all()
         assert traj.state("decode", "ready") == {
             "decode": "Decode and render volumes",
             "ready": [True] * len(rows),
         }
-        assert named(traj.shown_volumes()) == as_shown(rows)
+        assert named(traj.shown_volumes()) == rows
 
     @pytest.mark.parametrize("stand_in_server", RUNS, indirect=True)
     @pytest.mark.parametrize("between", ["1", "3"])
@@ -1600,21 +1696,29 @@ class TestTrajectoryCreatorJourneys:
         }
 
         traj.add_random_indices()
-        partly = traj.state("path_points", "ready", "slider_stops", "enabled")
-        # Six positions have their volume, ten do not: Decode is offered for those.
+        partly = traj.state(
+            "path_points", "list_ids", "ready", "slider_stops", "enabled"
+        )
+        # Six positions have their volume, ten do not: Decode is offered for those. The
+        # random particles go where double clicks on them would, between the line's
+        # ends, which stay. (They went after its last point.)
         assert controls(partly, ("decode",)) == {"decode": True}
         del partly["enabled"]
-        assert partly == {
+        listed = rows_of(partly.pop("list_ids"))
+        assert {**partly, "ends": [listed[0], listed[-1]]} == {
             "path_points": 16,
-            "ready": [True] * 6 + [False] * 10,
+            "ready": [row in rows for row in listed],
             "slider_stops": 16,
+            "ends": [rows[-1], rows[0]],
         }
         traj.choose_visit_order("heuristic")
         state = traj.state("list_ids", "ready")
         # What was decoded stays decoded, wherever the new order puts it.
         assert state["ready"] == [row in rows for row in rows_of(state["list_ids"])]
         traj.decode()
-        assert named(traj.shown_volumes()) == as_shown(rows_of(state["list_ids"]))
+        assert named(traj.shown_volumes()) == as_shown(
+            rows_of(state["list_ids"]), line=rows
+        )
 
         traj.reset()
         state = traj.state("path_points", "visit_order", "ready", "showing")
@@ -1648,6 +1752,195 @@ class TestTrajectoryCreatorJourneys:
         rows = rows_of(traj.state("list_ids")["list_ids"])
         traj.decode()
         assert named(traj.shown_volumes()) == as_shown(rows)
+
+    @pytest.mark.parametrize(
+        "axes", [("PC1", "PC3"), ("UMAP1", "UMAP2")], ids=["PC1 and PC3", "UMAP"]
+    )
+    def test_a_decoded_drawn_line_keeps_its_points_on_other_axes_and_back(
+        self, traj, dashboard_experiment, plot_xy, axes
+    ):
+        """Direct tab, its straight line decoded. On other axes, PC1 and PC3 or UMAP
+        (where a line cannot be drawn), and back on PC1 and PC2, it stays the line: its
+        list and its volumes stay, its inner points stand at the particles they decode,
+        and back there the line is where it was drawn. (On PC1 and PC3 the line was
+        drawn anew through the particles nearest its old points there: the list went
+        empty while the straight line's volumes stayed ready, and Save wrote those. On
+        UMAP it became a line snapped to particles, whose volumes were all owed again.)
+        """
+        traj.choose_tab("direct")
+        traj.decode()
+        drawn = traj.path_xy()
+        passed = particles_passed(traj, plot_xy)[1:-1]
+        kept = ("path_points", "list_ids", "list_z", "ready", "decode", "interpolation")
+        before = {**traj.state(*kept), "shown": named(traj.shown_volumes())}
+        traj.choose_axes(*axes)
+        there = {**traj.state(*kept), "shown": named(traj.shown_volumes())}
+        inner = traj.path_xy()[1:-1]
+        traj.choose_axes("PC1", "PC2")
+        back = {**traj.state(*kept), "shown": named(traj.shown_volumes())}
+        assert {"there": there, "back": back} == {"there": before, "back": before}
+        assert np.allclose(traj.path_xy(), drawn, atol=1e-3)
+        particles = dashboard_experiment.plot_df[list(axes)].values[passed]
+        assert np.allclose(inner, particles, atol=1e-3)
+
+    def test_a_drawn_line_decoded_on_umap_shows_the_volumes_it_has_where_drawn(
+        self, traj, pc1_volumes, plot_xy
+    ):
+        """Direct tab, then UMAP before its straight line is decoded: decoded there,
+        each inner point shows the volume of the particle it decodes on PC1 and PC2,
+        and back there nothing is owed. (On UMAP the line became one snapped to
+        particles, its ends particles instead of the PC1 volumes, and back on PC1 and
+        PC2 it stayed that line, its eight inner volumes owed again.)
+        """
+        traj.choose_tab("direct")
+        passed = particles_passed(traj, plot_xy)[1:-1]
+        listed = traj.state("list_ids", "list_z")
+        traj.choose_axes("UMAP1", "UMAP2")
+        traj.decode()
+        traj.choose_axes("PC1", "PC2")
+        state = traj.state("list_ids", "list_z", "ready", "decode")
+        assert {**state, "shown": named(traj.shown_volumes())} == {
+            **listed,
+            "ready": [True] * 10,
+            "decode": "Decode and render volumes",
+            "shown": [pc1_volumes[0]] + passed + [pc1_volumes[-1]],
+        }
+
+    def test_a_drawn_line_kept_on_umap_stays_at_its_particles_when_dragged(self, traj):
+        """Direct tab, its straight line decoded, then UMAP, where the line stands at
+        the particles its points decode: a point dragged there does not move, and its
+        volume stays. (The line became one snapped to particles, its ten volumes owed
+        again, and a point dragged there moved off its particle.)
+        """
+        traj.choose_tab("direct")
+        traj.decode()
+        traj.choose_axes("UMAP1", "UMAP2")
+        kept = ("path_xy", "list_ids", "list_z", "ready", "decode", "interpolation")
+        before = traj.state(*kept)
+
+        with traj.overlapping():
+            traj.drag_path_point(4, 30, 20)
+
+        traj.settle()
+        assert traj.state(*kept) == before
+
+    @pytest.mark.parametrize(
+        "axes",
+        [None, ("PC1", "PC3"), ("UMAP1", "UMAP2")],
+        ids=["where drawn", "PC1 and PC3", "UMAP"],
+    )
+    def test_a_particle_double_clicked_onto_a_decoded_drawn_line_owes_its_volume_only(
+        self, traj, dashboard_experiment, catalog, pc1_volumes, axes
+    ):
+        """Direct tab, its straight line decoded, then other axes or not, and a particle
+        the line does not pass double-clicked onto it: that particle owes its volume,
+        and only it; every other point shows the volume of the particle it decodes, as
+        the new one does once decoded. (On PC1 and PC3, where the line was drawn anew,
+        four of its other points owed their volumes again; on UMAP, where it had become
+        a line snapped to particles, every volume was owed again.)
+        """
+        traj.choose_tab("direct")
+        traj.decode()
+
+        if axes:
+            traj.choose_axes(*axes)
+
+        xy = dashboard_experiment.plot_df[list(axes or ("PC1", "PC2"))].values
+        taken = set(particles_passed(traj, xy)) | {c["plot_row"] for c in catalog}
+        row = next(row for row in range(len(xy)) if row not in taken)
+        traj.double_click_free_particle(row)
+        traj.settle()
+        line = [pc1_volumes[0]] + particles_passed(traj, xy)[1:-1] + [pc1_volumes[-1]]
+        new = line.index(row)
+        seen = {**traj.state("ready", "decode"), "shown": named(traj.clicked_volumes())}
+        traj.decode()
+        assert {"double-clicked": seen, "decoded": named(traj.shown_volumes())} == {
+            "double-clicked": {
+                "ready": [j != new for j in range(len(line))],
+                "decode": decode_button(1, 1),
+                "shown": ["nothing" if j == new else v for j, v in enumerate(line)],
+            },
+            "decoded": line,
+        }
+
+    @pytest.mark.parametrize(
+        "axes", [None, ("UMAP1", "UMAP2")], ids=["where drawn", "UMAP"]
+    )
+    def test_fewer_points_on_a_decoded_drawn_line_keep_the_volumes_of_their_particles(
+        self, traj, dashboard_experiment, plot_xy, pc1_volumes, axes
+    ):
+        """Direct tab, its straight line decoded, then UMAP or not, and six points
+        chosen in the "Points" menu: the line is laid again through six points, each of
+        which decodes the particle nearest it. A point that decodes a particle the line
+        decoded shows that volume; any other owes its own, and shows it once decoded.
+        (A point between two old ones showed the volume of the old point nearest it,
+        another particle's, and owed nothing. On UMAP, where the line had become one
+        snapped to particles, all six were owed.)
+        """
+        traj.choose_tab("direct")
+        traj.decode()
+        decoded = particles_passed(traj, plot_xy)[1:-1]
+
+        if axes:
+            traj.choose_axes(*axes)
+
+        traj.choose_points(6)
+        xy = dashboard_experiment.plot_df[list(axes or ("PC1", "PC2"))].values
+        inner = particles_passed(traj, xy)[1:-1]
+        line = [pc1_volumes[0]] + inner + [pc1_volumes[-1]]
+        kept = [True] + [row in decoded for row in inner] + [True]
+        seen = {**traj.state("ready", "decode"), "shown": named(traj.clicked_volumes())}
+        traj.decode_all()
+        owed = kept.count(False)
+        assert {"six points": seen, "decoded": named(traj.shown_volumes())} == {
+            "six points": {
+                "ready": kept,
+                "decode": decode_button(owed, owed),
+                "shown": [v if has else "nothing" for v, has in zip(line, kept)],
+            },
+            "decoded": line,
+        }
+
+    @pytest.mark.parametrize("redrawn", ["turn", "level"])
+    def test_points_back_on_a_drawn_line_after_a_redraw_owe_their_pictures(
+        self, traj, pc1_volumes, plot_xy, redrawn
+    ):
+        """Direct tab, its straight line decoded, six points chosen in the "Points" menu
+        and the line drawn again for a turn of the view or another level, then ten
+        points again: each point decodes the particle it decoded before. One that was
+        not on the shorter line has its volume still and owes its picture only, as the
+        one it kept is of the view or level before, and one press renders them. (After
+        a turn the line at ten points again owed four decodes, and once decoded its
+        positions showed the volumes of other points, PC1·1's at the third. After
+        another level it owed nothing.)
+        """
+        traj.choose_tab("direct")
+        traj.decode_all()
+        line = [pc1_volumes[0], *particles_passed(traj, plot_xy)[1:-1], pc1_volumes[-1]]
+        traj.choose_points(6)
+        shorter = particles_passed(traj, plot_xy)[1:-1]
+
+        if redrawn == "turn":
+            traj.rotate_view("y")
+        else:
+            traj.change_level()
+
+        traj.choose_points(10)
+        kept = [True, *(row in shorter for row in line[1:-1]), True]
+        seen = {
+            "passed": particles_passed(traj, plot_xy)[1:-1],
+            **traj.state("ready", "decode"),
+            "shown": named(traj.clicked_volumes()),
+        }
+        traj.decode()
+        seen["rendered"] = named(traj.shown_volumes())
+        assert seen == {
+            "passed": line[1:-1],
+            "ready": kept,
+            "decode": decode_button(0, kept.count(False)),
+            "shown": [v if has else "nothing" for v, has in zip(line, kept)],
+            "rendered": line,
+        }
 
     def test_points_added_between_the_waypoints(self, traj, browser_problems, catalog):
         """ "Add points using graph traversal" walks the neighbour graph between the
@@ -1709,6 +2002,47 @@ class TestTrajectoryCreatorJourneys:
             "s.list_ids.length === s.path_points && s.path_points === s.ticks"
         ), traj.state("list_ids", "path_points", "ticks")
 
+    @pytest.mark.parametrize("how", ["line", "graph"])
+    @pytest.mark.parametrize("waypoints", ["random particles", "PC1", "k-means"])
+    def test_each_point_added_between_the_waypoints_is_a_particle_not_on_the_path(
+        self, traj, catalog, how, waypoints
+    ):
+        """Five points added between each two waypoints, along the direct line or by
+        graph traversal: a place whose particle is on the path already, a waypoint's (a
+        catalog volume's is that of its marker) or one added before it, adds no point. A
+        path does not pass a particle twice. The waypoints stay as they were. (Such a
+        particle was on the path two or three times.)
+        """
+        if waypoints != "PC1":
+            traj.toggle_particle_set("pc1")
+        if waypoints == "random particles":
+            traj.add_random_indices()
+        elif waypoints == "k-means":
+            traj.toggle_particle_set("kmeans")
+        before = traj.state("list_ids")["list_ids"]
+        if how == "graph":
+            traj.choose_neighbours(20, 20)
+        traj.add_points(how, 5)
+        listed = traj.state("list_ids")["list_ids"]
+        row = {c["label"]: c["plot_row"] for c in catalog}
+
+        def particle(name: str) -> int:
+            return row[name] if name in row else int(name.lstrip("#"))
+
+        on_the_path = {particle(name) for name in before}
+        again = []
+        for name in listed:
+            if name in before:
+                continue
+            if particle(name) in on_the_path:
+                again.append(name)
+            on_the_path.add(particle(name))
+        assert {
+            "waypoints": [name for name in listed if name in before],
+            "added": len(listed) > len(before),
+            "again": again,
+        } == {"waypoints": before, "added": True, "again": []}
+
     @pytest.mark.parametrize("order", ["preserve", "heuristic"])
     def test_a_random_particle_taken_off_and_put_back_is_listed_again(
         self, traj, order
@@ -1739,6 +2073,644 @@ class TestTrajectoryCreatorJourneys:
             "listed": sorted(on),
         }
 
+    @staticmethod
+    def as_drawn(traj) -> dict:
+        """The path as the page shows it: its points on the plot and their markers, the
+        particles listed, the slider positions that are ready, the volume shown at each
+        (clicked; ``"nothing"`` at one that is not ready) and what the button owes.
+        """
+        state = traj.state("path_points", "markers", "list_ids", "ready", "decode")
+
+        return {
+            "points": state["path_points"],
+            "markers": state["markers"],
+            "listed": rows_of(state["list_ids"]),
+            "ready": state["ready"],
+            "shown": named(traj.clicked_volumes()),
+            "decode": state["decode"],
+        }
+
+    @staticmethod
+    def without(drawn: dict, *rows) -> dict:
+        """``drawn`` (see ``as_drawn``) once the particles ``rows`` are taken off: a
+        point, a marker and a slider position fewer for each, and every particle left
+        with the volume it had.
+        """
+        left = [j for j, row in enumerate(drawn["listed"]) if row not in rows]
+        per_position = ("listed", "ready", "shown")
+
+        return {
+            **drawn,
+            **{key: [drawn[key][j] for j in left] for key in per_position},
+            "points": len(left),
+            "markers": drawn["markers"][: len(left)],
+        }
+
+    @pytest.mark.parametrize("stand_in_server", RUNS, indirect=True)
+    @pytest.mark.parametrize("count", [10, 20])
+    def test_each_point_of_the_line_snapped_to_particles_is_at_a_particle_of_its_own(
+        self, traj, count
+    ):
+        """Direct tab: the line snapped to particles at 10 points, and at 20. A line
+        passes each particle once: where two of its points are nearest one particle,
+        the later one is at the nearest particle that the line is not at yet, and the
+        line keeps the count the "Points" menu shows. (At 20 points the line was twice
+        at each of two particles, on both runs.)
+        """
+        traj.choose_tab("direct")
+        traj.choose_interpolation("nearest")
+        traj.choose_points(count)
+        listed = rows_of(traj.state("list_ids")["list_ids"])
+        again = sorted({row for row in listed if listed.count(row) > 1})
+        assert {"points": len(listed), "again": again} == {"points": count, "again": []}
+
+    def a_snapped_line_decoded(self, traj, as_shown, *, random: bool = False) -> dict:
+        """Direct tab: the line snapped to particles (with ``random``, and ten random
+        particles on it, where double clicks on them would put them), decoded and
+        rendered, the particle sets unfolded. The path as drawn (``as_drawn``), every
+        position ready with its particle's volume; the line's own particles (``line``);
+        and those of its particles that the Other set has a button for, in path order.
+        The particle nearest a catalog volume has none, and which those are depends on
+        how the fixture was trained: these journeys take up to two particles off, and
+        the line is a path of particles while two are still chosen.
+        """
+        traj.choose_tab("direct")
+        traj.choose_interpolation("nearest")
+        line = rows_of(traj.state("list_ids")["list_ids"])
+
+        if random:
+            traj.add_random_indices()
+
+        traj.decode_all()
+        traj.show_individual_volumes()
+        drawn = self.as_drawn(traj)
+        n = 20 if random else 10
+        assert drawn == {
+            "points": n,
+            "markers": drawn["markers"],
+            "listed": drawn["listed"],
+            "ready": [True] * n,
+            "shown": as_shown(drawn["listed"], line=line),
+            "decode": "Decode and render volumes",
+        }
+        on = {b["label"] for b in traj.state("picker")["picker"] if b["on"]}
+        others = [row for row in drawn["listed"] if f"p{row}" in on]
+        assert len(others) >= 4, f"too few plain particles on the path: {others}"
+
+        return {"drawn": drawn, "line": line, "others": others}
+
+    def a_path_of_particles_decoded(self, traj, as_shown, plot_xy, path: str) -> list:
+        """Direct tab, decoded and rendered, one of the paths that go through the
+        particles chosen only: ``"random particles"`` (the line and ten random ones),
+        ``"typed particles"`` (``SIX``; ``"typed particles, Inexact"``: in that visit
+        order) or ``"a snapped line less a particle"`` (its second plain one off).
+        Returns the particles the line passed (``as_shown``'s ``line``).
+        """
+        line = []
+
+        if path == "a snapped line less a particle":
+            snapped = self.a_snapped_line_decoded(traj, as_shown)
+            traj.toggle_volume(f"p{snapped['others'][1]}")
+            line = snapped["line"]
+        else:
+            traj.choose_tab("direct")
+
+            if path == "random particles":
+                line = particles_passed(traj, plot_xy)
+                traj.add_random_indices()
+            else:
+                traj.type_anchors(SIX)
+
+                if path == "typed particles, Inexact":
+                    traj.choose_visit_order("heuristic")
+
+            traj.decode_all()
+
+        return line
+
+    @pytest.mark.parametrize("by", ["its button", "a double click"])
+    @pytest.mark.parametrize(
+        "which", ["the first of them", "one in the middle", "the last of them"]
+    )
+    def test_a_particle_taken_off_a_decoded_snapped_line_leaves_the_others_in_place(
+        self, traj, as_shown, which, by
+    ):
+        """Direct tab, the line snapped to particles, decoded and rendered, then one of
+        its particles taken off by its button in the particle sets or by a double click
+        on it: the particles left are the path, a point, a marker and a slider position
+        fewer, each with the volume it had and nothing owed. (The line kept its ten
+        points for the nine volumes left: ten markers on a path of nine points, two
+        positions without their volume, 'Decode and render 2 volumes', and the
+        positions after the particle showing the volume of the one before. A double
+        click put the particle on the line a second time.)
+        """
+        line = self.a_snapped_line_decoded(traj, as_shown)
+        others = line["others"]
+        row = {
+            "the first of them": others[0],
+            "one in the middle": others[len(others) // 2],
+            "the last of them": others[-1],
+        }[which]
+
+        if by == "its button":
+            traj.toggle_volume(f"p{row}")
+        else:
+            traj.double_click_particle(row)
+            traj.settle()
+
+        assert self.as_drawn(traj) == self.without(line["drawn"], row)
+
+    def test_a_snapped_line_without_two_of_its_particles_is_turned_and_reversed(
+        self, traj, as_shown
+    ):
+        """Two particles of the decoded line taken off one after the other, then Rotate,
+        Reverse and Rotate again: every position left shows its own volume each time.
+        (The decode's cache kept the positions it was decoded at: Rotate drew each
+        volume after a particle taken off one position late, and the first and last
+        were dropped by the Reverse that followed a Rotate.)
+        """
+        line = self.a_snapped_line_decoded(traj, as_shown)
+        others = line["others"]
+        gone = [others[len(others) // 2], others[-1]]
+        left = self.without(line["drawn"], *gone)
+        seen = {}
+        traj.toggle_volume(f"p{gone[0]}")
+        traj.toggle_volume(f"p{gone[1]}")
+        seen["taken off"] = self.as_drawn(traj)
+        traj.rotate_view("x")
+        seen["turned"] = self.as_drawn(traj)
+        traj.reverse()
+        seen["reversed"] = self.as_drawn(traj)
+        traj.rotate_view("y")
+        seen["reversed, turned"] = self.as_drawn(traj)
+        back = {**left, "listed": left["listed"][::-1], "shown": left["shown"][::-1]}
+        assert seen == {
+            "taken off": left,
+            "turned": left,
+            "reversed": back,
+            "reversed, turned": back,
+        }
+
+    @pytest.mark.parametrize("meanwhile", ["nothing", "the view turned"])
+    def test_a_particle_put_back_on_a_decoded_snapped_line_takes_its_place_again(
+        self, traj, as_shown, meanwhile
+    ):
+        """One particle of the decoded line taken off and put back: the path, its list,
+        its slider and its volumes are as before. With the view turned in between, its
+        volume is still decoded and owes its picture only: one press renders it.
+        """
+        line = self.a_snapped_line_decoded(traj, as_shown)
+        before = line["drawn"]
+        row = line["others"][len(line["others"]) // 2]
+        at = before["listed"].index(row)
+        traj.toggle_volume(f"p{row}")
+
+        if meanwhile == "the view turned":
+            traj.rotate_view("x")
+
+        traj.toggle_volume(f"p{row}")
+        seen = {"put back": self.as_drawn(traj)}
+        expected = {"put back": before}
+
+        if meanwhile == "the view turned":
+            expected["put back"] = {
+                **before,
+                "ready": [j != at for j in range(len(before["ready"]))],
+                "shown": [*before["shown"][:at], "nothing", *before["shown"][at + 1 :]],
+                "decode": "Render 1 volume",
+            }
+            traj.decode()
+            seen["rendered"] = self.as_drawn(traj)
+            expected["rendered"] = before
+
+        assert seen == expected
+
+    def test_a_decoded_random_particle_put_back_is_shown_where_it_is_listed(
+        self, traj, as_shown
+    ):
+        """The snapped line and ten random particles decoded, one of the random ones
+        taken off and put back: it has one place on the path, in the list and on the
+        slider alike, every particle shows its own volume and nothing is owed. (The
+        list had it second, the slider last.)
+        """
+        path = self.a_snapped_line_decoded(traj, as_shown, random=True)
+        before = path["drawn"]
+        added = [row for row in path["others"] if row not in path["line"]]
+        row = added[len(added) // 2]
+        traj.toggle_volume(f"p{row}")
+        traj.toggle_volume(f"p{row}")
+        seen = self.as_drawn(traj)
+        assert sorted(seen["listed"]) == sorted(before["listed"])
+        assert seen == {
+            **before,
+            "listed": seen["listed"],
+            "shown": as_shown(seen["listed"], line=path["line"]),
+        }
+
+    @pytest.mark.parametrize("meanwhile", ["nothing", "the view turned"])
+    def test_the_other_set_taken_off_a_decoded_snapped_line_comes_back_as_it_was(
+        self, traj, as_shown, meanwhile
+    ):
+        """The particles of the decoded line that are the Other set's, taken off with
+        the set's button: the particles left are the path, each with the volume it had
+        and nothing owed. The button pressed again puts them back where they were, with
+        the volumes decoded for them; after a turn of the view in between they owe
+        their pictures only, and one press renders them. (The line kept its ten points
+        and was drawn through other particles, only its two ends ready: 'Decode and
+        render 8 volumes'. A second press left three positions ready and owed 'Decode 6
+        volumes and render 7 volumes'.)
+        """
+        line = self.a_snapped_line_decoded(traj, as_shown)
+        before, others = line["drawn"], line["others"]
+        assert len(before["listed"]) - len(others) >= 2, "the set is most of the line"
+        traj.toggle_particle_set("custom")
+        seen = {"taken off": self.as_drawn(traj)}
+        expected = {"taken off": self.without(before, *others)}
+
+        if meanwhile == "the view turned":
+            traj.rotate_view("x")
+
+        traj.toggle_particle_set("custom")
+        seen["chosen again"] = self.as_drawn(traj)
+        expected["chosen again"] = before
+
+        if meanwhile == "the view turned":
+            back = [row in others for row in before["listed"]]
+            expected["chosen again"] = {
+                **before,
+                "ready": [not b for b in back],
+                "shown": ["nothing" if b else v for b, v in zip(back, before["shown"])],
+                "decode": f"Render {len(others)} volumes",
+            }
+            traj.decode()
+            seen["rendered"] = self.as_drawn(traj)
+            expected["rendered"] = before
+
+        assert seen == expected
+
+    @pytest.mark.parametrize("button", ["the set's", "the particle's own"])
+    def test_a_snapped_line_keeps_a_particle_it_needs_for_its_two_points(
+        self, traj, button
+    ):
+        """A line of two points snapped to particles and decoded: without a particle of
+        it no path would be left, so a button that takes one off leaves the line, its
+        volumes and its particle sets as they are, and the page says why. (The press
+        took both volumes, 'Decode and render 2 volumes', and nothing was said.)
+        """
+        traj.choose_tab("direct")
+        traj.choose_points(2)
+        traj.choose_interpolation("nearest")
+        traj.decode_all()
+        traj.show_individual_volumes()
+        shown = ("picker", "particle_sets", "save_volumes")
+        before = {**self.as_drawn(traj), **traj.state(*shown)}
+        on = {b["label"] for b in before["picker"] if b["on"]}
+        others = [row for row in before["listed"] if f"p{row}" in on]
+        assert others, "neither particle of the line is a plain one"
+
+        if button == "the set's":
+            traj.toggle_particle_set("custom")
+        else:
+            traj.toggle_volume(f"p{others[0]}")
+
+        assert {**self.as_drawn(traj), **traj.state(*shown, "error_line")} == {
+            **before,
+            "ready": [True, True],
+            "error_line": "A path needs at least two points: the line keeps its "
+            "particles.",
+        }
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "random particles",
+            "typed particles, Inexact",
+            "a snapped line less a particle",
+        ],
+    )
+    def test_a_path_of_particles_has_no_points_menu(
+        self, traj, as_shown, plot_xy, path
+    ):
+        """A path of particles in the direct tab, decoded and rendered: it has one point
+        for each particle, so the "Points" menu, which counts the points of the tab's
+        line, is hidden. Reset brings the line back with the menu's count, and the menu
+        with it. (The menu stayed, read "Interpolation points between anchors" and
+        changed nothing on screen.)
+        """
+        self.a_path_of_particles_decoded(traj, as_shown, plot_xy, path)
+        on_the_path = traj.state("enabled")["enabled"]["points"]
+        traj.reset()
+        after = traj.state("path_points", "points_menu", "enabled")
+        assert {
+            "on the path": on_the_path,
+            "after reset": after["enabled"]["points"],
+            "line": after["path_points"],
+        } == {
+            "on the path": False,
+            "after reset": True,
+            "line": int(after["points_menu"]),
+        }
+
+    def test_a_point_dragged_onto_the_next_one_lands_on_a_particle_of_its_own(
+        self, traj, as_shown, plot_xy
+    ):
+        """A point of the decoded line snapped to particles, dragged onto the particle
+        of the point after it: a line passes each particle once, so the point lands on
+        the nearest particle that no other point is at, which owes its decode, and the
+        other points keep their volumes. (It was at that particle too, and every point
+        between the line's ends lost its volume: 'Decode and render 8 volumes'.)
+        """
+        line = self.a_snapped_line_decoded(traj, as_shown)
+        before = line["drawn"]
+        listed = list(before["listed"])
+        at = len(listed) // 2
+        onto = traj.path_xy()[at + 1]
+        far = np.linalg.norm(plot_xy - onto, axis=1)
+        far[listed[:at] + listed[at + 1 :]] = np.inf
+        listed[at] = int(np.argmin(far))
+        assert listed[at] != before["listed"][at], "the point's own particle is nearest"
+        traj.drag_path_point(at, to=onto)
+        assert self.as_drawn(traj) == {
+            **before,
+            "listed": listed,
+            "ready": [j != at for j in range(len(listed))],
+            "shown": [*before["shown"][:at], "nothing", *before["shown"][at + 1 :]],
+            "decode": "Decode and render 1 volume",
+        }
+
+    @pytest.mark.parametrize(
+        "meanwhile",
+        ["a little", "away", "away and decoded", "away while the view turned"],
+    )
+    def test_a_point_dragged_back_onto_its_particle_has_its_volume_again(
+        self, traj, as_shown, catalog, plot_xy, meanwhile
+    ):
+        """A point of the decoded line snapped to particles, dragged a little and let go
+        on its own particle, or dragged to a plain particle off the line first (and
+        a decode there): back on its particle it has the volume and the picture it had,
+        and nothing is owed. After a turn of the view while it was away, its picture
+        is of the old view: it owes that picture only, and one press renders it. (The
+        point's particle lost its decoded volume, and the point owed its decode again.)
+        """
+        line = self.a_snapped_line_decoded(traj, as_shown)
+        before = line["drawn"]
+        at = len(before["listed"]) // 2
+        own = before["listed"][at]
+
+        if meanwhile == "a little":
+            traj.drag_path_point(at, 2, 1)
+        else:
+            taken = {c["plot_row"] for c in catalog} | set(before["listed"])
+            away = next(r for r in range(len(plot_xy)) if r not in taken)
+            traj.drag_path_point(at, to=plot_xy[away])
+
+            if meanwhile == "away and decoded":
+                traj.decode()
+            elif meanwhile == "away while the view turned":
+                traj.rotate_view("x")
+
+            traj.drag_path_point(at, to=plot_xy[own])
+
+        seen = {"back": self.as_drawn(traj)}
+        expected = {"back": before}
+
+        if meanwhile == "away while the view turned":
+            expected["back"] = {
+                **before,
+                "ready": [j != at for j in range(len(before["ready"]))],
+                "shown": [*before["shown"][:at], "nothing", *before["shown"][at + 1 :]],
+                "decode": "Render 1 volume",
+            }
+            traj.decode()
+            seen["rendered"] = self.as_drawn(traj)
+            expected["rendered"] = before
+
+        assert seen == expected
+
+    @pytest.mark.parametrize(
+        ("decoded_there", "redrawn"),
+        [(False, None), (False, "turn"), (True, "turn"), (False, "level")],
+        ids=[
+            "at once",
+            "after a turn of the view",
+            "after a decode and a turn",
+            "after another level",
+        ],
+    )
+    def test_particles_back_on_a_snapped_line_keep_the_volumes_decoded_for_them(
+        self, traj, as_shown, decoded_there, redrawn
+    ):
+        """The decoded line snapped to particles, six points chosen in the "Points"
+        menu, then ten again. At six the line passes through particles decoded before
+        and through new ones, and only a new one owes a decode; at ten it passes through
+        its own particles again, each ready at once. After a turn of the view or another
+        level while it was off the line, a particle has its volume still and owes its
+        picture, as the shorter line alone was drawn again, and one press makes every
+        position ready with its own volume. (Another count left only the line's two ends
+        decoded, whatever particles the new line shared with the old: 'Decode and render
+        4 volumes' at six points, 'Decode and render 8 volumes' at ten again. A turn on
+        the shorter line gave its slider ten positions. At ten again the line passed
+        other particles than at first.)
+        """
+        line = self.a_snapped_line_decoded(traj, as_shown)
+        decoded = set(line["drawn"]["listed"])
+        pictured = set(decoded)
+        traj.choose_points(6)
+        shorter = self.as_drawn(traj)
+
+        def as_owed(drawn: dict) -> dict:
+            """``drawn`` as the page owes it: each particle with a picture ready."""
+            listed = drawn["listed"]
+            ready = [row in pictured for row in listed]
+            new = sum(row not in decoded for row in listed)
+
+            return {
+                "points": len(listed),
+                "markers": drawn["markers"],
+                "listed": listed,
+                "ready": ready,
+                "shown": [
+                    volume if has else "nothing"
+                    for volume, has in zip(as_shown(listed), ready)
+                ],
+                "decode": decode_button(new, ready.count(False)),
+            }
+
+        expected = {"six points": as_owed(shorter)}
+
+        if decoded_there:
+            traj.decode()
+            decoded |= set(shorter["listed"])
+            pictured |= set(shorter["listed"])
+
+        if redrawn == "turn":
+            traj.rotate_view("x")
+        elif redrawn == "level":
+            traj.change_level()
+
+        if redrawn:
+            pictured &= set(shorter["listed"])
+
+        traj.choose_points(10)
+        seen = {"six points": shorter, "ten again": self.as_drawn(traj)}
+        expected["ten again"] = as_owed(line["drawn"])
+        seen["presses"] = traj.decode_all()
+        expected["presses"] = 1 if redrawn else 0
+        seen["decoded"] = self.as_drawn(traj)
+        pictured |= decoded
+        expected["decoded"] = as_owed(line["drawn"])
+        assert seen == expected
+
+    @pytest.mark.parametrize("redrawn", ["turn", "level"])
+    def test_a_pc1_volume_put_back_after_a_redraw_owes_its_picture(
+        self, traj, pc1_volumes, redrawn
+    ):
+        """The PC1 volumes rendered, PC1·3 taken off, and the others drawn again for a
+        turn of the view or another level: put back, PC1·3 owes its picture, as the one
+        it kept is of the view or level before, and one press renders it. (The page
+        came to rest before another level was drawn: PC1·3, put back by then, owed
+        nothing.)
+        """
+        traj.decode_all()
+        traj.show_individual_volumes()
+        traj.toggle_volume("PC1·3")
+
+        if redrawn == "turn":
+            traj.rotate_view("y")
+        else:
+            traj.change_level()
+
+        def drawn() -> dict:
+            return {
+                **traj.state("ready", "decode"),
+                "shown": named(traj.clicked_volumes()),
+            }
+
+        traj.toggle_volume("PC1·3")
+        seen = {"put back": drawn()}
+        traj.decode()
+        seen["rendered"] = drawn()
+        assert seen == {
+            "put back": {
+                "ready": [k != 2 for k in range(10)],
+                "decode": "Render 1 volume",
+                "shown": [*pc1_volumes[:2], "nothing", *pc1_volumes[3:]],
+            },
+            "rendered": {
+                "ready": [True] * 10,
+                "decode": "Decode and render volumes",
+                "shown": pc1_volumes,
+            },
+        }
+
+    @pytest.mark.parametrize("when", ["once it is decoded", "during its decode"])
+    def test_a_particle_added_to_a_decoded_snapped_line_is_decoded_and_turned_with_it(
+        self, traj, as_shown, catalog, plot_xy, when
+    ):
+        """A plain particle double-clicked onto the line snapped to particles, once the
+        line is decoded or while it is: the decoded line has a point more, the
+        particle's, and owes that one volume. Once it is decoded every position shows
+        its own volume, and still does after a turn of the view. (The double click left
+        only the line's two ends decoded: 'Decode and render 9 volumes'. During the
+        decode it was taken while the decode's reply was handled, and the render that
+        followed put every volume after the particle one position off.)
+        """
+        if when == "once it is decoded":
+            line = self.a_snapped_line_decoded(traj, as_shown)["drawn"]["listed"]
+        else:
+            traj.choose_tab("direct")
+            traj.choose_interpolation("nearest")
+            traj.show_individual_volumes()
+            line = rows_of(traj.state("list_ids")["list_ids"])
+
+        taken = {c["plot_row"] for c in catalog} | set(line)
+        row = next(r for r in range(len(plot_xy)) if r not in taken)
+
+        if when == "once it is decoded":
+            traj.double_click_free_particle(row)
+        else:
+            with HeldReplies(traj.page, _VOLUMES) as held, traj.overlapping():
+                traj.decode()
+                held.wait_for(1)
+                traj.double_click_free_particle(row)
+                held.release(0)
+                held.wait_for(2)  # the render that follows the decode
+
+        traj.wait_state(f"s.path_points === {len(line) + 1}")
+        traj.settle()
+        seen = {"added": self.as_drawn(traj)}
+        listed = seen["added"]["listed"]
+        assert [r for r in listed if r != row] == line
+        added = [r == row for r in listed]
+        whole = {
+            "points": len(listed),
+            "markers": seen["added"]["markers"],
+            "listed": listed,
+            "ready": [True] * len(listed),
+            "shown": as_shown(listed),
+            "decode": "Decode and render volumes",
+        }
+        traj.decode()
+        seen["decoded"] = self.as_drawn(traj)
+        traj.rotate_view("x")
+        seen["turned"] = self.as_drawn(traj)
+        assert seen == {
+            "added": {
+                **whole,
+                "ready": [not new for new in added],
+                "shown": [
+                    "nothing" if new else volume
+                    for new, volume in zip(added, whole["shown"])
+                ],
+                "decode": "Decode and render 1 volume",
+            },
+            "decoded": whole,
+            "turned": whole,
+        }
+
+    @pytest.mark.parametrize(
+        "path",
+        ["random particles", "typed particles", "a snapped line less a particle"],
+    )
+    def test_a_particle_double_clicked_onto_a_decoded_path_of_particles_comes_off_again(
+        self, traj, as_shown, catalog, plot_xy, path
+    ):
+        """A path of particles in the direct tab, decoded and rendered, then a double
+        click on a particle off it, and another on that particle: the first puts it on
+        where the path passes nearest it, a point, a marker and a slider position more
+        that owe its volume alone; the second takes it off, and the path is as it was,
+        every particle with the volume it had. (The double click was ignored on these
+        paths. Before that it put a point between two particles, as on a drawn line: six
+        typed particles had seven markers and ten slider positions, and the next decode
+        failed, 'decode_indices out of range: 7'.)
+        """
+        line = self.a_path_of_particles_decoded(traj, as_shown, plot_xy, path)
+        before = self.as_drawn(traj)
+        taken = {c["plot_row"] for c in catalog} | set(before["listed"])
+        row = next(r for r in range(len(plot_xy)) if r not in taken)
+        traj.double_click_free_particle(row)
+        traj.settle()
+        seen = {"on": self.as_drawn(traj)}
+        traj.double_click_particle(row)
+        traj.settle()
+        seen["off"] = self.as_drawn(traj)
+        listed = put_on(before["listed"], row, plot_xy)
+        added = [r == row for r in listed]
+        assert seen == {
+            "on": {
+                "points": len(listed),
+                "markers": [str(j) for j in range(1, len(listed) + 1)],
+                "listed": listed,
+                "ready": [not new for new in added],
+                "shown": [
+                    "nothing" if new else volume
+                    for new, volume in zip(added, as_shown(listed, line=line))
+                ],
+                "decode": "Decode and render 1 volume",
+            },
+            "off": before,
+        }
+
     @pytest.mark.parametrize("tab", ["waypoint", "direct"])
     def test_a_particle_double_clicked_on_a_zoomed_plot_is_added_and_the_zoom_stays(
         self, traj, dashboard_experiment, tab
@@ -1758,6 +2730,35 @@ class TestTrajectoryCreatorJourneys:
             "one at the particle": bool(np.abs(gaps).max(axis=1).min() < 1e-3),
             "view": traj.plot_view(),
         } == {"points added": 1, "one at the particle": True, "view": zoomed}
+
+    def test_a_second_double_click_on_a_particle_takes_its_point_off_a_drawn_line(
+        self, traj, plot_xy
+    ):
+        """The direct tab's line, then a particle off it double-clicked twice: the
+        first puts a point of the line at the particle, the second takes that point off,
+        and the line and what its button owes are as they were. (The second put another
+        point there.)
+        """
+        traj.choose_tab("direct")
+        line = traj.path_xy()
+        owed = traj.state("path_points", "decode")
+        row = traj.double_click_free_particle()
+        traj.settle()
+        on = traj.state("path_points")["path_points"]
+        at = bool(np.abs(traj.path_xy() - plot_xy[row]).max(axis=1).min() < 1e-3)
+        traj.double_click_particle(row)
+        traj.settle()
+        after = traj.path_xy()
+        assert {
+            "put on": (on, at),
+            "taken off": traj.state("path_points", "decode"),
+            "the line": after.shape == line.shape
+            and bool(np.abs(after - line).max() < 1e-3),
+        } == {
+            "put on": (owed["path_points"] + 1, True),
+            "taken off": owed,
+            "the line": True,
+        }
 
     def test_after_a_zoom_an_axis_change_shows_all_the_new_values(
         self, traj, dashboard_experiment
@@ -1843,37 +2844,6 @@ class TestTrajectoryCreatorJourneys:
         traj.settle()
         assert traj.state(*shown) == before
 
-    @pytest.mark.parametrize("how", ["graph", "line"])
-    def test_points_that_cannot_be_added_leave_the_other_set_as_changed_meanwhile(
-        self, traj, browser_problems, how
-    ):
-        """Random particles added, more points asked for, and the Other set taken off
-        while that request runs; then it fails. The page must be as taking Other off
-        leaves it. The failed line used to leave its points on the plot and in the list.
-        """
-        browser_problems.allow(r"HTTP 500 POST /api/trajectory_coords")
-        traj.add_random_indices()
-        shown = (
-            "markers",
-            "path_points",
-            "ticks",
-            "list_ids",
-            "decode",
-            "particle_sets",
-        )
-        traj.toggle_particle_set("custom")
-        other_off = traj.state(*shown)
-        traj.toggle_particle_set("custom")
-        with HeldReplies(traj.page, _PATH, _first(_adds_points)) as held:
-            with traj.overlapping():
-                traj.add_points(how, 1)
-                held.wait_for(1)
-                traj.toggle_particle_set("custom")
-            traj.wait_state("!s.particle_sets.includes('Other (all)')")
-            held.fail(0)
-        traj.settle()
-        assert traj.state(*shown) == other_off
-
     @pytest.mark.parametrize("stand_in_server", RUNS, indirect=True)
     @pytest.mark.parametrize("rendered", [False, True], ids=["owed", "rendered"])
     def test_pc1_taken_off_with_nothing_else_chosen_leaves_no_volume(
@@ -1901,20 +2871,31 @@ class TestTrajectoryCreatorJourneys:
     @pytest.mark.parametrize("how", ["graph", "line"])
     @pytest.mark.parametrize(
         "taken_off, reply",
-        [("custom", "succeeds"), ("pc1", "succeeds"), ("pc1", "fails")],
-        ids=["Other, it succeeds", "PC1, it succeeds", "PC1, it fails"],
+        [
+            ("custom", "succeeds"),
+            ("custom", "fails"),
+            ("pc1", "succeeds"),
+            ("pc1", "fails"),
+        ],
+        ids=[
+            "Other, it succeeds",
+            "Other, it fails",
+            "PC1, it succeeds",
+            "PC1, it fails",
+        ],
     )
-    def test_a_particle_set_taken_off_while_points_are_added_stays_off(
+    def test_a_particle_set_waits_for_the_points_being_added(
         self, traj, browser_problems, taken_off, reply, how
     ):
-        """More points asked for, and a particle set taken off before the reply: the
-        page must be as taking that set off leaves it. A reply that succeeded joined
-        the waypoints there were and put them back on the path: the random particles,
-        or the PC1 particles as Other waypoints of 13 or 16 points. With no waypoint
-        left, a failed line left its 19 stops on the slider, to decode. A failed
-        traversal with no waypoint left, which has no stops to leave, is the control.
-        Where the particles nearest two PC1 samples are k-means centres, PC1 taken off
-        alone kept those two on the slider, and the reply then took them away.
+        """More points asked for: until the reply, the button of a particle set on the
+        path waits, and pressed after it, it takes the set's own volumes or particles
+        off the path the reply left. The points added that are not of the set stay:
+        the same two presses leave the same path, whenever the reply comes. (A set
+        taken off before the reply asked for the path anew without the points being
+        added, and a reply that succeeded put the set's waypoints back on the path.
+        With no waypoint left, a failed line left its 19 stops on the slider, to
+        decode. Where the particles nearest two PC1 samples are k-means centres, PC1
+        taken off alone kept those two on the slider.)
         """
         browser_problems.allow(r"HTTP 500 POST /api/trajectory_coords")
 
@@ -1924,32 +2905,37 @@ class TestTrajectoryCreatorJourneys:
         if how == "graph":
             traj.choose_neighbours(20, 20)
 
-        shown = (
-            "markers",
-            "path_points",
-            "ticks",
-            "list_ids",
-            "decode",
-            "particle_sets",
-            "add_pressed",
-        )
-        traj.toggle_particle_set(taken_off)
-        alone = traj.state(*shown)
-        traj.toggle_particle_set(taken_off)
-        on = "Other (all)" if taken_off == "custom" else "PC1 (all)"
+        name = "Other" if taken_off == "custom" else "PC1"
+        before = traj.state("list_ids")["list_ids"]
         with HeldReplies(traj.page, _PATH, _first(_adds_points)) as held:
             with traj.overlapping():
                 traj.add_points(how, 1)
                 held.wait_for(1)
-                traj.toggle_particle_set(taken_off)
-            traj.wait_state(f"!s.particle_sets.includes('{on}')")
+                waited = name in traj.state("locked_sets")["locked_sets"]
             if reply == "succeeds":
                 held.release()
             else:
                 held.fail(0)
 
         traj.settle()
-        assert traj.state(*shown) == alone
+        added = traj.state("list_ids")["list_ids"]
+        traj.toggle_particle_set(taken_off)
+        after = traj.state("list_ids", "path_points", "ticks", "particle_sets")
+        of_the_set = "#" if taken_off == "custom" else "PC1"
+        left = [listed for listed in added if not listed.startswith(of_the_set)]
+        assert {
+            "waited": waited,
+            "added": added != before,
+            "left": after["list_ids"],
+            "points": (after["path_points"], after["ticks"]),
+            "set on": [on for on in after["particle_sets"] if on.startswith(name)],
+        } == {
+            "waited": True,
+            "added": reply == "succeeds",
+            "left": left,
+            "points": (len(left), len(left)),
+            "set on": [name],
+        }
 
     @pytest.mark.parametrize("reply", ["succeeds", "fails"])
     @pytest.mark.parametrize("how", ["graph", "line"])
@@ -2040,7 +3026,7 @@ class TestTrajectoryCreatorJourneys:
         "change", ["rotate", "viewer"], ids=["Rotate X", "ChimeraX chosen"]
     )
     def test_the_volumes_drawn_again_while_points_are_added_stay_in_place(
-        self, traj, browser_problems, pc1_volumes, as_shown, change
+        self, traj, browser_problems, pc1_volumes, change
     ):
         """The path's volumes decoded; more points asked for along the line, and the
         volumes drawn again before the reply, which fails: Rotate X in the ChimeraX
@@ -2083,7 +3069,7 @@ class TestTrajectoryCreatorJourneys:
                 "decode": "Decode and render volumes",
                 "list_ids": listed,
             },
-            pc1_volumes + as_shown(rows_of(listed[10:])),
+            pc1_volumes + rows_of(listed[10:]),
         )
 
     @pytest.mark.parametrize(
@@ -2218,8 +3204,8 @@ class TestTrajectoryCreatorJourneys:
     def test_a_failed_traversal_with_no_waypoints_left_is_not_tried_again(
         self, traj, browser_problems
     ):
-        """Every waypoint taken off while a traversal runs, and then it fails: a change
-        of the neighbour counts has nothing to join.
+        """A traversal that fails, and every waypoint taken off after it (Particle Sets
+        wait for the traversal): a change of the neighbour counts has nothing to join.
         """
         browser_problems.allow(r"HTTP 500 POST /api/trajectory_coords")
         traj.type_anchors(SIX)
@@ -2227,11 +3213,10 @@ class TestTrajectoryCreatorJourneys:
         with HeldReplies(traj.page, _PATH, _first(_adds_points)) as held:
             with traj.overlapping():
                 traj.add_points("graph", 1)
-                held.wait_for(1)
-                traj.toggle_particle_set("custom")
-            traj.wait_state("!s.particle_sets.includes('Other (all)')")
+            held.wait_for(1)
             held.fail(0)
         traj.settle()
+        traj.toggle_particle_set("custom")
         traj.choose_neighbours(12, 6)
         assert traj.state("add_pressed", "path_points", "markers") == {
             "add_pressed": [],

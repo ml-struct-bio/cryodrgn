@@ -163,8 +163,12 @@ _STATE_JS = r"""() => {
       decode: usable(decode),
       save_volumes: usable(save),
       points: usable($('n-points')),
+      remove_indices: usable($('btn-anchor-remove')),
       random: usable($('btn-anchor-random')),
+      import: usable($('btn-anchor-import-pkl')),
       reverse: usable($('btn-reverse-traj')),
+      visit_order: usable(order),
+      snap: usable(document.querySelector('input[name="traj-scatter-interp"]:checked')),
       gif: usable($('btn-record-traj-gif')),
       gallery: usable($('btn-traj-vol-dock-below')),
       rotate: usable(document.querySelector('[data-traj-chimerax-view-axis="x"]')),
@@ -240,7 +244,7 @@ _SHOWN_IMAGE_JS = """(j) => new Promise(function (resolve) {
   look();
 })"""
 
-_DOUBLE_CLICK_JS = """() => {
+_DOUBLE_CLICK_JS = """([named, onThePathToo, listed]) => {
   var gd = document.getElementById('scatter');
   var P = window.CryoPlotlyArrays;
   var trace = gd.data[0];
@@ -248,10 +252,12 @@ _DOUBLE_CLICK_JS = """() => {
   document.querySelectorAll('[data-plot-row]').forEach(function (el) {
     taken[el.getAttribute('data-plot-row')] = true;
   });
+  (listed || []).forEach(function (row) { taken[String(row)] = true; });
   for (var i = 0; i < P.length(trace.x); i++) {
     var custom = Array.prototype.slice.call(P.rowAt(trace.customdata, i));
     var row = Number(custom[1]);
-    if (!isFinite(row) || taken[String(row)]) continue;
+    if (!isFinite(row) || (taken[String(row)] && !onThePathToo)) continue;
+    if (named != null && row !== named) continue;
     var point = { curveNumber: 0, pointIndex: i, customdata: custom,
                   x: P.valueAt(trace.x, i), y: P.valueAt(trace.y, i) };
     gd.emit('plotly_click', { points: [point] });
@@ -325,22 +331,30 @@ _POINTER_TARGET_JS = """() => {
 }"""
 
 # Press the pointer on point ``j`` of the path drawn on the plot, move it by ``dx``,
-# ``dy`` pixels and let go, as the mouse events the page listens to: on the plot for
-# the press, on the window for the moves and the release.
-_DRAG_PATH_POINT_JS = """([j, dx, dy]) => {
+# ``dy`` pixels (or to the place ``to`` of the plot, in the units of its axes) and let
+# go, as the mouse events the page listens to: on the plot for the press, on the window
+# for the moves and the release.
+_DRAG_PATH_POINT_JS = """([j, dx, dy, to]) => {
   var gd = document.getElementById('scatter');
   var path = ((gd && gd.data) || []).slice(1).find(function (t) {
     return t && t.mode && t.mode.indexOf('lines') >= 0 && t.x;
   });
   var box = gd.querySelector('.nsewdrag').getBoundingClientRect();
   var xr = gd._fullLayout.xaxis.range, yr = gd._fullLayout.yaxis.range;
-  var x = Number(Array.from(path.x)[j]), y = Number(Array.from(path.y)[j]);
-  var px = box.left + box.width * (x - xr[0]) / (xr[1] - xr[0]);
-  var py = box.top + box.height * (yr[1] - y) / (yr[1] - yr[0]);
+  var pixel = function (x, y) {
+    return [box.left + box.width * (x - xr[0]) / (xr[1] - xr[0]),
+            box.top + box.height * (yr[1] - y) / (yr[1] - yr[0])];
+  };
+  var from = pixel(Number(Array.from(path.x)[j]), Number(Array.from(path.y)[j]));
+  if (to) {
+    var end = pixel(Number(to[0]), Number(to[1]));
+    dx = end[0] - from[0];
+    dy = end[1] - from[1];
+  }
   var send = function (target, type, k) {
     target.dispatchEvent(new MouseEvent(type, {
       bubbles: true, cancelable: true, button: 0, buttons: type === 'mouseup' ? 0 : 1,
-      clientX: px + dx * k / 5, clientY: py + dy * k / 5
+      clientX: from[0] + dx * k / 5, clientY: from[1] + dy * k / 5
     }));
   };
   send(gd, 'mousedown', 0);
@@ -769,10 +783,16 @@ class TrajectoryPage(DashboardPage):
         self.press(f'label[for="traj-anchor-path-{order}"]')
 
     def choose_points(self, count) -> None:
+        """The "Points" menu, shown while the direct tab's path is its line. The line
+        takes the count at once, and this returns once it has.
+        """
         self.choose("n-points", str(count))
-        if self._waits:
-            self.wait_state(f"s.points_menu === '{count}' && s.path_points === {count}")
-            self.settle()
+
+        if not self._waits:
+            return
+
+        self.wait_state(f"s.points_menu === '{count}' && s.path_points === {count}")
+        self.settle()
 
     def choose_interpolation(self, kind: str) -> None:
         """Direct tab: ``"nearest"`` (snap to particles) or ``"direct"``."""
@@ -788,33 +808,51 @@ class TrajectoryPage(DashboardPage):
         self.choose(menu, str(count))
         self.press(button)
 
-    def drag_path_point(self, index: int, dx: int, dy: int) -> None:
+    def drag_path_point(self, index: int, dx: int = 0, dy: int = 0, *, to=None) -> None:
         """Direct tab, a path without typed anchors: drag point ``index`` of the path on
-        the plot by ``dx``, ``dy`` pixels. The page asks for the moved path's latent
-        vectors a moment after the drag; this returns once they have come.
+        the plot by ``dx``, ``dy`` pixels, or to the place ``to`` of the plot (x, y, as
+        its axes count). The page asks for the moved path's latent vectors a moment
+        after the drag; this returns once they have come.
 
         Without WebGL (the tests' software renderer loses it) Plotly covers the plot
         with a "WebGL is not supported" box that opens a web page when clicked, and a
         press and release of the pointer there is a click: the drag is handed to the
         page as the mouse events it listens to.
         """
+        drag = [index, dx, dy, None if to is None else [float(v) for v in to]]
+
         if not self._waits:
-            self.page.evaluate(_DRAG_PATH_POINT_JS, [index, dx, dy])
+            self.page.evaluate(_DRAG_PATH_POINT_JS, drag)
             return
 
         with self.page.expect_response(
             "**/api/trajectory_coords", timeout=self.timeout_ms
         ):
-            self.page.evaluate(_DRAG_PATH_POINT_JS, [index, dx, dy])
+            self.page.evaluate(_DRAG_PATH_POINT_JS, drag)
         self.settle()
 
-    def double_click_free_particle(self):
-        """Double-click a particle of the plot that is not on the path; returns its row.
+    def double_click_free_particle(self, row=None):
+        """Double-click a particle of the plot that is not on the path (the particle
+        ``row``, if one is named): neither listed as a particle of the path nor shown
+        with a button of its own; returns its row.
 
         The plot is drawn with WebGL, where a pointer cannot be aimed at one chosen point:
         the two clicks are handed to the plot as the events Plotly makes of them.
         """
-        return self.page.evaluate(_DOUBLE_CLICK_JS)
+        listed = [
+            int(name[1:])
+            for name in self.state("list_ids")["list_ids"]
+            if name.startswith("#") and name[1:].isdigit()
+        ]
+
+        return self.page.evaluate(_DOUBLE_CLICK_JS, [row, False, listed])
+
+    def double_click_particle(self, row: int) -> None:
+        """Double-click the particle ``row`` of the plot, on the path or off it (see
+        ``double_click_free_particle``).
+        """
+        if self.page.evaluate(_DOUBLE_CLICK_JS, [row, True, []]) is None:
+            raise PageStuck(f"the plot has no particle {row} to double-click")
 
     def zoom_in(self) -> None:
         """Zoom the plot in on the middle half of its view, as a box drawn with the
@@ -896,6 +934,17 @@ class TrajectoryPage(DashboardPage):
         """A "Rotate X/Y/Z" button of the ChimeraX viewer: renders every image again."""
         self.press(f'button[data-traj-chimerax-view-axis="{axis}"]')
 
+    def change_level(self, steps: int = 5) -> None:
+        """The level slider of the 3-D viewers moved ``steps`` steps, up if it has room
+        for them, else down: the ChimeraX viewer renders every image again, after a
+        moment of its own."""
+        room = self.page.evaluate(
+            "() => { var el = document.getElementById('vslice-iso-level');"
+            " return Number(el.max) - Number(el.value); }"
+        )
+        self.move_slider("#vslice-iso-level", steps if room >= steps else -steps)
+        self._rest()
+
     def apply_view_matrix(self, text: str) -> None:
         """Type a view matrix (``camera ...``) into the ChimeraX viewer's field and press
         "Apply view matrix": renders every image again.
@@ -907,6 +956,12 @@ class TrajectoryPage(DashboardPage):
         """A key press on the volume slider (``ArrowRight``, ``Home``, ...)."""
         self.page.focus("#traj-vol-volume-slider")
         self.page.keyboard.press(key)
+
+    def view_position(self, index: int) -> None:
+        """Click the slider's position ``index``: the viewer shows its volume."""
+        ticks = self.page.locator(".cryo-vslice-volume-slider-tick")
+        ticks.nth(index).click(timeout=self.timeout_ms)
+        self._rest()
 
     def drag_slice(self, card: int, dx: int, dy: int) -> None:
         """Drag with the pointer on the slice of one card (turns its cutting plane)."""

@@ -103,6 +103,22 @@ def pc1_volumes(dashboard_experiment) -> list:
 
 
 @pytest.fixture(scope="module")
+def as_shown(dashboard_experiment):
+    """What the viewer shows for a particle: its decoded volume, or, for the particle a
+    k-means volume was made from, that catalog volume where the path takes it as that
+    volume (the direct tab's line passes it, or the k-means set is chosen).
+    """
+    catalog = discover_analyze_volume_catalog(dashboard_experiment)
+    paths = {entry["id"]: entry["path"] for entry in catalog}
+    centres = {
+        int(marker["plot_row"]): catalog_identity(paths[marker["vol_id"]])
+        for marker in discover_analyze_volume_markers(dashboard_experiment)
+        if marker["kind"] == "kmeans"
+    }
+    return lambda rows: [centres.get(row, row) for row in rows]
+
+
+@pytest.fixture(scope="module")
 def plot_xy(dashboard_experiment):
     """Each particle's position on the trajectory plot (PC1, PC2)."""
     return np.asarray(
@@ -308,60 +324,248 @@ class TestRenderedVolumes:
             "error_line": "",
         }
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason=(
-            "Direct tab, the line from PC1·1 to PC1·10 decoded: the button offers 'Save "
-            "10 volumes', the page then says 'Saved 8 volumes to <folder>', and "
-            "trajectory_volume_001 to _008 are the eight decoded points between the "
-            "ends, z-path lines 2 to 9. The PC1 volumes at the ends are not written, and "
-            "file i holds line i + 1. How the files of a path whose ends are catalog "
-            "volumes should be named is still to be decided."
-        ),
+    @pytest.mark.parametrize(
+        "path, when",
+        [
+            ("the line snapped to particles", "once rendered"),
+            ("particles typed as waypoints", "once rendered"),
+            ("the line snapped to particles", "during its render"),
+        ],
+        ids=[
+            "the line snapped to particles",
+            "particles typed as waypoints",
+            "the line snapped to particles, during its render",
+        ],
     )
-    def test_each_volume_file_of_the_decoded_line_is_its_z_path_line(
-        self, traj_on_own_run, own_run, pc1_volumes
+    def test_a_particle_taken_off_a_decoded_path_is_not_saved(
+        self, traj_on_own_run, own_run, path, when
     ):
-        """Every file saved holds the volume of the line of z-path.txt its number names:
-        an end by its PC1 volume, a point between by its latent vector.
+        """A path decoded whole (the direct tab's line snapped to particles, or six
+        particles typed on the waypoint tab with PC1 taken off), then one of its
+        particles taken off in the particle sets, once its volumes are rendered or
+        while they are: the button offers the volumes left, and file i is the path's
+        point i as the list shows it. (Of the line, every volume of the decode was
+        written, the one taken off among them; on the waypoint tab the button was off,
+        as for a path that no one decode made whole. Taken off during the render, the
+        particle came back with its reply: ten positions on the slider and ten files.)
+        """
+        from cryodrgn.mrcfile import parse_mrc
+
+        traj = traj_on_own_run
+
+        if path == "the line snapped to particles":
+            traj.choose_tab("direct")
+            traj.choose_interpolation("nearest")
+        else:
+            traj.toggle_particle_set("pc1")
+            traj.type_anchors(SIX)
+
+        def one_in_the_middle() -> str:
+            """Of the path's particles that the Other set has a button for
+            (``p<index>``), the middle one.
+            """
+            others = [
+                button["label"]
+                for button in traj.state("picker")["picker"]
+                if button["on"] and button["label"].startswith("p")
+            ]
+
+            return others[len(others) // 2]
+
+        if when == "during its render":
+            traj.show_individual_volumes()
+            n = traj.state("path_points")["path_points"] - 1
+
+            def a_render(request) -> bool:
+                return bool(_body(request).get("chimerax_rerender_only"))
+
+            with HeldReplies(traj.page, _VOLUMES, a_render) as held, traj.overlapping():
+                traj.decode()
+                held.wait_for(1)
+                traj.toggle_volume(one_in_the_middle())
+            traj.settle()
+        else:
+            traj.decode_all()
+            traj.show_individual_volumes()
+            n = traj.state("path_points")["path_points"] - 1
+            traj.toggle_volume(one_in_the_middle())
+
+        state = traj.state("list_ids", "save_volumes")
+        listed = [int(name.lstrip("#")) for name in state["list_ids"]]
+        assert (len(listed), state["save_volumes"]) == (n, f"Save {n} volumes")
+        traj.save_volumes(str(Path(own_run, "volumes")))
+        files = sorted(Path(own_run, "volumes").iterdir())
+        # The stand-in writes the particle's index into its volume.
+        saved = [int(np.asarray(parse_mrc(str(f))[0]).reshape(-1)[1]) for f in files]
+        assert {"files": [f.name for f in files], "particles": saved} == {
+            "files": [f"trajectory_volume_{i:03d}.mrc" for i in range(1, n + 1)],
+            "particles": listed,
+        }
+
+    @pytest.mark.parametrize(
+        "reversed_first", [False, True], ids=["as drawn", "reversed"]
+    )
+    @pytest.mark.parametrize(
+        "change", ["a particle double-clicked", "a point dragged to a particle"]
+    )
+    def test_a_volume_decoded_later_is_saved_with_those_of_the_first_decode(
+        self,
+        traj_on_own_run,
+        own_run,
+        dashboard_experiment,
+        plot_xy,
+        change,
+        reversed_first,
+    ):
+        """The direct tab's line snapped to particles and decoded (and reversed), then
+        a plain particle off it put on the path, by a double click or by a point of the
+        line dragged to it, and decoded: the button offers every volume of the path, and
+        file i is the path's point i as the list shows it. (After a double click the
+        button offered eleven volumes and two files were written, the added particle's
+        and the last of the line; of the reversed line ten, without its first.)
         """
         from cryodrgn.mrcfile import parse_mrc
 
         traj = traj_on_own_run
         traj.choose_tab("direct")
+        traj.choose_interpolation("nearest")
+        traj.decode_all()
+
+        if reversed_first:
+            traj.reverse()
+
+        line = [int(name.lstrip("#")) for name in traj.state("list_ids")["list_ids"]]
+        markers = discover_analyze_volume_markers(dashboard_experiment)
+        taken = {int(marker["plot_row"]) for marker in markers} | set(line)
+        row = next(r for r in range(len(plot_xy)) if r not in taken)
+
+        if change == "a particle double-clicked":
+            traj.double_click_free_particle(row)
+            traj.wait_state(f"s.path_points === {len(line) + 1}")
+            traj.settle()
+            n = len(line) + 1
+        else:
+            traj.drag_path_point(len(line) // 2, to=plot_xy[row])
+            n = len(line)
+
+        traj.decode_all()
+        state = traj.state("list_ids", "save_volumes")
+        listed = [int(name.lstrip("#")) for name in state["list_ids"]]
+        assert (len(listed), row in listed) == (n, True)
+        traj.save_volumes(str(Path(own_run, "volumes")))
+        files = sorted(Path(own_run, "volumes").iterdir())
+        # The stand-in writes the particle's index into its volume.
+        saved = [int(np.asarray(parse_mrc(str(f))[0]).reshape(-1)[1]) for f in files]
+        assert {
+            "offered": state["save_volumes"],
+            "files": [f.name for f in files],
+            "particles": saved,
+        } == {
+            "offered": f"Save {n} volumes",
+            "files": [f"trajectory_volume_{i:03d}.mrc" for i in range(1, n + 1)],
+            "particles": listed,
+        }
+
+    @pytest.mark.parametrize(
+        "path", ["the direct tab's line", "PC1 with points added along the line"]
+    )
+    def test_each_volume_file_of_the_decoded_line_is_its_z_path_line(
+        self, traj_on_own_run, own_run, dashboard_experiment, path
+    ):
+        """A decoded path that shows volumes of cryodrgn analyze (the ends of the direct
+        tab's line, the PC1 volumes of the waypoint tab): Save writes a file for every
+        point, and file i holds the volume of line i of z-path.txt, a volume of
+        cryodrgn analyze as analyze wrote it. (The direct tab's line wrote the 8 points
+        between its ends, file i holding line i + 1, and said "Saved 8 volumes" after
+        offering 10; its list gave the ends the vectors of the particles nearest PC1·1
+        and PC1·10. The waypoint tab did not save such a path.)
+        """
+        from cryodrgn.mrcfile import parse_mrc
+
+        traj = traj_on_own_run
+        if path == "the direct tab's line":
+            traj.choose_tab("direct")
+        else:
+            traj.add_points("line", 1)
+
         traj.decode_all()
         traj.save_list_to_run()
         lines = np.loadtxt(Path(own_run, "z-path.txt"))
-        ends = {pc1_volumes[0]: 1, pc1_volumes[-1]: len(lines)}
+        offered = traj.state("save_volumes")["save_volumes"]
         traj.save_volumes(str(Path(own_run, "volumes")))
+
+        def line_of(z) -> int | None:
+            gaps = np.abs(lines - z).max(axis=1)
+
+            return int(np.argmin(gaps)) + 1 if gaps.min() < 2e-3 else None
+
+        # Analyze made vol_00k.mrc of each folder from line k of its z_values.txt.
+        made_from = {}
+        for entry in discover_analyze_volume_catalog(dashboard_experiment):
+            volume = Path(entry["path"])
+            made = np.loadtxt(volume.parent / "z_values.txt", ndmin=2)
+            made_from[catalog_identity(str(volume))] = made[int(volume.stem[4:]) - 1]
+
         held = {}
         for file in sorted(Path(own_run, "volumes").iterdir()):
-            if catalog_identity(str(file)) in ends:
-                held[file.name] = ends[catalog_identity(str(file))]
+            if catalog_identity(str(file)) in made_from:
+                held[file.name] = line_of(made_from[catalog_identity(str(file))])
                 continue
 
             # The stand-in writes the latent vector after the row.
             z = np.asarray(parse_mrc(str(file))[0]).reshape(-1)[2 : 2 + traj.zdim]
-            gaps = np.abs(lines - z).max(axis=1)
-            held[file.name] = int(np.argmin(gaps)) + 1 if gaps.min() < 2e-3 else None
+            held[file.name] = line_of(z)
 
-        assert held and held == {name: int(name[-7:-4]) for name in held}
+        assert {"offered": offered, "held": held} == {
+            "offered": f"Save {len(lines)} volumes",
+            "held": {
+                f"trajectory_volume_{i:03d}.mrc": i for i in range(1, len(lines) + 1)
+            },
+        }
 
-    def test_waypoints_of_analyzes_volumes_and_decoded_points_are_not_saved(self, traj):
-        """Waypoint tab, a point added between each two PC1 volumes and decoded: Save
-        would write the decoded points only, and number them as if they were the whole
-        path. It stays off and says why. (It said that the volumes all came from
-        ``cryodrgn analyze``.)
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "particles, one added after the decode",
+            "particles and PC1 volumes, one added after the decode",
+        ],
+        ids=["particles", "particles and PC1 volumes"],
+    )
+    def test_a_waypoint_path_that_save_cannot_write_whole_says_why(
+        self, traj, dashboard_experiment, path
+    ):
+        """Waypoint tab, a path with a volume still to decode: Save would leave it out
+        and number the files after it as if it were not on the path. It stays off and
+        says what to decode; volumes of ``cryodrgn analyze`` beside them are no reason,
+        Save writes them too. (It said 'or of an earlier decode', which a decode keeps;
+        a path of particles only, one of them not decoded yet, was said to have volumes
+        of ``cryodrgn analyze``, and a path with such volumes was not saved.)
         """
-        traj.add_points("line", 1)
+        traj.toggle_particle_set("pc1")
+        traj.type_anchors(SIX)
         traj.decode_all()
+
+        if path.startswith("particles and PC1 volumes"):
+            traj.toggle_particle_set("pc1")
+
+        taken = {
+            int(marker["plot_row"])
+            for marker in discover_analyze_volume_markers(dashboard_experiment)
+        }
+        row = next(
+            r
+            for r in range(len(dashboard_experiment.plot_df))
+            if r not in taken and r not in SIX
+        )
+        points = traj.state("path_points")["path_points"]
+        traj.double_click_free_particle(row)
+        traj.wait_state(f"s.path_points === {points + 1}")
+        traj.settle()
         offered = traj.state("save_volumes", "save_volumes_hint", "enabled")
+        hint = "Decode the 1 volume the path still owes, then save it."
         assert {**offered, "enabled": offered["enabled"]["save_volumes"]} == {
             "save_volumes": "Save volumes",
-            "save_volumes_hint": "Only a path whose volumes all come from one decode "
-            "can be saved; this one also has volumes of cryodrgn analyze or of an "
-            "earlier decode.",
+            "save_volumes_hint": hint,
             "enabled": False,
         }
 
@@ -471,6 +675,51 @@ class TestRenderedVolumes:
         }
         assert named(traj.shown_volumes()) == pc1_volumes
 
+    @pytest.mark.parametrize(
+        "edit",
+        [
+            "a particle double-clicked",
+            "a particle before it taken off",
+            "Reverse",
+            "its point dragged and decoded",
+        ],
+    )
+    def test_the_viewer_stays_on_its_volume_through_an_edit_of_the_path(
+        self, traj, as_shown, edit
+    ):
+        """Direct tab, the line snapped to particles and decoded, the viewer on its
+        ninth position. After the edit the viewer is where that point went and shows the
+        volume listed there: its particle's, or the dragged point's new one. (The
+        viewer kept its position number, which a Reverse or a point put on the path or
+        taken off before it gave to another volume, and a drag moved it to a neighbour:
+        the neighbour shown while the dragged point was decoded stayed.)
+        """
+        traj.choose_tab("direct")
+        traj.choose_interpolation("nearest")
+        traj.decode()
+        traj.view_position(8)
+        viewed = traj.state("list_ids")["list_ids"][8]
+
+        if edit == "a particle double-clicked":
+            traj.double_click_free_particle()
+        elif edit == "a particle before it taken off":
+            traj.show_individual_volumes()
+            traj.toggle_volume("p" + traj.state("list_ids")["list_ids"][3][1:])
+        elif edit == "Reverse":
+            traj.reverse()
+        else:
+            traj.drag_path_point(8, 40, 30)
+            traj.decode()
+
+        traj.settle()
+        after = traj.state("active_tick", "list_ids")
+        went_to = 8 if edit.startswith("its point") else after["list_ids"].index(viewed)
+        listed = int(after["list_ids"][went_to].lstrip("#"))
+        assert {
+            "position": after["active_tick"],
+            "shown": named([traj.shown_volume()]),
+        } == {"position": went_to, "shown": as_shown([listed])}
+
 
 class TestTheInteractiveViewers:
     """The ten PC1 volumes in the 2-D slice viewer and in the 3-D (VTK) viewer."""
@@ -552,6 +801,24 @@ class TestTheInteractiveViewers:
             "drawn": [card is not None for card in traj.slice_cards()[:6]],
             "asked from": [body.get("first", 0) for body in loads],
         } == {"ready": [True] * 6, "drawn": [True] * 6, "asked from": [0, 2, 4]}
+
+    def test_the_slice_viewer_shows_the_volumes_kept_through_a_change_of_points(
+        self, traj
+    ):
+        """The direct tab's line of ten points decoded, then 12 points chosen: one card
+        for each volume the points kept, and none for the points that owe one.
+        """
+        traj.choose_viewer("slice")
+        traj.choose_tab("direct")
+        traj.decode()
+        traj.choose_points(12)
+        ready = traj.state("ready")["ready"]
+        drawn = sum(card is not None for card in traj.slice_cards())
+
+        assert {"points": len(ready), "cards": drawn} == {
+            "points": 12,
+            "cards": ready.count(True),
+        }
 
     def in_3d(self, traj) -> None:
         """Choose the 3-D viewer; skip where the browser's WebGL does not draw."""
@@ -1211,15 +1478,6 @@ class TestThePanelShowsTheChosenViewer:
             "decode": "Decode and render 6 volumes",
         }
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="waypoints decoded in the slice viewer, then the direct tab's line between "
-        "their ends decoded there too: the line's end at the typed particle (#84) is "
-        "ready from the waypoints' decode, so the line's decode leaves it out, and "
-        "ChimeraX chosen then never renders it ('Render 1 volume' stays owed, its tick "
-        "not ready). The 3-D viewer does the same.",
-    )
     @pytest.mark.parametrize("reverse", [False, True], ids=["as typed", "reversed"])
     def test_a_line_decoded_in_the_slice_viewer_is_rendered_whole_in_chimerax(
         self, traj, pc1_volumes, reverse
@@ -1227,7 +1485,9 @@ class TestThePanelShowsTheChosenViewer:
         """Particles typed after the PC1 volumes, the slice viewer chosen and the
         waypoints decoded (and reversed); then the direct tab's line between the path's
         ends, PC1·1 and #84, decoded there too. ChimeraX chosen renders every position
-        of the line, and nothing is left owed.
+        of the line, and nothing is left owed. (The line's end at #84 was ready from
+        the waypoints' decode, so the line's decode left it out, and ChimeraX never
+        rendered it: 'Render 1 volume' stayed owed, its tick not ready.)
         """
         traj.type_anchors(SIX)
         traj.choose_viewer("slice")

@@ -11,20 +11,18 @@
  */
 "use strict";
 
-const { VolumeState, assert } = require("./_harness.js");
+const { followedState, assert } = require("./_harness.js");
 
 const Pipeline = require("./_harness.js").sandbox.CryoTrajectoryVolumePipeline;
 assert(Pipeline, "CryoTrajectoryVolumePipeline missing from the module set");
 
 /** Four slots: 0 and 3 decoded and rendered, 1 and 2 owing both. */
 function debtState() {
-  const st = new VolumeState();
-  st.replaceSlots(
+  return followedState(
     ["a", "b", "c", "d"],
     [{ volume_b64: "A" }, null, null, { volume_b64: "D" }],
     ["imgA", null, null, "imgD"]
   );
-  return st;
 }
 
 function pipelineWith(hooks, volumes) {

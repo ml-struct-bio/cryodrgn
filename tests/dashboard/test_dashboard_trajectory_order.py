@@ -38,9 +38,11 @@ from tests.dashboard.trajectory_page_support import (
     _body,
     _first,
     a_set_chosen_while_the_decode_loads,
+    decode_button,
     disagreements,
     linked_run,
     named,
+    particles_passed,
     path_particles,
     plain_particles,
     requests_to,
@@ -99,20 +101,6 @@ def pc2_volumes(dashboard_experiment) -> list:
         for entry in discover_analyze_volume_catalog(dashboard_experiment)
         if entry["id"].startswith("pc2:")
     ]
-
-
-@pytest.fixture(scope="module")
-def as_shown(dashboard_experiment):
-    """What the viewer shows for a particle: its decoded volume, or, for the particle a
-    k-means volume was made from, that catalog volume."""
-    catalog = discover_analyze_volume_catalog(dashboard_experiment)
-    paths = {entry["id"]: entry["path"] for entry in catalog}
-    centres = {
-        int(marker["plot_row"]): catalog_identity(paths[marker["vol_id"]])
-        for marker in discover_analyze_volume_markers(dashboard_experiment)
-        if marker["kind"] == "kmeans"
-    }
-    return lambda rows: [centres.get(row, row) for row in rows]
 
 
 @pytest.fixture(scope="module")
@@ -321,15 +309,16 @@ class TestDecodedVolumesFollowTheVisitOrder:
         traj_on_own_run,
         own_run,
         dashboard_experiment,
-        as_shown,
         decoded,
         centre,
         given,
     ):
         """The line, or six typed particles, decoded and rendered; then anchors typed or
         read from a file, one of them the particle of a k-means volume. Decoded, every
-        position shows its own volume, the centre's position its catalog volume. (No
-        position showed an image, with every tick ready and nothing owed.)
+        position shows its own volume, the centre's too: put on as itself, it is decoded
+        at its latent vector like the others. (No position showed an image, with every
+        tick ready and nothing owed. Later the centre's position showed its k-means
+        volume, which nothing decoded.)
         """
         traj = traj_on_own_run
         markers = discover_analyze_volume_markers(dashboard_experiment)
@@ -355,7 +344,7 @@ class TestDecodedVolumesFollowTheVisitOrder:
             "ready": [True] * len(rows),
             "decode": "Decode and render volumes",
         }
-        assert named(traj.shown_volumes()) == as_shown(rows)
+        assert named(traj.shown_volumes()) == rows
 
     @pytest.mark.parametrize("how", ["reset", "remove indices"])
     def test_the_line_back_after_a_decoded_path_shows_its_own_volumes(
@@ -453,22 +442,13 @@ class TestDecodedVolumesFollowTheVisitOrder:
             "reversed back, turned": as_listed(False),
         }
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason=(
-            "Direct tab, six points of the line snapped to particles and decoded, then "
-            "Reverse: positions 2 to 5 lose their images (the slider skips them), and "
-            "the button offers 'Decode and render 4 volumes' for volumes the decode "
-            "holds."
-        ),
-    )
     def test_the_snapped_line_keeps_its_images_through_a_reverse(
         self, traj, pc1_volumes
     ):
-        """Keeping the images is not a fix on its own: with positions 2 to 5 ready after
-        the Reverse, the decode after a drag of one point is of that point and the ends
-        only, and 'Save 6 volumes' writes only the volumes of the last decode.
+        """Direct tab, six points of the line snapped to particles and decoded, then
+        Reverse: every position is ready with its own point's volume, and nothing is
+        owed. (Positions 2 to 5 lost their images, the slider skipped them, and the
+        button offered 'Decode and render 4 volumes' for volumes the decode held.)
         """
         traj.choose_tab("direct")
         traj.choose_points(6)
@@ -479,6 +459,28 @@ class TestDecodedVolumesFollowTheVisitOrder:
             "ready": [True] * 6,
             "decode": "Decode and render volumes",
             "shown": [[k] for k in range(1, 7)],
+        }
+
+    def test_a_particle_set_reversed_before_its_render_shows_each_points_volume(
+        self, traj, catalog
+    ):
+        """The k-means set on the direct tab, reversed, then rendered: each position
+        shows the k-means volume its label names, K5's first. (Each showed the volume
+        of its mirror place on the path, K1's at K5's, as the render followed the set's
+        own order.)
+        """
+        volumes = {c["label"]: c["hash"] for c in catalog}
+        turned = [f"K{k}" for k in range(5, 0, -1)]
+        traj.choose_tab("direct")
+        traj.toggle_particle_set("kmeans")
+        traj.reverse()
+        traj.decode_all()
+        assert {
+            "positions": traj.state("positions")["positions"],
+            "shown": named(traj.clicked_volumes()),
+        } == {
+            "positions": [f"Kmeans vol{name[1:]}" for name in turned],
+            "shown": [volumes[name] for name in turned],
         }
 
     @pytest.mark.parametrize(
@@ -668,22 +670,22 @@ class TestDecodedVolumesFollowTheVisitOrder:
         assert traj.state("decode", "ready", "positions", "path_points") == decoded
         assert seen() == shown
 
-    def test_anchors_that_carry_catalog_volumes(
+    def test_anchors_typed_at_catalog_volumes_are_their_particles(
         self, traj, dashboard_experiment, plot_xy, catalog
     ):
-        """A first anchor that is K1's particle shows that catalog volume on the first
-        press (or another catalog volume's on the same particle); the other anchors are
-        decoded. A first anchor at which a PC volume is drawn (and no k-means centre)
-        stays the particle: the list names it, with its own latent vector."""
+        """A first anchor that is K1's particle is decoded on the first press with the
+        other anchors, at its own latent vector: typed, it is the particle. So is a
+        first anchor at which a PC volume is drawn (and no k-means centre): the list
+        names it, with its own latent vector. (The first anchor at K1's particle showed
+        K1's catalog volume.)
+        """
         plain = plain_particles([52, 14, 0], catalog, len(plot_xy))
         k1_row = next(c["plot_row"] for c in catalog if c["label"] == "K1")
         traj.choose_tab("direct")
         traj.type_anchors([k1_row] + plain)
         traj.decode()
         shown = traj.shown_volumes()
-        at_k1 = {c["hash"] for c in catalog if c["plot_row"] == k1_row}
-        assert shown[0].get("catalog") in at_k1, shown[0]
-        assert [volume.get("row") for volume in shown[1:]] == plain
+        assert [volume.get("row") for volume in shown] == [k1_row] + plain
 
         kmeans_rows = {c["plot_row"] for c in catalog if c["label"].startswith("K")}
         pc_row = next(
@@ -697,13 +699,31 @@ class TestDecodedVolumesFollowTheVisitOrder:
         own_z = [float(v) for v in dashboard_experiment.z[pc_row]]
         assert max(abs(a - b) for a, b in zip(listed["list_z"][0], own_z)) < 2e-3
 
-    def test_random_indices_and_inexact_keep_what_is_decoded(self, traj, catalog):
+    def test_a_particle_typed_again_is_on_the_path_once(self, traj, plot_xy, catalog):
+        """Anchors typed with one of them again: a path visits each particle once, so
+        it is on the path where it was typed first, with one volume to decode. (It was
+        on the path twice, with a volume to decode at each.)
+        """
+        typed = plain_particles([52, 14, 0], catalog, len(plot_xy))
+        traj.choose_tab("direct")
+        traj.type_anchors([typed[0], typed[1], typed[0], typed[2]])
+        assert traj.state("list_ids", "path_points", "decode") == {
+            "list_ids": [f"#{row}" for row in typed],
+            "path_points": 3,
+            "decode": decode_button(3, 3),
+        }
+
+    def test_random_indices_and_inexact_keep_what_is_decoded(
+        self, traj, catalog, plot_xy
+    ):
         """The path the tab opens with, a Direct line, decoded; random indices added;
-        then Inexact. The line's points are particles now, and the volumes decoded at
-        their places on the line are not those particles': no position at a particle
-        without a volume of its own (a k-means centre has its k-means volume) is ready.
-        From a path of two points snapped to particles, decoded there, the two stay
-        decoded, and the visit order, which used to stay pending, is applied."""
+        then Inexact. The line's points are particles now, the ones nearest them, which
+        the line decoded at its points between its ends: those show their volumes, and
+        no other position at a particle without a volume of its own (a k-means centre
+        has its k-means volume) is ready. (The line's particles owed their volumes
+        again.) From a path of two points snapped to particles, decoded there, the two
+        stay decoded, and the visit order, which used to stay pending, is applied.
+        """
 
         def ready(now) -> int:
             return sum(now["ready"])
@@ -718,13 +738,14 @@ class TestDecodedVolumesFollowTheVisitOrder:
         traj.decode_all()
         before = traj.state("ready")
         assert len(before["ready"]) >= 2 and all(before["ready"]), before
+        decoded = set(particles_passed(traj, plot_xy)[1:-1]) - centres
         traj.add_random_indices()
         added = traj.state("ready", "list_ids")
         assert len(added["ready"]) == len(before["ready"]) + 10, (before, added)
-        assert ready_at(added) <= centres, added
+        assert ready_at(added) - centres == decoded, added
         traj.choose_visit_order("heuristic")
         ordered = traj.state("ready", "list_ids")
-        assert ready_at(ordered) <= centres, ordered
+        assert ready_at(ordered) - centres == decoded, ordered
 
         traj.reset()
         traj.choose_points(2)
@@ -801,12 +822,14 @@ class TestWaypointVolumesFollowTheVisitOrder:
 
     @pytest.mark.parametrize("drawing", ["render", "turn"], ids=["Render", "Rotate X"])
     def test_a_reverse_while_the_volumes_are_drawn_shows_each_points_volume(
-        self, traj, catalog, as_shown, drawing
+        self, traj, catalog, drawing
     ):
         """A point added along the line between each two PC1 volumes, then Reverse while
         the volumes are drawn: by the first Render, or by Rotate X after it. Once what is
-        owed is drawn, each position shows the volume of the point the list names there,
-        from its file where the run has one (read by clicking each position).
+        owed is drawn, each position shows the volume of the point the list names there
+        (read by clicking each position): a PC1 volume's file, or the volume decoded at
+        a particle added, a k-means centre's too (added along the line it is a particle
+        like the others, and showed its k-means volume).
         """
         labels = {c["hash"]: c["label"] for c in catalog}
         volumes = {c["label"]: c["hash"] for c in catalog}
@@ -815,7 +838,7 @@ class TestWaypointVolumesFollowTheVisitOrder:
             if name in volumes:
                 return volumes[name]
 
-            return as_shown([int(name.lstrip("#"))])[0]
+            return int(name.lstrip("#"))
 
         def label(volume) -> str:
             return labels.get(
@@ -874,16 +897,14 @@ class TestWaypointVolumesFollowTheVisitOrder:
         traj.decode()
         assert named(traj.shown_volumes()) == pc1_volumes + typed
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="the Other set taken off keeps the typed particles' decode at their "
-        "positions: other particles typed there read it as theirs ('Render 5 "
-        "volumes', then the first ones' volumes shown).",
-    )
     def test_particles_typed_after_the_other_set_is_taken_off_show_their_own_volumes(
         self, traj, pc1_volumes
     ):
+        """Six particles typed and decoded, the Other set taken off, then five others
+        typed: the five are owed, and decoded they show their own volumes. (The decode
+        of the six stayed at their positions, and the five read it as theirs: 'Render 5
+        volumes', then the first ones' volumes shown.)
+        """
         traj.type_anchors(SIX)
         traj.decode()
         traj.toggle_particle_set("custom")
@@ -1005,7 +1026,7 @@ class TestWaypointVolumesFollowTheVisitOrder:
         """The six typed again beside the PC1 set (the same, in another order, or only
         some of them): after typing them there once, or after typing them alone (PC1
         taken off) and decoding them, a visit to the direct tab with its line decoded
-        (on that visit, or on a second one), and PC1 taken off and chosen again. The
+        (on that visit, or on a second one), and PC1 chosen again back here. The
         path keeps the set, the error line says why, and with what is owed decoded,
         each position shows its own volume. (Typed again, the six became the path alone
         while the slider kept the set's positions: a decode asked for positions the path
@@ -1024,7 +1045,6 @@ class TestWaypointVolumesFollowTheVisitOrder:
             traj.choose_tab("direct")
             traj.decode_all()
             traj.choose_tab("waypoint")
-            traj.toggle_particle_set("pc1")
             traj.toggle_particle_set("pc1")
 
         notice = (
@@ -1046,62 +1066,52 @@ class TestWaypointVolumesFollowTheVisitOrder:
         }
         self.agree(traj, plot_xy, catalog)
 
-    @pytest.mark.parametrize("decoded_there", ["its line", "particles typed there"])
-    def test_particles_typed_alone_are_turned_after_a_decode_in_the_direct_tab(
-        self, traj, decoded_there
+    @pytest.mark.parametrize(
+        "there",
+        [
+            "nothing done",
+            "the k-means set chosen",
+            "its line decoded",
+            "its line decoded, a point then dragged",
+            "particles typed and decoded",
+            "a Reset",
+            "its line decoded, then a Reset",
+        ],
+    )
+    def test_particles_typed_alone_come_back_as_left_after_the_direct_tab(
+        self, traj, there
     ):
-        """PC1 taken off, the six typed and decoded, the direct tab with a decode of its
-        own, back (the page brings PC1 back beside the six) and what is owed decoded:
-        Rotate turns the six too.
+        """PC1 taken off, the six typed and decoded, the direct tab (nothing done there,
+        the k-means set chosen, a decode of its own, also with a point of its line
+        dragged after it, or a Reset) and back: the six come back as they were left,
+        decoded, and Rotate turns them. (The page chose PC1 again, or the k-means set
+        chosen there, beside the six or, after a Reset there, in their place, and owed a
+        render or a decode.)
         """
         traj.toggle_particle_set("pc1")
         traj.type_anchors(SIX)
         traj.decode_all()
-        traj.choose_tab("direct")
-
-        if decoded_there == "particles typed there":
-            traj.type_anchors([3, 7, 11])
-
-        traj.decode_all()
-        traj.choose_tab("waypoint")
-        traj.decode_all()
-        asked = requests_to(traj, "/api/")
-        traj.rotate_view("x")
-        turned = [body for body in asked if body.get("view_turns")]
-        assert {
-            "all turned": len(turned) == len([body for body in asked if body]),
-            "decoded": any(body.get("chimerax_rerender_only") for body in turned),
-        } == {"all turned": True, "decoded": True}
-        assert traj.comes_to(AT_REST), traj.state("viewer", "panel", "viewer_message")
-
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="PC1 taken off, the six typed and decoded, then the direct tab with no "
-        "decode of its own left (nothing done there, the k-means set chosen, or its "
-        "line decoded and a point of it dragged): back here the six look ready with "
-        "nothing owed, but their decode is not given back, and Rotate turns the "
-        "catalog volumes only.",
-    )
-    @pytest.mark.parametrize(
-        "there", ["nothing done", "the k-means set chosen", "a decoded point dragged"]
-    )
-    def test_particles_typed_alone_are_turned_after_a_visit_to_the_direct_tab(
-        self, traj, there
-    ):
-        traj.toggle_particle_set("pc1")
-        traj.type_anchors(SIX)
-        traj.decode_all()
+        shown = ("particle_sets", "path_xy", "positions", "ready", "decode")
+        left = traj.state(*shown)
         traj.choose_tab("direct")
 
         if there == "the k-means set chosen":
             traj.toggle_particle_set("kmeans")
-        elif there == "a decoded point dragged":
+
+        if there.startswith("particles typed"):
+            traj.type_anchors([3, 7, 11])
+
+        if "decoded" in there:
             traj.decode_all()
+
+        if there.endswith("dragged"):
             traj.drag_path_point(traj.state("path_points")["path_points"] // 2, 25, 15)
 
+        if there.endswith("Reset"):
+            traj.reset()
+
         traj.choose_tab("waypoint")
-        traj.decode_all()
+        assert traj.state(*shown) == left
         asked = requests_to(traj, "/api/")
         traj.rotate_view("x")
         turned = [body for body in asked if body.get("view_turns")]
@@ -1111,52 +1121,57 @@ class TestWaypointVolumesFollowTheVisitOrder:
         } == {"all turned": True, "decoded": True}
         assert traj.comes_to(AT_REST), traj.state("viewer", "panel", "viewer_message")
 
+    @pytest.mark.parametrize("decoded", [False, True], ids=["owed", "decoded"])
     @pytest.mark.parametrize(
-        "line_decoded", [False, True], ids=["reset", "decode_reset"]
+        "row, other",
+        [(14, "Other (some)"), (52, "Other (some)"), (None, "Other")],
+        ids=["a particle off the line", "the line's first end", "the Other set"],
     )
-    def test_particles_typed_alone_again_after_a_reset_in_the_direct_tab_are_turned(
-        self, traj, line_decoded
+    def test_particles_kept_from_the_waypoint_tab_leave_the_direct_line_as_it_was(
+        self, traj, decoded, row, other
     ):
-        """PC1 taken off, the six typed and decoded, a Reset in the direct tab (its line
-        decoded first, or not), back (the Reset took the six off), PC1 taken off, the six
-        typed again and what they owe decoded: Rotate turns them. (The Reset had dropped
-        their images, but the return put them back: they looked ready with nothing owed,
-        and Rotate asked for a decode instead of the turn.)
+        """PC1 taken off, the six typed and decoded, the direct tab (its line decoded
+        there, or owing its inner points), then in Particle Sets one of the six taken
+        off and put back (14, which the line does not pass, or 52, its first end), or
+        the Other set: the button goes off and on, and the line keeps its positions and
+        its volumes. (A particle taken off left the slider a position short of the line,
+        and most of these clicks dropped volumes of the line, the Other set all of
+        them.)
         """
         traj.toggle_particle_set("pc1")
         traj.type_anchors(SIX)
         traj.decode_all()
         traj.choose_tab("direct")
+        traj.show_individual_volumes()
 
-        if line_decoded:
+        if decoded:
             traj.decode_all()
 
-        traj.reset()
-        traj.choose_tab("waypoint")
-        traj.toggle_particle_set("pc1")
-        traj.type_anchors(SIX)
-        traj.decode_all()
-        asked = requests_to(traj, "/api/")
-        traj.rotate_view("x")
-        turned = [body for body in asked if body.get("view_turns")]
-        assert {
-            "all turned": len(turned) == len([body for body in asked if body]),
-            "decoded": any(body.get("chimerax_rerender_only") for body in turned),
-        } == {"all turned": True, "decoded": True}
-        assert traj.comes_to(AT_REST), traj.state("viewer", "panel", "viewer_message")
+        shown = ("path_xy", "positions", "ready", "decode")
+        line, menu = traj.state(*shown), traj.state("particle_sets")
+        buttons = traj.state("picker")["picker"]
+        labels = {b["row"]: b["label"] for b in buttons if b["row"] is not None}
+        states = []
+        for _ in ("off", "on"):
+            if row is None:
+                traj.toggle_particle_set("custom")
+            else:
+                traj.toggle_volume(labels[row])
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="a PC1 volume taken off once all was decoded: the decode's cache keeps the "
-        "positions it was decoded at, so Rotate draws each typed particle one position "
-        "late (#14's position shows #52, #0's shows #14, and so on).",
-    )
+            states.append(traj.state(*shown, "particle_sets"))
+
+        assert states == [
+            {**line, "particle_sets": menu["particle_sets"][:-1] + [other]},
+            {**line, **menu},
+        ]
+
     def test_a_catalog_volume_taken_off_after_the_decode_keeps_each_volume_in_place(
         self, traj, plot_xy, catalog
     ):
         """PC1·5 taken off once PC1 and the typed particles were decoded, then Rotate:
-        each position still shows its own volume.
+        each position still shows its own volume. (The decode's cache kept the positions
+        it was decoded at, so Rotate drew each typed particle one position late: #14's
+        position showed #52, #0's showed #14, and so on.)
         """
         traj.type_anchors(SIX)
         traj.decode_all()
@@ -1231,6 +1246,198 @@ class TestWaypointVolumesFollowTheVisitOrder:
         traj.reset()
         assert changed(False)[::-1] == turned
 
+    @pytest.mark.parametrize("change", ["K2 taken off", "a particle put on"])
+    def test_a_change_after_a_reverse_of_a_set_on_the_direct_tab_is_that_change_turned(
+        self, traj, catalog, plot_xy, change
+    ):
+        """The k-means set on the direct tab, reversed, then K2 taken off in Particle
+        Sets or a particle double-clicked on: the path is the one the same change gives
+        without the Reverse, turned, the particle where the path passes nearest it.
+        (Taken off, K2 left the path forwards again.)
+        """
+        row = plain_particles([88], catalog, len(plot_xy))[0]
+
+        def changed(reversed_first: bool) -> list:
+            traj.choose_tab("direct")
+            traj.toggle_particle_set("kmeans")
+
+            if reversed_first:
+                traj.reverse()
+
+            if change == "K2 taken off":
+                if not traj.state("picker")["picker"]:
+                    traj.show_individual_volumes()
+
+                traj.toggle_volume("K2")
+            else:
+                traj.double_click_particle(row)
+                traj.settle()
+
+            return traj.state("list_ids")["list_ids"]
+
+        turned = changed(True)
+        traj.reset()
+        assert changed(False)[::-1] == turned
+
+    @pytest.mark.parametrize("tab", ["waypoint", "direct"])
+    @pytest.mark.parametrize("how", ["Particle Sets", "double clicks"])
+    @pytest.mark.parametrize("turned", [False, True], ids=["forwards", "reversed"])
+    def test_a_volume_taken_off_and_put_back_leaves_the_path_as_it_was(
+        self, traj, catalog, plot_xy, tab, how, turned
+    ):
+        """The k-means set with two particles double-clicked on beside it, one between
+        K1 and K2 (and Reverse), then K2 taken off and put back, by its button in
+        Particle Sets or by two double clicks on its particle: the path is as it was,
+        K2 and the particles each in its place, and turned if it was. (On the direct
+        tab K2 put back moved the particles after the k-means volumes, by its button K2
+        came after them all, and the path went forwards again; then K2 went back before
+        the particle between K1 and K2. The second double click put K2's particle on as
+        an Other particle.)
+        """
+        particle = {c["label"]: c["plot_row"] for c in catalog}
+        xy = np.asarray(plot_xy, dtype=float)
+        middle = (xy[particle["K1"]] + xy[particle["K2"]]) / 2
+        taken = {c["plot_row"] for c in catalog}
+        next_to_k2 = min(
+            (r for r in range(len(xy)) if r not in taken),
+            key=lambda r: float(np.sum((xy[r] - middle) ** 2)),
+        )
+        beside = [next_to_k2] + plain_particles([88], catalog, len(plot_xy))
+
+        if tab == "direct":
+            traj.choose_tab("direct")
+
+        traj.toggle_particle_set("kmeans")
+        for row in beside:
+            traj.double_click_particle(row)
+            traj.settle()
+
+        if turned:
+            traj.reverse()
+
+        before = traj.state("particle_sets", "positions", "list_ids")
+        if tab == "direct":
+            k2 = before["positions"].index("Kmeans vol2")
+            at = before["list_ids"].index(f"#{next_to_k2}")
+            side = 1 if turned else -1
+            assert at == k2 + side, "no particle beside K2: this shows nothing"
+
+        if how == "Particle Sets":
+            traj.show_individual_volumes()
+            traj.toggle_volume("K2")
+            traj.toggle_volume("K2")
+        else:
+            for _ in range(2):
+                traj.double_click_particle(particle["K2"])
+                traj.settle()
+
+        assert traj.state("particle_sets", "positions", "list_ids") == before
+
+    def test_an_edit_after_an_axis_change_leaves_the_rest_of_a_set_path_in_place(
+        self, traj, catalog, plot_xy
+    ):
+        """The k-means set on the direct tab with five particles double-clicked on, the
+        plot's axes changed, then another particle double-clicked on: the waypoints that
+        were on the path keep their order. A particle's place comes from the axes shown
+        when it is put on; laid anew at each edit, the path would follow the axes.
+        """
+        *beside, last = plain_particles([15, 85, 67, 16, 41, 88], catalog, len(plot_xy))
+        traj.choose_tab("direct")
+        traj.toggle_particle_set("kmeans")
+        for row in beside:
+            traj.double_click_particle(row)
+            traj.settle()
+
+        before = traj.state("list_ids")["list_ids"]
+        traj.choose_axes("UMAP1", "UMAP2")
+        traj.double_click_particle(last)
+        traj.settle()
+        after = traj.state("list_ids")["list_ids"]
+        assert f"#{last}" in after
+        assert [name for name in after if name != f"#{last}"] == before
+
+    def test_original_order_after_a_tour_puts_a_particle_beside_a_set_back_in_its_place(
+        self, traj, catalog, plot_xy
+    ):
+        """The k-means set on the direct tab, a particle double-clicked on beside it,
+        then Inexact order and Original order again: the path is as it was, the particle
+        where the path passes nearest it. (Original order put the particle after the
+        k-means volumes.)
+        """
+        row = plain_particles([88], catalog, len(plot_xy))[0]
+        traj.choose_tab("direct")
+        traj.toggle_particle_set("kmeans")
+        traj.double_click_particle(row)
+        traj.settle()
+        before = traj.state("list_ids")["list_ids"]
+        assert before[-1] != f"#{row}", "the particle went last: this shows nothing"
+        traj.choose_visit_order("heuristic")
+        assert traj.state("list_ids")["list_ids"] != before, "the tour changed nothing"
+        traj.choose_visit_order("preserve")
+        assert traj.state("list_ids")["list_ids"] == before
+
+    @pytest.mark.parametrize("tab", ["waypoint", "direct", "direct, the line alone"])
+    def test_a_set_chosen_beside_particles_goes_where_double_clicks_put_its_volumes(
+        self, traj, catalog, plot_xy, tab
+    ):
+        """Particles beside the PC1 set (typed on the waypoint tab; on the direct tab,
+        the line snapped to particles), or the line alone, then the k-means set chosen
+        (in place of PC1), or the particles of the k-means volumes not on the path
+        double-clicked on in index order (PC1 taken off): the same path, the particles
+        in their order, those of the line at other volumes' markers too. Particle Sets
+        puts a set's volumes on one by one, each where a double click on it would. (The
+        set went in front of the particles, where double clicks put its volumes after
+        them or among them, and beside the line alone it took off the particles the
+        line passes at other volumes' markers.)
+        """
+        kmeans = [c for c in catalog if c["label"].startswith("K")]
+        kmeans.sort(key=lambda c: int(c["label"][1:]))
+        centres = [c["plot_row"] for c in kmeans]
+        assert len(centres) > 1, f"k-means volumes: {centres}"
+        # The list names a k-means volume, as it does a particle, by its particle.
+        on_centres = {f"#{row}" for row in centres}
+
+        def particles() -> list:
+            listed = traj.state("list_ids")["list_ids"]
+
+            return [n for n in listed if n[0] == "#" and n not in on_centres]
+
+        def places() -> list:
+            # The list gives a path of waypoints its places to three decimals, and the
+            # line those of its particles: alike to 0.001.
+            return [v for xy in traj.state("list_xy")["list_xy"] for v in xy]
+
+        def put_particles_on() -> None:
+            if tab == "waypoint":
+                traj.type_anchors(plain_particles([50, 60, 70], catalog, len(plot_xy)))
+            else:
+                traj.choose_tab("direct")
+                traj.choose_interpolation("nearest")
+                if tab == "direct":
+                    traj.toggle_particle_set("pc1")
+
+        put_particles_on()
+        beside = particles()
+        assert len(beside) > 1, f"particles beside the set: {beside}"
+        traj.toggle_particle_set("kmeans")
+        chosen = {"places": places(), "particles": particles()}
+        traj.open()
+        put_particles_on()
+        assert particles() == beside, "another start: this shows nothing"
+        if tab != "direct, the line alone":
+            traj.toggle_particle_set("pc1")
+
+        for row in centres:
+            if f"#{row}" in traj.state("list_ids")["list_ids"]:
+                continue  # a double click would take it off
+            traj.double_click_particle(row)
+            traj.settle()
+
+        assert chosen == {
+            "places": pytest.approx(places(), abs=1e-3),
+            "particles": beside,
+        }
+
     def test_points_added_keep_an_inexact_order(self, traj, catalog, plot_xy):
         """Typed particles beside the PC1 set in Inexact order, then a point added along
         the line between each two waypoints, then two: the waypoints stay in the Inexact
@@ -1252,6 +1459,136 @@ class TestWaypointVolumesFollowTheVisitOrder:
         assert kept() == (True, "heuristic")
         traj.choose("manual-snap-n-points", "2")
         assert kept() == (True, "heuristic")
+
+    def test_a_particle_put_back_goes_last_as_on_a_path_typed_without_it(
+        self, traj, catalog, plot_xy
+    ):
+        """Three particles typed beside the PC1 set and the first double-clicked off
+        and on again, or the last two typed and the first double-clicked on: one path,
+        the PC1 volumes, the last two as typed and then the first, as the waypoints are
+        in the order they were put on. (The particle put back took the place it had
+        been typed at, so that the same path answered the same double click in two
+        ways.)
+        """
+        typed = plain_particles([52, 89, 88], catalog, len(plot_xy))
+
+        def put_on(first_typed: list, clicks: int) -> list:
+            traj.type_anchors(first_typed)
+
+            for _ in range(clicks):
+                traj.double_click_particle(typed[0])
+                traj.settle()
+
+            return traj.state("list_ids")["list_ids"]
+
+        seen = {"put back": put_on(typed, 2)}
+        traj.reset()
+        seen["put on"] = put_on(typed[1:], 1)
+        last = [*PC1, *(f"#{row}" for row in typed[1:] + typed[:1])]
+        assert seen == {"put back": last, "put on": last}
+
+    def test_a_particle_put_on_between_waypoints_added_along_the_line_goes_last(
+        self, traj, catalog
+    ):
+        """The PC1 path with a point added along the line between each two waypoints,
+        then a particle off it double-clicked: the waypoints keep their places, the
+        particles added between the PC1 volumes among them, and the particle goes
+        last. (The particles added along the line all moved after the PC1 volumes.)
+        """
+        traj.add_points("line", 1)
+        listed = traj.state("list_ids")["list_ids"]
+        assert listed[:2] != PC1[:2], "no particle was added between PC1·1 and PC1·2"
+        row = traj.double_click_free_particle()
+        traj.settle()
+        assert traj.state("list_ids")["list_ids"] == [*listed, f"#{row}"]
+
+    @pytest.mark.parametrize(
+        "tab, order",
+        [
+            ("waypoint", "heuristic"),
+            ("waypoint", "exact"),
+            ("direct", "heuristic"),
+            ("direct", "exact"),
+        ],
+    )
+    @pytest.mark.parametrize("turned", [False, True], ids=["forwards", "reversed"])
+    def test_a_particle_put_on_a_path_in_a_visit_order_gives_that_order_of_them_all(
+        self, traj, catalog, plot_xy, tab, order, turned
+    ):
+        """Particles typed, then Inexact or Exact order chosen (and Reverse), then a
+        particle off the path double-clicked on; or the particle double-clicked on
+        first: one path, in that visit order (and turned). (Every edit put the path back
+        in Original order, Original order ticked; and a turned tour went forwards.)
+        """
+        typed = plain_particles(SIX[:4], catalog, len(plot_xy))
+        taken = {c["plot_row"] for c in catalog} | set(typed)
+        row = next(r for r in range(len(plot_xy)) if r not in taken)
+
+        def toured(edit_first: bool) -> dict:
+            if tab == "direct":
+                traj.choose_tab("direct")
+
+            traj.type_anchors(typed)
+
+            if edit_first:
+                traj.double_click_free_particle(row)
+                traj.settle()
+
+            traj.choose_visit_order(order)
+
+            if turned:
+                traj.reverse()
+
+            if not edit_first:
+                traj.double_click_free_particle(row)
+                traj.settle()
+
+            return traj.state("list_ids", "visit_order")
+
+        seen = {"edit last": toured(False)}
+        traj.reset()
+        seen["edit first"] = toured(True)
+        assert seen["edit last"]["visit_order"] == order
+        assert seen["edit last"] == seen["edit first"]
+
+    @pytest.mark.parametrize("order", ["heuristic", "exact"])
+    @pytest.mark.parametrize(
+        "beside", [False, True], ids=["the set alone", "a particle beside it"]
+    )
+    def test_another_set_chosen_keeps_the_tour_while_a_waypoint_stays(
+        self, traj, catalog, plot_xy, order, beside
+    ):
+        """The PC1 set (and a particle put beside it) toured in Inexact or Exact order,
+        then the k-means set chosen in its place. Beside the particle, which stays, the
+        path is the one the set chosen first and the order then give. Alone, the k-means
+        set is a new path, in Original order as when chosen first, as a reversed path
+        that keeps none of its waypoints goes forwards. (Choosing a set put the path
+        back in Original order, a particle beside it or not.)
+        """
+        taken = {c["plot_row"] for c in catalog}
+        row = next(r for r in range(len(plot_xy)) if r not in taken)
+
+        def chosen(toured_first: bool) -> dict:
+            if beside:
+                traj.double_click_free_particle(row)
+                traj.settle()
+
+            if toured_first:
+                traj.choose_visit_order(order)
+
+            traj.toggle_particle_set("kmeans")
+            traj.settle()
+
+            if beside and not toured_first:
+                traj.choose_visit_order(order)
+
+            return traj.state("list_ids", "visit_order")
+
+        seen = {"toured first": chosen(True)}
+        traj.reset()
+        seen["chosen first"] = chosen(False)
+        assert seen["toured first"]["visit_order"] == (order if beside else "preserve")
+        assert seen["toured first"] == seen["chosen first"]
 
 
 class TestExactOrderOfManyWaypoints:

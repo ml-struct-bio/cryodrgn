@@ -177,6 +177,26 @@ def decoded_rows(bodies) -> list:
     return rows
 
 
+def decode_button(decode: int, render: int) -> str:
+    """The Decode button of a path that owes ``decode`` volumes a decode and ``render``
+    volumes a picture, the ones to decode among them.
+    """
+
+    def volumes(n: int) -> str:
+        return f"{n} volume" if n == 1 else f"{n} volumes"
+
+    if not decode and not render:
+        return "Decode and render volumes"
+
+    if not decode:
+        return f"Render {volumes(render)}"
+
+    if render in (0, decode):
+        return f"Decode and render {volumes(decode)}"
+
+    return f"Decode {volumes(decode)} and render {volumes(render)}"
+
+
 def plain_particles(rows, catalog, n_particles: int) -> list:
     """``rows``, with each particle that carries a catalog volume replaced by the next
     plain one. Which particles those are depends on how the fixture was trained (a GPU
@@ -184,6 +204,44 @@ def plain_particles(rows, catalog, n_particles: int) -> list:
     taken = {c["plot_row"] for c in catalog}
     spare = (r for r in range(n_particles) if r not in taken and r not in rows)
     return [r if r not in taken else next(spare) for r in rows]
+
+
+def put_on(rows, row: int, xy) -> list:
+    """The path of particles ``rows`` with the particle ``row`` put on where the path
+    passes nearest it (``xy``: where each particle is drawn), as a double click or its
+    Other button puts it on: between the two particles of the nearest stretch, or before
+    the first or after the last where it lies beyond that end. Nearest a particle where
+    two stretches meet, it goes into the one it lengthens least, as on the page
+    (``CryoTrajectoryPath.placeAlongPath``).
+    """
+    places = np.asarray(xy, dtype=float)[list(rows)]
+    point = np.asarray(xy, dtype=float)[row]
+    last = len(rows)
+
+    def detour(at: int) -> float:
+        if at in (0, last):
+            return float(np.linalg.norm(point - places[min(at, last - 1)]))
+        a, b = places[at - 1], places[at]
+
+        return float(
+            np.linalg.norm(a - point)
+            + np.linalg.norm(point - b)
+            - np.linalg.norm(a - b)
+        )
+
+    best, at = None, last
+    for j, (a, b) in enumerate(zip(places[:-1], places[1:])):
+        ab = b - a
+        t = float(np.dot(point - a, ab) / np.dot(ab, ab)) if np.dot(ab, ab) > 0 else 0.0
+        # The stretch's point nearest the particle: an end itself where it is one, so
+        # that two stretches meeting there tie exactly.
+        gap = point - (a if t <= 0 else b if t >= 1 else a + t * ab)
+        place = 0 if j == 0 and t <= 0 else last if j == last - 2 and t >= 1 else j + 1
+        key = (float(np.dot(gap, gap)), detour(place))
+        if best is None or key < best:
+            best, at = key, place
+
+    return [*rows[:at], row, *rows[at:]]
 
 
 def path_particles(traj: TrajectoryPage, xy, anchors) -> list:
@@ -195,6 +253,17 @@ def path_particles(traj: TrajectoryPage, xy, anchors) -> list:
         d = np.linalg.norm(places - point, axis=1)
         rows.append(int(anchors[int(np.argmin(d))]) if float(d.min()) < 5e-3 else None)
     return rows
+
+
+def particles_passed(traj: TrajectoryPage, plot_xy) -> list:
+    """The particle the path takes at each of its points as drawn on the plot: the one
+    nearest it (``plot_xy``: where each particle is drawn), as a drawn line's points,
+    which the list does not name, are decoded at theirs.
+    """
+    points = traj.path_xy()
+    far = np.linalg.norm(points[:, None, :] - plot_xy[None, :, :], axis=2)
+
+    return [int(row) for row in far.argmin(axis=1)]
 
 
 def disagreements(traj: TrajectoryPage, xy, anchors) -> list:

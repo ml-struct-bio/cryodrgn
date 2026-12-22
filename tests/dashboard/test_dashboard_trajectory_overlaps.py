@@ -33,6 +33,7 @@ from tests.dashboard.stand_ins import stand_in_dashboard
 from tests.dashboard.trajectory_page_support import (
     PC1,
     SIX,
+    VISITED,
     _CATALOG_RENDER,
     _CATALOG_VOLUME,
     _PATH,
@@ -90,6 +91,15 @@ def _decodes_of(traj: TrajectoryPage) -> list:
 
     traj.page.on("request", note)
     return decodes
+
+
+def _a_decode(request) -> bool:
+    """A request for volumes that decodes them (not one for the path's places alone)."""
+    return bool(_body(request).get("decode_job_id"))
+
+
+# Nothing under way but a decode held back: the change made meanwhile is laid.
+_ONLY_THE_DECODE = "s.busy.every(function (b) { return b === 'volumes'; })"
 
 
 def _markers_asked(traj: TrajectoryPage) -> list:
@@ -231,64 +241,295 @@ class TestTrajectoryPageKeepsTheLastChoice:
         }
         assert sum(card is not None for card in traj.slice_cards()) == 10
 
-    def test_the_point_count_is_locked_during_a_decode_and_works_afterwards(
-        self, traj, failing_decode
-    ):
-        """While a decode runs the Points menu is out of reach; once it ends the menu works
-        again, and it always shows the count the path has."""
+    def test_the_point_count_changed_during_a_decode_stays(self, traj, failing_decode):
+        """While a decode runs the Points menu can be used: the path takes the new
+        count, and the decode's end, here a failure, leaves menu and path on it. (The
+        menu was out of reach until the decode ended.)
+        """
         traj.choose_tab("direct")
         traj.choose_viewer("slice")
         options = traj.options("n-points")
         before = traj.state("points_menu")["points_menu"]
         other = options[(options.index(before) + 2) % len(options)]
-        with HeldReplies(traj.page, _VOLUMES) as held:
+        with HeldReplies(traj.page, _VOLUMES, _a_decode) as held:
             with traj.overlapping():
                 traj.decode()
-            held.wait_for(1)
-            during = traj.state("points_menu", "path_points")
-            points_enabled = traj.state("enabled")["enabled"]["points"]
+                held.wait_for(1)
+                traj.choose_points(other)
+                traj.wait_state(f"{_ONLY_THE_DECODE} && s.path_points === {int(other)}")
             held.fail(0)
         traj.wait_state("s.enabled.decode")
-        assert not points_enabled
-        assert during == {"points_menu": before, "path_points": int(before)}
-        traj.choose_points(other)  # waits until menu and path show the new count
+        traj.settle()
+        assert traj.state("points_menu", "path_points") == {
+            "points_menu": other,
+            "path_points": int(other),
+        }
 
-    def test_a_scatter_point_chosen_during_a_decode_is_added_afterwards(
+    def test_changes_to_the_path_can_be_made_during_a_decode(
         self, traj, failing_decode
     ):
-        """Direct tab. Double-clicking the scatter while a decode runs used to do nothing.
-        The point is kept and added once the decode ends, and Add random indices is locked
-        until then."""
+        """Direct tab, six typed particles. While their decode runs, what changes the
+        path's points or their order can be used: Reverse, the visit order, Add random
+        indices, Import, each particle's button and the particle sets; and so after the
+        decode. (Reverse, the visit order, Random, Import and the particles' buttons
+        were locked until the decode ended, whose reply filled the slots by their
+        numbers.)
+        """
         traj.choose_tab("direct")
         traj.choose_viewer("slice")
-        before = traj.state("path_points")["path_points"]
-        with HeldReplies(traj.page, _VOLUMES) as held:
+        traj.type_anchors(SIX)
+        traj.show_individual_volumes()
+        with HeldReplies(traj.page, _VOLUMES, _a_decode) as held:
             with traj.overlapping():
                 traj.decode()
             held.wait_for(1)
-            assert traj.double_click_free_particle() is not None
+            during = self._what_can_change_the_path(traj)
+            held.fail(0)
+        traj.wait_state("s.enabled.decode")
+        traj.settle()
+        usable = {
+            "reverse": True,
+            "visit_order": True,
+            "random": True,
+            "import": True,
+            "particles": {True},
+            "locked sets": [],
+        }
+        assert {
+            "during the decode": during,
+            "after it": self._what_can_change_the_path(traj),
+        } == {"during the decode": usable, "after it": usable}
+
+    @staticmethod
+    def _what_can_change_the_path(traj: TrajectoryPage) -> dict:
+        """Which controls that change the path's points or their order can be used,
+        whether each particle's button can, and the particle sets locked.
+        """
+        state = traj.state("enabled", "picker", "locked_sets")
+        return {
+            **{
+                name: state["enabled"][name]
+                for name in ("reverse", "visit_order", "random", "import")
+            },
+            "particles": {button["enabled"] for button in state["picker"]},
+            "locked sets": state["locked_sets"],
+        }
+
+    @pytest.mark.parametrize("path", ["the snapped line", "random particles"])
+    def test_a_decode_under_way_lands_on_its_path_drawn_on_other_axes(self, traj, path):
+        """A path's decode asked for, and other axes chosen before it comes: the path
+        keeps its points, and the decode lands on them, every position ready and
+        nothing owed, on those axes and back. (The decode of the direct tab's snapped
+        line was dropped: Decode offered all ten volumes again.)
+        """
+        if path == "the snapped line":
+            traj.choose_tab("direct")
+            traj.choose_interpolation("nearest")
+        else:
+            traj.add_random_indices()
+
+        kept = ("list_ids", "ready", "decode")
+        listed = traj.state("list_ids")["list_ids"]
+        with HeldReplies(traj.page, _VOLUMES, _first(lambda request: True)) as held:
+            with traj.overlapping():
+                traj.decode()
+                held.wait_for(1)
+                traj.choose("sy", "PC3")
+                traj.wait_state("s.axes[1] === 'PC3' && !s.busy.includes('plot')")
+            held.release()
+
+        traj.settle()
+        there = traj.state(*kept)
+        traj.choose("sy", "PC2")
+        traj.settle()
+        as_decoded = {
+            "list_ids": listed,
+            "ready": [True] * len(listed),
+            "decode": "Decode and render volumes",
+        }
+        assert {"there": there, "back": traj.state(*kept)} == {
+            "there": as_decoded,
+            "back": as_decoded,
+        }
+
+    @pytest.mark.parametrize("path", ["the line", "typed particles"])
+    def test_a_scatter_point_chosen_during_a_decode_is_added_at_once(
+        self, traj, failing_decode, path
+    ):
+        """Direct tab, its line or six typed particles. A double click on the scatter
+        while a decode runs adds the particle at once, and Add random indices can be
+        used; the decode's end, here a failure, keeps it. (The double click waited for
+        the decode to end, and Random was locked until then; earlier still, it did
+        nothing during a decode, and on typed particles nothing at any time.)
+        """
+        traj.choose_tab("direct")
+        traj.choose_viewer("slice")
+
+        if path == "typed particles":
+            traj.type_anchors(SIX)
+
+        before = traj.state("path_points")["path_points"]
+        with HeldReplies(traj.page, _VOLUMES, _a_decode) as held:
+            with traj.overlapping():
+                traj.decode()
+                held.wait_for(1)
+                assert traj.double_click_free_particle() is not None
+                traj.wait_state(f"{_ONLY_THE_DECODE} && s.path_points === {before + 1}")
             during = traj.state("path_points", "plot_note", "enabled")
             held.fail(0)
         traj.wait_state("s.enabled.decode")
         traj.settle()
-        assert during["path_points"] == before and not during["enabled"]["random"]
-        assert (
-            "will be added once the trajectory update finishes" in during["plot_note"]
-        )
         after = traj.state("path_points", "plot_note", "enabled")
-        assert (after["path_points"], after["plot_note"]) == (before + 1, "")
-        assert after["enabled"]["random"]
+        assert [
+            (state["path_points"], state["plot_note"], state["enabled"]["random"])
+            for state in (during, after)
+        ] == [(before + 1, "", True)] * 2
+
+    @pytest.mark.parametrize("viewer", ["chimerax", "slice"])
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "Reverse",
+            "a particle taken off",
+            "a particle taken off and put back",
+            "a particle double-clicked",
+            "the visit order",
+            "the Points menu",
+            "a point dragged",
+        ],
+    )
+    def test_a_change_made_during_a_decode_ends_as_one_made_after_it(
+        self, traj, change, viewer
+    ):
+        """Six typed particles or the direct tab's line. A change to the path made while
+        its decode runs (and then the render, in ChimeraX; the load from the cache, in
+        the slice viewer) ends where the same change made after them does: the same
+        points, each showing the volume decoded for it, and the same owed. A point put
+        on owes its volume, and a point dragged owes it again. (The change had to wait
+        for the decode, whose reply filled the slots by the numbers they had when it
+        was asked for.)
+        """
+        make = self._set_up(traj, change, viewer)
+        traj.decode()
+        make()
+        traj.settle()
+        after = self._where_it_ends(traj, viewer)
+
+        traj.open()
+        make = self._set_up(traj, change, viewer)
+        with HeldReplies(traj.page, _VOLUMES, _a_decode) as held:
+            with traj.overlapping():
+                traj.decode()
+                held.wait_for(1)
+                make()
+            held.release()
+        traj.settle()
+        assert self._where_it_ends(traj, viewer) == after
+
+    @staticmethod
+    def _set_up(traj: TrajectoryPage, change: str, viewer: str):
+        """The path ``change`` is made to, laid on the page in ``viewer``; returns the
+        change, which ends once it is laid (with the page's decode still on its way, if
+        one is): the direct tab's line, the six particles typed there, or, for a
+        particle's button, the six typed on the waypoint tab after its ten PC1 volumes.
+        """
+        if viewer != "chimerax":
+            traj.choose_viewer(viewer)
+
+        def laid(condition: str) -> None:
+            traj.wait_state(f"{_ONLY_THE_DECODE} && {condition}")
+
+        if change in ("a particle taken off", "a particle taken off and put back"):
+            traj.type_anchors(SIX)
+            traj.show_individual_volumes()
+            n = traj.state("path_points")["path_points"]
+
+            def take_off() -> None:
+                traj.toggle_volume(f"p{SIX[1]}")
+                laid(f"s.list_ids.length === {n - 1}")
+
+            def take_off_and_put_back() -> None:
+                take_off()
+                traj.toggle_volume(f"p{SIX[1]}")
+                laid(f"s.list_ids.length === {n}")
+
+            return (
+                take_off if change == "a particle taken off" else take_off_and_put_back
+            )
+
+        traj.choose_tab("direct")
+        if change in ("the Points menu", "a point dragged"):
+            options = traj.options("n-points")
+            count = options[
+                (options.index(traj.state("points_menu")["points_menu"]) + 2)
+                % len(options)
+            ]
+
+            def points() -> None:
+                traj.choose_points(count)
+                laid(f"s.path_points === {count}")
+
+            def drag() -> None:
+                with traj.page.expect_response(_PATH, timeout=traj.timeout_ms):
+                    traj.drag_path_point(3, 25, -15)
+                laid("true")
+
+            return points if change == "the Points menu" else drag
+
+        traj.type_anchors(SIX)
+
+        def reverse() -> None:
+            traj.reverse()
+            laid(f"s.list_ids.join() === '{','.join(f'#{r}' for r in SIX[::-1])}'")
+
+        def double_click() -> None:
+            traj.double_click_free_particle()
+            laid("s.list_ids.length === 7")
+
+        def visit_order() -> None:
+            traj.choose_visit_order("heuristic")
+            visited = ",".join(f"#{r}" for r in VISITED["heuristic"])
+            laid(f"s.list_ids.join() === '{visited}'")
+
+        return {
+            "Reverse": reverse,
+            "a particle double-clicked": double_click,
+            "the visit order": visit_order,
+        }[change]
+
+    @staticmethod
+    def _where_it_ends(traj: TrajectoryPage, viewer: str) -> dict:
+        """The path's points, which are ready, what Decode offers, and the volume each
+        position shows: in ChimeraX, as its image names it (``"owed"`` where it cannot
+        show one); in the slice viewer, as a print of the slice drawn on its card."""
+
+        def shown(volume: dict):
+            if volume.get("not_ready") or volume.get("missing"):
+                return "owed"
+            if "row" in volume:
+                return (volume["row"], tuple(round(v, 4) for v in volume["z"]))
+
+            return volume.get("catalog")
+
+        if viewer == "slice":
+            drawn = traj.slice_cards()
+        else:
+            drawn = [shown(volume) for volume in traj.clicked_volumes()]
+
+        return {**traj.state("list_ids", "ready", "decode"), "shown": drawn}
 
     def test_a_waypoint_chosen_while_the_path_updates_is_added_afterwards(self, traj):
         """Waypoint tab. While points are being added along the direct line, a scatter
-        double-click must not be dropped, and nothing can be added to the path: the volumes
-        not on it, the other particle sets and the neighbor count are locked, and the
-        particle is added when the calculation finishes."""
+        double-click must not be dropped, and the path cannot change: every volume and
+        particle set, on the path or not, and the neighbor count are locked, and the
+        particle is added when the calculation finishes. (A volume or set on the path
+        could be taken off meanwhile, which dropped the points being added.)
+        """
         traj.show_individual_volumes()
-        other_sets = [
-            name
+        sets = [
+            name.split(" (")[0]
             for name in traj.state("particle_sets")["particle_sets"]
-            if not name.endswith(" (all)") and name != "Other"
+            if name != "Other"
         ]
         with HeldReplies(traj.page, _PATH) as held:
             with traj.overlapping():
@@ -298,9 +539,8 @@ class TestTrajectoryPageKeepsTheLastChoice:
             during = traj.state("enabled", "locked_sets", "picker", "plot_note")
         traj.settle()
         assert not during["enabled"]["random"] and not during["enabled"]["neighbours"]
-        assert during["locked_sets"] == other_sets, during["locked_sets"]
-        # A volume on the path can still be taken off it; the others cannot be added.
-        assert all(button["enabled"] == button["on"] for button in during["picker"])
+        assert during["locked_sets"] == sets, during["locked_sets"]
+        assert not any(button["enabled"] for button in during["picker"])
         assert f"particle #{row}" in during["plot_note"], during["plot_note"]
         assert row not in [button["row"] for button in during["picker"]]
 
@@ -746,17 +986,23 @@ class TestTrajectoryPlotAndCatalogOverlaps:
         }
 
     @pytest.mark.parametrize("held_reply", ["scatter", "markers"])
-    def test_nearest_uses_the_new_axes_when_colour_changes_before_markers(
+    def test_a_snapped_line_keeps_its_particles_when_colour_changes_before_markers(
         self, traj, dashboard_experiment, held_reply
     ):
+        """The direct tab's line snapped to particles, then z0 chosen for x and the
+        colour changed while the plot or its markers are still coming: the line keeps
+        its particles, drawn where they are on z0/PC2. (The line was asked for again
+        from its ends, and with the colour changed before the markers came, from where
+        they were on PC1/PC2.)
+        """
         traj.choose_tab("direct")
         traj.choose_interpolation("nearest")
+        listed = traj.state("list_ids")
         old_ends = traj.path_xy()[[0, -1]]
         old_scatter = dashboard_experiment.plot_df[["PC1", "PC2"]].to_numpy()
         rows = np.linalg.norm(old_ends[:, None] - old_scatter, axis=2).argmin(axis=1)
         np.testing.assert_allclose(old_ends, old_scatter[rows], atol=1e-3)
         new_ends = dashboard_experiment.plot_df[["z0", "PC2"]].to_numpy()[rows]
-        paths = requests_to(traj, "/api/trajectory_coords")
         with HeldReplies(
             traj.page,
             _PLOT if held_reply == "scatter" else _MARKERS,
@@ -773,15 +1019,8 @@ class TestTrajectoryPlotAndCatalogOverlaps:
             traj.wait_drawn()
         traj.settle()
 
-        ends = [
-            [p["start"], p["end"]]
-            for p in paths
-            if p["mode"] == "nearest" and (p["x"], p["y"]) == ("z0", "PC2")
-        ]
-        assert ends, paths
-        np.testing.assert_allclose(
-            ends, np.broadcast_to(new_ends, (len(ends), 2, 2)), atol=1e-3
-        )
+        assert traj.state("list_ids") == listed
+        np.testing.assert_allclose(traj.path_xy()[[0, -1]], new_ends, atol=1e-3)
 
     def test_pc1_ends_match_the_path_when_direct_is_chosen_before_initial_markers(
         self, browser_page, stand_in_server, dashboard_experiment
@@ -1452,29 +1691,22 @@ class TestTheIsoLevelIsTheFirstVolumes:
         assert renders[-1]["iso_level"] == level
 
     @pytest.mark.parametrize(
-        "drawing",
-        [
-            "a volume added",
-            "a volume added after a turn failed",
-            "a turn on the direct tab",
-        ],
+        "drawing", ["a volume added", "a volume added after a turn failed"]
     )
     def test_a_drawing_that_leaves_out_the_first_point_sends_the_level_on_screen(
         self, traj, browser_problems, drawing
     ):
         """ChimeraX viewer alone, the path drawn and then reversed. A drawing whose
-        request does not begin with the path's first point (a volume added at the end,
-        drawn alone; on the direct tab, a turn of the view, which draws the decoded points
-        again) is drawn at the level of the images on screen, also after a turn that asked
-        for the first point's level failed.
+        request does not begin with the path's first point (a volume put back at the
+        end, drawn alone: PC1·1, taken off before the path was drawn) is drawn at the
+        level of the images on screen, also after a turn that asked for the first
+        point's level failed.
         """
         browser_problems.allow(
             r"HTTP 500 POST /api/volume_viewer/analyze_volumes_chimerax_batch"
         )
-
-        if drawing == "a turn on the direct tab":
-            traj.choose_tab("direct")
-
+        traj.show_individual_volumes()
+        traj.toggle_volume("PC1·1")
         drawings = self._drawings(traj)
         traj.decode_all()
         on_screen = drawings[-1]["iso_level"]
@@ -1489,18 +1721,17 @@ class TestTheIsoLevelIsTheFirstVolumes:
             traj.settle()
 
         before = len(drawings)
+        # A reversed path is its Original order turned. A volume new to the path goes
+        # last in that order, first on screen; PC1·1, put back beside its set in index
+        # order, goes before PC1·2: at the end.
+        listed = traj.state("list_ids")["list_ids"]
 
-        if drawing == "a turn on the direct tab":
-            traj.rotate_view()
-        else:
-            # A reversed path is its Original order turned: K1, first in that order,
-            # comes at the end.
-            listed = traj.state("list_ids")["list_ids"]
+        if not traj.state("picker")["picker"]:
             traj.show_individual_volumes()
-            traj.toggle_volume("K1")
-            assert traj.state("list_ids")["list_ids"][:-1] == listed
-            traj.decode()
 
+        traj.toggle_volume("PC1·1")
+        assert traj.state("list_ids")["list_ids"] == [*listed, "PC1·1"]
+        traj.decode()
         sent = {body.get("iso_level") for body in drawings[before:]}
         assert {"level on screen": on_screen is not None, "levels sent": sent} == {
             "level on screen": True,
@@ -1520,24 +1751,18 @@ class TestTheIsoLevelIsTheFirstVolumes:
             "first end late": ("PC1 vol10", in_order[1]),
         }
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason=(
-            "Direct tab, ChimeraX viewer alone: a turn of the view after a Reverse is "
-            "drawn at the old first point's level, not at the new first point's, which "
-            "the turn gets when the path was reversed before its decode. The turn asks "
-            "for the decode's volumes at the level the page has, and nothing asks for "
-            "the new first point's level."
-        ),
-    )
     def test_on_the_direct_tab_a_turn_after_a_reverse_has_the_new_first_points_level(
         self, traj
     ):
-        """On the line, whose ends' levels differ clearly (PC1·1's 0.143, PC1·10's
-        0.127). A typed path reaches the same defect, but there the levels to tell apart
-        are those of two decoded stand-in volumes, which all suggest nearly the same level
-        (rows 52 and 84: 57.537434 and 57.537448): too close to show the defect for sure.
+        """Direct tab, ChimeraX viewer alone: the line, whose ends' levels differ
+        clearly (PC1·1's 0.143, PC1·10's 0.127), reversed after its decode and turned.
+        The turn draws the ends with the decoded volumes, at the new first point's
+        level, as when the line was reversed before its decode. A typed path, drawn
+        again from its decode alone, may still keep the old first point's level, but
+        its levels, those of two decoded stand-in volumes, are too close to show that
+        for sure (rows 52 and 84: 57.537434 and 57.537448). (The turn drew the decode's
+        volumes alone, at the level the page had: nothing asked for the new first
+        point's level.)
         """
         reversed_first = self._level_on_the_direct_tab(traj, reverse_first=True)
         traj.open()

@@ -233,18 +233,88 @@ def volume_cell_gif_from_cache(
             return fh.read()
 
 
+def _box_and_pixel_size(path: str) -> tuple[tuple[int, int, int], float]:
+    """The grid of an ``.mrc`` file, voxels along z, y and x, and its pixel size."""
+    from cryodrgn.mrcfile import MRCHeader
+
+    header = MRCHeader.parse(path)
+    fields = header.fields
+
+    return (int(fields["nz"]), int(fields["ny"]), int(fields["nx"])), header.apix
+
+
+def _volume_order_files(
+    volume_order: object, vol_files: list[str], analyze_volumes: dict[str, dict]
+) -> list[str]:
+    """The files ``volume_order`` names, in its order (``save_cached_volumes_to_dir``).
+
+    Every volume of cryodrgn analyze named must have the grid and pixel size of the
+    decoded volumes: copied beside them, it would be another map of the same path.
+    """
+    n = len(vol_files)
+    if not (
+        isinstance(volume_order, list)
+        and volume_order
+        and all(
+            (isinstance(i, int) and not isinstance(i, bool) and 0 <= i < n)
+            or (isinstance(i, str) and i in analyze_volumes)
+            for i in volume_order
+        )
+    ):
+        raise ValueError(
+            f"volume_order must be a list of numbers of cached volumes (0 to {n - 1}) "
+            "and ids of volumes of cryodrgn analyze."
+        )
+
+    named = sorted({i for i in volume_order if isinstance(i, str)})
+    if named:
+        if not os.path.isfile(vol_files[0]):
+            raise ValueError(
+                "Cached volume files are no longer available. Regenerate first."
+            )
+
+        box, apix = _box_and_pixel_size(vol_files[0])
+        for vol_id in named:
+            entry = analyze_volumes[vol_id]
+            if not os.path.isfile(entry["path"]):
+                raise ValueError(
+                    f"The volume file of cryodrgn analyze for {entry['title']} is no "
+                    f"longer there: {entry['path']}"
+                )
+
+            its_box, its_apix = _box_and_pixel_size(entry["path"])
+            if its_box != box or abs(its_apix - apix) > 1e-4 * max(apix, its_apix):
+                raise ValueError(
+                    f"The volume of cryodrgn analyze for {entry['title']} is "
+                    f"{'x'.join(map(str, its_box[::-1]))} voxels of {its_apix:g} Å, "
+                    f"the decoded volumes {'x'.join(map(str, box[::-1]))} of "
+                    f"{apix:g} Å: they cannot be saved as one path."
+                )
+
+    return [
+        analyze_volumes[i]["path"] if isinstance(i, str) else vol_files[i]
+        for i in volume_order
+    ]
+
+
 def save_cached_volumes_to_dir(
     token: str,
     out_dir: str,
     *,
     filename_prefix: str = "volume",
-    cache_order: list[int] | None = None,
+    volume_order: list | None = None,
+    analyze_volumes: dict[str, dict] | None = None,
 ) -> list[str]:
     """Copy cached decoded ``.mrc`` files to a user-selected folder.
 
-    The files are numbered in the order of ``cache_order``, the cached volumes by
-    their place in the decode (from 0), as the path now visits them; without it,
-    in the order they were decoded.
+    The files are numbered in the order of ``volume_order``, one for each point of the
+    path as it now visits them: a cached volume by its place in the decode (from 0),
+    or a volume of cryodrgn analyze by its id among ``analyze_volumes`` (catalog
+    entries by id, with ``path`` and ``title``), copied as it is once its grid and
+    pixel size are found to be the decoded volumes'. A volume the path visits twice
+    (one particle at two of its points) is written for both, and one it no longer
+    visits is left out. Without the list, the cached volumes in the order they were
+    decoded.
 
     Returns absolute output paths in save order.
     """
@@ -256,23 +326,8 @@ def save_cached_volumes_to_dir(
     if not vol_files:
         raise ValueError("No cached volumes available to save.")
 
-    if cache_order is not None:
-        n = len(vol_files)
-        if not (
-            isinstance(cache_order, list)
-            and cache_order
-            and all(
-                isinstance(i, int) and not isinstance(i, bool) and 0 <= i < n
-                for i in cache_order
-            )
-            and len(set(cache_order)) == len(cache_order)
-        ):
-            raise ValueError(
-                "cache_order must be a list of distinct numbers of cached volumes "
-                f"(0 to {n - 1})."
-            )
-
-        vol_files = [vol_files[i] for i in cache_order]
+    if volume_order is not None:
+        vol_files = _volume_order_files(volume_order, vol_files, analyze_volumes or {})
 
     os.makedirs(out_dir, exist_ok=True)
     saved_paths: list[str] = []
@@ -284,6 +339,7 @@ def save_cached_volumes_to_dir(
         dst = os.path.join(out_dir, f"{filename_prefix}_{i:03d}.mrc")
         shutil.copy2(src, dst)
         saved_paths.append(dst)
+
     return saved_paths
 
 

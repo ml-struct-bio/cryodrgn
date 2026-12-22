@@ -23,7 +23,9 @@
   function TrajectorySession(opts) {
     opts = opts || {};
     this.hooks = opts.hooks || {};
-    this._store = opts.store || null;
+    // The path's state (CryoTrajectoryPath.newState): the page's own when it brings
+    // one.
+    this._pathState = opts.store || global.CryoTrajectoryPath.newState();
     this._pathHooks = opts.pathHooks || {};
     this._volumes = opts.volumes
       || (global.CryoTrajectoryVolumeState ? new global.CryoTrajectoryVolumeState() : null);
@@ -35,6 +37,8 @@
           })
         : null);
     if (this._pipeline && this._volumes) this._pipeline.setVolumeState(this._volumes);
+    // The volume slider's slots are the path's points.
+    if (this._volumes) this._followPath();
     this._visitOrder = "preserve";
     this._listeners = [];
     if (this._volumes && typeof this._volumes.onChange === "function") {
@@ -63,16 +67,60 @@
     }
   };
 
+  /** The path's state: the one object the session's paths read and write. */
+  TrajectorySession.prototype.pathState = function () {
+    return this._pathState;
+  };
+
+  /** The path of the state's tab, made when the tab changes (``ensureCurrentPath``). */
   TrajectorySession.prototype.path = function () {
-    if (!this._store) return null;
-    if (global.CryoTrajectoryPath && typeof CryoTrajectoryPath.ensureCurrentPath === "function") {
-      return CryoTrajectoryPath.ensureCurrentPath(this._store, this._pathHooks);
-    }
-    return this._store.currentPath || null;
+    return global.CryoTrajectoryPath.ensureCurrentPath(this._pathState, this._pathHooks);
   };
 
   TrajectorySession.prototype.volumes = function () {
     return this._volumes;
+  };
+
+  /**
+   * Make the volume state's slots the points of the path, each known by the volume it
+   * decodes (``CryoTrajectoryVolumeStateUtils.volumeKeys``): for the direct tab's
+   * drawn line, the particle ``hooks.drawnLineParticleRule()`` names at each point;
+   * for a point between waypoints, the latent line between them. The keys are worked
+   * out again when the points change, and when ``hooks.volumeKeysVersion()`` does (the
+   * page's plot and the particles its replies named).
+   */
+  TrajectorySession.prototype._followPath = function () {
+    var self = this;
+    var memo = null;
+    this._volumes.followPoints(function () {
+      var state = self._pathState;
+      var hooks = self.hooks;
+      var version = typeof hooks.volumeKeysVersion === "function"
+        ? String(hooks.volumeKeysVersion())
+        : "";
+      if (!memo || memo.points !== state.points || memo.mode !== state.trajectoryMode
+          || memo.line !== state.line || memo.version !== version) {
+        var rule = typeof hooks.drawnLineParticleRule === "function"
+          ? hooks.drawnLineParticleRule()
+          : null;
+        var points = state.points || [];
+        memo = {
+          points: state.points,
+          mode: state.trajectoryMode,
+          line: state.line,
+          version: version,
+          got: {
+            points: points,
+            keys: global.CryoTrajectoryVolumeStateUtils.volumeKeys(points, {
+              particleAt: rule || null,
+              between: true
+            })
+          }
+        };
+      }
+
+      return memo.got;
+    });
   };
 
   TrajectorySession.prototype.pipeline = function () {
@@ -251,19 +299,13 @@
 
   TrajectorySession.prototype.waypointRows = function () {
     var path = this.path();
-    if (path && typeof path.getAnchorRows === "function") {
-      var rows = path.getAnchorRows();
-      if (rows && rows.length >= 2) return rows.slice();
-    }
-    if (path && typeof path.getSamplePlotRows === "function") {
-      var samples = path.getSamplePlotRows();
-      if (samples && samples.length >= 2) return samples.slice();
-    }
-    if (path && typeof path.anchorRowsFromSelection === "function") {
-      var selection = path.anchorRowsFromSelection({ includeCustom: true });
-      if (selection && selection.rows && selection.rows.length) {
-        return selection.rows.slice();
-      }
+    var rows = path.getAnchorRows();
+    if (rows && rows.length >= 2) return rows.slice();
+    var samples = path.getSamplePlotRows();
+    if (samples && samples.length >= 2) return samples.slice();
+    var selection = path.anchorRowsFromSelection({ includeCustom: true });
+    if (selection && selection.rows && selection.rows.length) {
+      return selection.rows.slice();
     }
     return [];
   };
@@ -272,7 +314,7 @@
     var rows = this.waypointRows();
     if (rows && rows.length >= 2) return rows.length;
     var path = this.path();
-    if (path && typeof path.getSelectedVolumeIds === "function") {
+    if (typeof path.getSelectedVolumeIds === "function") {
       var ids = path.getSelectedVolumeIds();
       if (ids && ids.length >= 2) return ids.length;
     }
@@ -281,11 +323,9 @@
 
   TrajectorySession.prototype.sampleCount = function () {
     var path = this.path();
-    var hasSamples = !!(path && (
-      path.hasInteriorSamples
-      || (typeof path.interpolationArmed === "function" && path.interpolationArmed())
-    ));
-    if (hasSamples && path && typeof path.sampleCount === "function") {
+    var hasSamples = path.hasInteriorSamples
+      || (typeof path.interpolationArmed === "function" && path.interpolationArmed());
+    if (hasSamples) {
       var n = Math.floor(Number(path.sampleCount()));
       if (Number.isFinite(n) && n >= 2) return n;
     }
@@ -358,96 +398,10 @@
     return this.dispatch(M.rebuildFromSelection(opts));
   };
 
-  /**
-   * Align volume slots to the current path using the SlotModel layout contract.
-   */
-  TrajectorySession.prototype.syncVolumesToPath = function (opts) {
-    opts = opts || {};
-    var volumes = this.volumes();
-    if (!volumes) return { ok: false, reason: "no-volumes" };
-    var path = this.path();
-    var layout = {};
-    if (typeof this.hooks.volumePathLayout === "function") {
-      try { layout = this.hooks.volumePathLayout(path, opts) || {}; } catch (err) { layout = {}; }
-    }
-    if (opts.pathN != null) layout.pathN = opts.pathN;
-    if (opts.nAnchors != null) layout.nAnchors = opts.nAnchors;
-    if (opts.nInterp != null) layout.nInterp = opts.nInterp;
-    if (opts.compactIds) layout.compactIds = opts.compactIds;
-    if (opts.ids) layout.ids = opts.ids;
-    if (opts.pathXY) layout.pathXY = opts.pathXY;
-    if (opts.pathSamples) layout.pathSamples = opts.pathSamples;
-    if (opts.remapByPathXy != null) layout.remapByPathXy = opts.remapByPathXy;
-    if (opts.rematchPath != null) layout.rematchPath = opts.rematchPath;
-    if (!layout.pathXY && path && typeof path.getPathXY === "function") {
-      try {
-        layout.pathXY = path.getPathXY();
-      } catch (errXy) {
-        console.error("[cryodrgn] trajectory session: reading the path failed", errXy);
-      }
-    }
-    if (!layout.ids && !layout.compactIds && typeof this.hooks.slotIdsForPath === "function") {
-      var ids = this.hooks.slotIdsForPath(path);
-      if (ids && ids.length) {
-        if (layout.pathN && ids.length === layout.pathN) layout.ids = ids;
-        else layout.compactIds = ids;
-      }
-    }
-    if (layout.ids && layout.ids.length >= 2) {
-      var allowGeomRematch = layout.pathXY && layout.pathXY.length >= 2
-        && (layout.remapByPathXy || layout.rematchPath)
-        && layout.ids.length !== volumes.slotCount();
-      if (!allowGeomRematch) {
-        volumes.alignToIds(layout.ids);
-        if (layout.pathXY && layout.pathXY.length === layout.ids.length
-            && typeof volumes.stampPathXy === "function") {
-          volumes.stampPathXy(layout.pathXY);
-        }
-        if (layout.pathSamples && layout.pathSamples.length === layout.ids.length
-            && typeof volumes.rematchToPath === "function" && layout.rematchPath) {
-          volumes.rematchToPath(layout.pathSamples, { ids: layout.ids });
-        }
-        return { ok: true, count: volumes.slotCount() };
-      }
-    }
-    // No full per-slot ``ids`` layout available. ``alignToPath`` below treats
-    // ``compactIds`` (or, absent that, ``path.getSelectedVolumeIds()``) as
-    // catalog anchors spread across the path — a same-length reorder/resync
-    // where compactIds already covers every slot degenerates safely to plain
-    // alignToIds there, but a compactIds list *shorter* than the target
-    // length is only safe when the path is actually resizing (densify/shrink
-    // or bootstrap from empty). If nothing is resizing, a short compactIds
-    // list would silently collapse an already-aligned mixed catalog+Other
-    // path down to catalog-only anchors, orphaning every Other slot's
-    // decode/render identity at its old position — never do that.
-    var targetPathN = layout.pathN;
-    var compactIds = layout.compactIds && layout.compactIds.length
-      ? layout.compactIds
-      : (path && typeof path.getSelectedVolumeIds === "function" ? path.getSelectedVolumeIds() : []);
-    var compactLen = (compactIds || []).length;
-    if (targetPathN == null) {
-      var sampleN = (path && typeof path.sampleCount === "function")
-        ? Math.floor(Number(path.sampleCount())) || 0
-        : 0;
-      targetPathN = sampleN >= 2 ? sampleN : Math.max(compactLen, volumes.slotCount());
-    }
-    var spreadNeeded = compactLen !== targetPathN;
-    var resizeOrBootstrap = volumes.slotCount() < 2 || targetPathN !== volumes.slotCount();
-    if (spreadNeeded && !resizeOrBootstrap) {
-      return { ok: true, count: volumes.slotCount(), preserved: true };
-    }
-    if (typeof volumes.alignToPath === "function") {
-      volumes.alignToPath(path, layout);
-    } else if (layout.compactIds) {
-      volumes.alignToIds(layout.compactIds);
-    }
-    return { ok: true, count: volumes.slotCount() };
-  };
-
-  TrajectorySession.prototype.clear = function () {
+  TrajectorySession.prototype.clear = function (opts) {
     var M = global.CryoTrajectoryPathMutations;
     if (!M) return { ok: false, reason: "no-mutations" };
-    return this.dispatch(M.clear());
+    return this.dispatch(M.clear(opts));
   };
 
   TrajectorySession.prototype.decodeVolumes = function (opts) {
@@ -475,7 +429,7 @@
   };
 
   /**
-   * Mirror VolumeState into the page cache (stale map, etc.).
+   * Mirror VolumeState into the page cache.
    */
   TrajectorySession.prototype.syncVolumeCache = function () {
     if (!this._volumes || typeof this.hooks.syncVolumeCache !== "function") return this;
@@ -497,25 +451,14 @@
   };
 
   /**
-   * Accept catalog bytes in the supplied path layout. Keep frames only when
-   * this is the same ordered set; a changed set restores frames through the
-   * separate rendering-heap lookup.
+   * Catalog volumes ``slots`` of the volumes ``ids``, by place in that list: each is
+   * noted for its id, and what has none keeps what it holds. The slots stay the
+   * path's points.
    */
-  TrajectorySession.prototype.acceptCatalogSlots = function (ids, slots, opts) {
-    opts = opts || {};
-    var snap = this._volumes.snapshot();
-    var sameIds = ids.length === snap.ids.length && ids.every(function (id, i) {
-      return id === snap.ids[i];
-    });
-    snap.ids = ids.slice();
-    snap.volumes = ids.map(function (_id, i) { return slots[i] || null; });
-    snap.images = sameIds ? snap.images : ids.map(function () { return null; });
-    // The catalog replacement did not establish geometry for the new layout.
-    snap.xy = null;
-    snap.meta = null;
-    snap.match = null;
-    snap.stale = Object.assign({}, snap.stale, opts.stale);
-    this._volumes.loadSnapshot(snap);
+  TrajectorySession.prototype.acceptCatalogSlots = function (ids, slots) {
+    this._volumes.noteVolumes(ids, ids.map(function (_id, i) {
+      return slots[i] || undefined;
+    }), null);
     return this._volumes.snapshot();
   };
 
@@ -584,7 +527,9 @@
     this._volumes.applyDecodeResult({
       volume_cache_id: reply.volume_cache_id,
       slot_indices: reply.slot_indices,
-      volumes: reply.volumes
+      volumes: reply.volumes,
+      // keyed: each volume names its file, and stands at the slot it names.
+      keyed: reply.keyed === true
     });
   };
 

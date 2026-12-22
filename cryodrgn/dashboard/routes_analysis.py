@@ -344,7 +344,10 @@ def api_trajectory_save_zpath():
 
 
 def api_trajectory_save_volumes():
-    """Save cached trajectory ``.mrc`` files into a chosen server-side folder."""
+    """Save the volumes of a trajectory into a chosen server-side folder: those of a
+    decode's cache, and the volumes of cryodrgn analyze the path shows
+    (``volume_order``, :func:`save_cached_volumes_to_dir`).
+    """
     e: DashboardExperiment = g.dashboard_exp
     err = _trajectory_eligibility_error(e)
     if err is not None:
@@ -359,12 +362,28 @@ def api_trajectory_save_volumes():
         return jsonify(error="Choose an output folder."), 400
 
     try:
+        from cryodrgn.dashboard.volume_slice_viewer import (
+            discover_analyze_volume_catalog,
+        )
+
         out_dir = requested_path(out_dir)
+        volume_order = data.get("volume_order")
+        analyze_volumes = {}
+        if isinstance(volume_order, list) and any(
+            isinstance(i, str) for i in volume_order
+        ):
+            analyze_volumes = {
+                entry["id"]: entry
+                for entry in discover_analyze_volume_catalog(e)
+                if entry.get("path")
+            }
+
         saved = save_cached_volumes_to_dir(
             token,
             out_dir,
             filename_prefix="trajectory_volume",
-            cache_order=data.get("cache_order"),
+            volume_order=volume_order,
+            analyze_volumes=analyze_volumes,
         )
 
         return jsonify(ok=True, out_dir=out_dir, files=saved, n_saved=len(saved))

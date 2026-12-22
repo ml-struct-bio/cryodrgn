@@ -26,6 +26,15 @@
   var VTK_BUNDLE_URL = null;
   var TRAJ_VSLICE_PAN_STEP = 3;
 
+  /** ``fn`` after ``ms``, holding the page until then where it keeps a register of
+   *  such work (CryoPagePending.later). Returns ``{cancel}``. */
+  function laterHeld(fn, ms, reason) {
+    if (global.CryoPagePending) return global.CryoPagePending.later(fn, ms, reason);
+    var id = global.setTimeout(fn, ms);
+
+    return { cancel: function () { global.clearTimeout(id); } };
+  }
+
   /**
    * One crop box for all the ChimeraX frames of a trajectory. The server leaves each
    * frame whole (the camera, and so the scale and position, shared across the batch);
@@ -194,6 +203,18 @@
   };
 
   global.CryoTrajectoryFrameCrop = FrameCrop;
+
+  /** ``arr`` in the order ``permutation`` gives (entry i is ``arr[permutation[i]]``); an
+   *  entry with no source is null. */
+  function permuteArray(arr, permutation) {
+    var n = permutation.length;
+    var out = new Array(n);
+    for (var i = 0; i < n; i++) {
+      var src = permutation[i];
+      out[i] = arr && src >= 0 && src < n && src < arr.length ? arr[src] : null;
+    }
+    return out;
+  }
 
   function TrajectoryVolumeDisplay(options) {
     this.asideHostEl = options.asideHostEl;
@@ -1505,10 +1526,6 @@
     if (!permutation || permutation.length < 2) return;
     var n = permutation.length;
     var prevFocus = this.backend === "chimerax" ? this.chimeraxFocusIndex : this.vtkFocusIndex;
-    var permuteArray = global.CryoTrajectoryVolumeStateUtils
-      && global.CryoTrajectoryVolumeStateUtils.permuteArray;
-    if (typeof permuteArray !== "function") return;
-
     this.volumes = permuteArray(this.volumes, permutation);
     var held = this._chimeraxHeldForRerender;
     var heldHere = !!(held && held.list === this.chimeraxImages);
@@ -1693,6 +1710,11 @@
       this._isoLevelStale = false;
     }
     this._syncIsoSliderFromState();
+  };
+
+  /** Whether the level is one the user set with the ChimeraX or 3-D viewer's slider. */
+  TrajectoryVolumeDisplay.prototype.isoLevelSetByUser = function () {
+    return !!this._isoLevelUserSet;
   };
 
   TrajectoryVolumeDisplay.prototype.getChimeraxIsoLevel = function () {
@@ -2751,11 +2773,13 @@
       this._isoLevelStale = false;
       if (typeof this.onChimeraxIsoChange === "function") {
         var self = this;
-        if (self._chimeraxIsoRerenderTimer) clearTimeout(self._chimeraxIsoRerenderTimer);
-        self._chimeraxIsoRerenderTimer = setTimeout(function () {
+        if (self._chimeraxIsoRerenderTimer) self._chimeraxIsoRerenderTimer.cancel();
+        // The level is drawn once the slider has rested a moment. Until then the page
+        // is not at rest (CryoPagePending): what it shows is about to change.
+        self._chimeraxIsoRerenderTimer = laterHeld(function () {
           self._chimeraxIsoRerenderTimer = null;
           self.onChimeraxIsoChange(level);
-        }, 400);
+        }, 400, "level drawn");
       }
       return;
     }

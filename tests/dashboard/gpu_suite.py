@@ -284,7 +284,7 @@ OTHER_FILES = {
             # Particle sets taken off on the run trained here, where the particles
             # nearest PC1 samples are often k-means centres too.
             *(
-                "test_a_particle_set_taken_off_while_points_are_added_stays_off"
+                "test_a_particle_set_waits_for_the_points_being_added"
                 f"[{case}-{how}-the fixture run]"
                 for case in ("Other, it succeeds", "PC1, it succeeds", "PC1, it fails")
                 for how in ("graph", "line")

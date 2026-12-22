@@ -675,9 +675,10 @@ class DashboardJsSandbox:
 # Shims ``require("fs"|"path"|"vm")`` so a Node-style selftest script can run inside
 # Chromium. ``vm.runInContext`` evaluates each module in a hidden iframe rather than
 # against a plain object: the dashboard modules assume their globals live on a real
-# global object (``trajectory_session.js`` reads a bare ``CryoTrajectoryPath``), which
-# holds in a browser but not in a synthetic sandbox. Whatever the modules publish is
-# copied back onto the caller's sandbox so the script reads it as it would under Node.
+# global object (each publishes onto ``window`` when there is one, and reads the others
+# there), which holds in a browser but not in a synthetic sandbox. Whatever the modules
+# publish is copied back onto the caller's sandbox so the script reads it as it would
+# under Node.
 _JS_NODE_SELFTEST_SHIM = r"""
 (payload) => {
   var files = payload.files;

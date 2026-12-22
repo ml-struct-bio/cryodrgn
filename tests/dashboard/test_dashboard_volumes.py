@@ -1085,6 +1085,50 @@ class TestTrajectoryDecodedPath:
             ) as b:
                 assert a.read() == b.read()
 
+    @pytest.mark.parametrize("change", ["a turn", "a lower level"])
+    def test_a_decoded_drawn_line_is_drawn_again_whole_its_ends_too(
+        self, trajectory_page, catalog, change
+    ):
+        """The direct tab's straight line, decoded and drawn, then turned about Y or
+        given a lower contour level: every position is drawn again, the PC1 volumes at
+        its ends with the decoded volumes between them, and shows the volume it showed.
+        (The decoded volumes alone were drawn again: the ends kept the pictures of the
+        view or level before. At a lower level the page also came to rest before the
+        level was drawn, with some decoded volumes still at the level before.)
+        """
+        page = trajectory_page
+        page.click('label[for="traj-mode-direct"]')
+        at_rest(page)
+        rendered(page)
+        drawn = slot_images(page)
+
+        if change == "a turn":
+            page.click('button[data-traj-chimerax-view-axis="y"]')
+        else:
+            page.focus("#vslice-iso-level")
+            page.keyboard.press("PageDown")
+
+        at_rest(page)
+        again = slot_images(page)
+
+        if change == "a turn":
+            turned = after_turns(("y", 180))
+            anew = [bool(np.allclose(direction(i), turned, atol=1e-4)) for i in again]
+        else:
+            anew = [i["level"] != j["level"] for i, j in zip(again, drawn)]
+
+        assert {
+            "ends": [shown(again)[0], shown(again)[-1]],
+            "shown": shown(again),
+            "drawn again": anew,
+            "levels": len({str(i["level"]) for i in again}),
+        } == {
+            "ends": [catalog["pc1:0"], catalog["pc1:9"]],
+            "shown": shown(drawn),
+            "drawn again": [True] * len(drawn),
+            "levels": 1,
+        }
+
     @pytest.mark.parametrize(
         "later", ["eleven minutes", "a day, as another job begins"]
     )
@@ -1194,10 +1238,11 @@ class TestTrajectoryDecodedPath:
         self, trajectory_page, monkeypatch
     ):
         """Each volume is framed on the maps' grid; a reply reports the camera of the
-        first volume it drew. A particle added at the end of a decoded path is decoded and
-        drawn alone: the field used to take its camera, while the first volume stayed as
+        first volume it drew. A particle added to a decoded path is decoded and drawn
+        alone: the field used to take its camera, while the first volume stayed as
         drawn. (Typed again, the path is a new one and decoded whole: the particle is
-        added with "Add 10 random indices", whose server here picks one row, 5.)
+        added with "Add 10 random indices", whose server here picks one row, 5, which
+        goes where a double click on it would.)
         """
         page = trajectory_page
         typed_path(page, [52, 14, 0, 89])
@@ -1214,5 +1259,7 @@ class TestTrajectoryDecodedPath:
         page.click("#btn-generate-volumes")
         state = at_rest(page)
         images = slot_images(page)
-        assert shown(images) == [52, 14, 0, 89, 5]
+        seen = shown(images)
+        typed = [row for row in seen if row != 5]
+        assert (typed, seen.count(5)) == ([52, 14, 0, 89], 1)
         assert same_camera(camera_of(state["view_matrix"]), images[0]["camera"])

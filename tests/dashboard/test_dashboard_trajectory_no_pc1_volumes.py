@@ -77,7 +77,9 @@ def pc2_volumes(dashboard_experiment) -> list:
 @pytest.fixture(scope="module")
 def as_shown(dashboard_experiment):
     """What the viewer shows for a particle: its decoded volume, or, for the particle a
-    k-means volume was made from, that catalog volume."""
+    k-means volume was made from, that catalog volume where the path takes it as that
+    volume (the direct tab's line passes it, or the k-means set is chosen).
+    """
     catalog = discover_analyze_volume_catalog(dashboard_experiment)
     paths = {entry["id"]: entry["path"] for entry in catalog}
     centres = {
@@ -828,13 +830,27 @@ class TestARunWithoutItsPc1Volumes:
         apart = np.abs(np.asarray(drawn) - np.asarray(listed)).max(axis=1)
         assert np.allclose(drawn, listed, atol=2e-3), apart.round(3).tolist()
 
+    @pytest.mark.parametrize(
+        "beside", [False, True], ids=["alone", "beside a particle"]
+    )
     @pytest.mark.parametrize("answered_late", ["decode", "render"])
     def test_the_kmeans_set_chosen_during_the_decode_shows_its_own_volumes(
-        self, traj, dashboard_experiment, as_shown, answered_late
+        self, traj, dashboard_experiment, as_shown, answered_late, beside
     ):
-        """The late reply is dropped, not reported: no 'Volume decode failed.'"""
+        """The late reply is dropped, not reported: no 'Volume decode failed.' Beside a
+        particle double-clicked first, the set's volumes come after it. (There a late
+        decode came back to the new path: the slider had the set's points, the list
+        those of the path before.)
+        """
         markers = discover_analyze_volume_markers(dashboard_experiment)
         centres = [int(m["plot_row"]) for m in markers if m["kind"] == "kmeans"]
+        first = []
+
+        if beside:
+            first = [traj.double_click_free_particle()]
+            assert first[0] not in centres, "the particle is a k-means centre"
+            traj.settle()
+
         late = {
             "decode": lambda r: not _body(r).get("chimerax_rerender_only"),
             "render": lambda r: bool(_body(r).get("chimerax_rerender_only")),
@@ -851,19 +867,17 @@ class TestARunWithoutItsPc1Volumes:
             "shown": named(traj.shown_volumes()),
             **traj.state("list_ids", "error_line"),
         } == {
-            "shown": as_shown(centres),
-            "list_ids": [f"#{row}" for row in centres],
+            "shown": as_shown(first + centres),
+            "list_ids": [f"#{row}" for row in first + centres],
             "error_line": "",
         }
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="the PC1 traversal decoded, then the direct tab: its line shows the "
-        "decoded images as ready, but their decode stayed with the waypoint tab, so "
-        "Rotate asks for nothing and 're-rendering…' stays.",
-    )
     def test_the_direct_line_after_the_decode_is_turned_by_rotate(self, traj):
+        """The PC1 traversal decoded, then the direct tab: the volumes decoded for
+        PC1·1 and PC1·10 are its line's ends, and Rotate turns them with the others.
+        (Their decode stayed with the waypoint tab: the line showed their images as
+        ready, Rotate asked for nothing and 're-rendering…' stayed.)
+        """
         traj.decode()
         traj.choose_tab("direct")
         traj.decode_all()

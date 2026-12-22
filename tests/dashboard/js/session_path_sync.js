@@ -1,6 +1,6 @@
 /**
- * Keeping volume slots aligned with a mixed catalogue/custom path across
- * densify, deselection, append, restore, and reverse.
+ * Volume slots that are the points of a mixed catalogue/custom path, across densify,
+ * deselection, append, restore, and reverse: each shows what is noted for its point.
  *
  * Run by ``TestTrajectoryScenarioScripts`` in
  * ``tests/dashboard/test_dashboard_trajectory_slots.py``.
@@ -8,11 +8,11 @@
 "use strict";
 
 const {
-  VolumeState, Session, Path, DirectTraceUiState, assert
+  VolumeState, Session, Path, DirectTraceUiState, assert, followedState, pathStore, pathFields
 } = require("./_harness.js");
 
-// Mixed PC + Other waypoints: syncVolumesToPath must keep 20 full-path slots,
-// not invent a densified 10-anchor layout that leaves half the ticks inactive.
+// Mixed PC + Other waypoints: a slot for each of the 20 points, not a densified
+// 10-anchor layout that leaves half the ticks inactive.
 const mixedIds = Array.from({ length: 10 }, (_, i) => "pc1:" + i)
   .concat(Array.from({ length: 10 }, (_, i) => "custom:" + (100 + i)));
 const mixedVolumes = new VolumeState();
@@ -22,7 +22,7 @@ mixedVolumes.replaceSlots(
   []
 );
 const mixedSession = new Session({
-  store: {
+  store: pathStore({
     trajectoryMode: "manual",
     manualSelectedVolIds: mixedIds.slice(0, 10),
     manualMarkersByVolId: mixedIds.slice(0, 10).reduce((acc, id, i) => {
@@ -33,25 +33,18 @@ const mixedSession = new Session({
     manualCustomPlotRows: Array.from({ length: 10 }, (_, i) => 100 + i),
     anchorIndicesActive: Array.from({ length: 20 }, (_, i) => (i < 10 ? i : 100 + (i - 10))),
     currentPath: null
-  },
+  }),
   pathHooks: { rowXYForPlotRow: row => [Number(row), Number(row)] },
-  hooks: {
-    volumePathLayout: () => ({
-      pathN: 20,
-      nAnchors: 20,
-      nInterp: 0,
-      ids: mixedIds.slice(),
-      compactIds: mixedIds.slice()
-    }),
-    slotIdsForPath: () => mixedIds.slice()
-  },
   volumes: mixedVolumes
 });
-const mixedSync = mixedSession.syncVolumesToPath({ pathN: 20 });
-assert(mixedSync.ok && mixedVolumes.slotCount() === 20, "mixed path sync keeps 20 slots");
+mixedSession.path().lay({
+  waypoints: Array.from({ length: 20 }, (_, i) => (i < 10 ? i : 100 + (i - 10))),
+  ids: mixedIds.slice()
+});
+assert(mixedVolumes.slotCount() === 20, "mixed path has 20 slots");
 assert(mixedVolumes.slotIdAt(0) === "pc1:0", "mixed path keeps catalog slot 0");
 assert(mixedVolumes.slotIdAt(10) === "custom:100", "mixed path keeps custom slot 10");
-assert(mixedVolumes.isDecoded(0), "catalog decode preserved after mixed sync");
+assert(mixedVolumes.isDecoded(0), "catalog slot shows the volume noted for it");
 assert(!mixedVolumes.isDecoded(10), "custom slot starts undecoded");
 
 const mixedPath = mixedSession.path();
@@ -73,8 +66,8 @@ mixedPath.applyCoordsPayload({
 assert(mixedSession.path().sampleCount() === 39, "densify-armed decode apply may grow samples");
 assert(mixedSession.path().hasInteriorSamples, "densified decode apply records interiors");
 
-// After Decode/Render of an interleaved PC+Other path, deselecting Other must
-// rematch ChimeraX frames by stable slot id (not by index).
+// After Decode/Render of an interleaved PC+Other path, deselecting Other leaves the PC
+// points, each with its ChimeraX frame (by its id, not its index).
 const rematchIds = [];
 const rematchVols = [];
 const rematchImgs = [];
@@ -86,11 +79,10 @@ for (let i = 0; i < 10; i++) {
   rematchVols.push({ volume_b64: "CU" + i });
   rematchImgs.push("img-cu-" + i);
 }
-const rematchState = new VolumeState();
-rematchState.replaceSlots(rematchIds, rematchVols, rematchImgs);
+const rematchState = followedState(rematchIds, rematchVols, rematchImgs);
 rematchState.setGenerated(true, "cache-rematch");
 const catalogOnlyIds = Array.from({ length: 10 }, (_, i) => "pc1:" + i);
-rematchState.alignToIds(catalogOnlyIds);
+rematchState.lay(catalogOnlyIds);
 assert(rematchState.slotCount() === 10, "deselect Other shrinks to catalog slots");
 assert(rematchState.slotIdAt(0) === "pc1:0", "catalog slot 0 kept after Other deselection");
 assert(rematchState.images()[0] === "img-pc-0", "catalog image 0 rematched by id");
@@ -99,34 +91,32 @@ assert(rematchState.volumes()[3].volume_b64 === "PC3", "catalog volume 3 rematch
 assert(!rematchState.images().some((img) => String(img || "").indexOf("img-cu-") === 0),
   "custom images dropped after Other deselection");
 
-// Visit-order catalog-only rematch: selection order differs from path order.
+// Visit order of a catalog-only path: selection order differs from path order.
 const visitOrderIds = ["pc1:2", "pc1:0", "pc1:1"];
-const visitOrderState = new VolumeState();
-visitOrderState.replaceSlots(
+const visitOrderState = followedState(
   ["pc1:0", "pc1:1", "pc1:2"],
   [{ volume_b64: "A" }, { volume_b64: "B" }, { volume_b64: "C" }],
   ["imgA", "imgB", "imgC"]
 );
-visitOrderState.alignToIds(visitOrderIds);
+visitOrderState.lay(visitOrderIds);
 assert(visitOrderState.images().join(",") === "imgC,imgA,imgB",
   "visit-order realign rematches images by id");
 assert(visitOrderState.volumes().map(v => v.volume_b64).join(",") === "C,A,B",
   "visit-order realign rematches volumes by id");
 
-// Empty incoming write must not be modeled as wiping renders: alignToIds keeps
-// frames when shrinking an interleaved path to catalog-only ids.
-const preserveState = new VolumeState();
-preserveState.replaceSlots(rematchIds, rematchVols, rematchImgs);
+// Points taken off take no frame of the others with them: an interleaved path shrunk
+// to its catalog points keeps their renders.
+const preserveState = followedState(rematchIds, rematchVols, rematchImgs);
 preserveState.setGenerated(true, "cache-preserve");
 const beforeRendered = preserveState.renderedCount();
 assert(beforeRendered === 20, "interleaved path starts fully rendered");
-preserveState.alignToIds(catalogOnlyIds);
+preserveState.lay(catalogOnlyIds);
 assert(preserveState.renderedCount() === 10, "catalog-only shrink keeps all PC renders");
 assert(preserveState.missingRenderIndices().length === 0, "no render debt after Other deselection");
 
 // Path-slot authority after Other deselection: the retained PC rows must follow
 // the live path order, not manualSelectedVolIds / picker order.
-const afterOtherStore = {
+const afterOtherStore = pathStore({
   trajectoryMode: "manual",
   manualSelectedVolIds: ["pc1:0", "pc1:1", "pc1:2"],
   manualMarkersByVolId: {
@@ -142,7 +132,7 @@ const afterOtherStore = {
   anchorTrajXY: [[2, 2], [0, 0], [1, 1]],
   trajPlotRows: null,
   currentPath: null
-};
+});
 const afterOtherSession = new Session({
   store: afterOtherStore,
   pathHooks: { rowXYForPlotRow: row => [Number(row), Number(row)] },
@@ -153,8 +143,7 @@ assert(
   "session waypointRows prefer filtered live path order after Other deselection"
 );
 const afterOtherIds = afterOtherSession.waypointRows().map(row => "pc1:" + row);
-const afterOtherVolumes = new VolumeState();
-afterOtherVolumes.replaceSlots(
+const afterOtherVolumes = followedState(
   ["custom:100", "pc1:2", "custom:101", "pc1:0", "pc1:1"],
   [
     { volume_b64: "CU100" },
@@ -165,7 +154,7 @@ afterOtherVolumes.replaceSlots(
   ],
   ["imgCU100", "imgPC2", "imgCU101", "imgPC0", "imgPC1"]
 );
-afterOtherVolumes.alignToIds(afterOtherIds);
+afterOtherVolumes.lay(afterOtherIds);
 assert(afterOtherVolumes.ids().join(",") === "pc1:2,pc1:0,pc1:1",
   "slider ids follow path-derived PC order after Other deselection");
 assert(afterOtherVolumes.images().join(",") === "imgPC2,imgPC0,imgPC1",
@@ -175,7 +164,7 @@ assert(afterOtherVolumes.missingRenderIndices().length === 0,
 
 // Densify / interpolate / snap must commit new samples as active Other waypoints
 // (same path model as Add-random): path length === waypoint count, no interior layer.
-const densifyPromoteStore = {
+const densifyPromoteStore = pathStore({
   trajectoryMode: "manual",
   manualSelectedVolIds: Array.from({ length: 3 }, (_, i) => "pc1:" + i),
   manualMarkersByVolId: Object.fromEntries(
@@ -184,17 +173,14 @@ const densifyPromoteStore = {
   manualActiveCustomPlotRows: [],
   manualCustomPlotRows: [],
   manualVolumeSnapActive: true,
-  manualParticleSnapPathActive: false,
   graphTraversalActive: false,
-  manualInterpTrajectoryCount: 0,
-  lastLatentTrajectoryPointCount: 0,
   // Simulated densify result: 3 anchors + 1 interior per segment → 5 samples.
   // Interiors are particle rows 100, 101 (to be promoted to Other).
   anchorIndicesActive: [0, 1, 2],
   trajPlotRows: [0, 100, 1, 101, 2],
   anchorTrajXY: [[0, 0], [100, 100], [1, 1], [101, 101], [2, 2]],
   currentPath: null
-};
+});
 const densifyPromoteSession = new Session({
   store: densifyPromoteStore,
   pathHooks: { rowXYForPlotRow: row => [Number(row), Number(row)] },
@@ -206,13 +192,10 @@ assert(densifyPromotePath.hasInteriorSamples, "pre-promote densify has sample in
 densifyPromoteStore.manualActiveCustomPlotRows = [100, 101];
 densifyPromoteStore.manualCustomPlotRows = [100, 101];
 densifyPromoteStore.manualVolumeSnapActive = false;
-densifyPromoteStore.manualInterpTrajectoryCount = 0;
-densifyPromotePath.setAnchorRows([0, 100, 1, 101, 2]);
-densifyPromotePath.setAnchorPathXY([
-  [0, 0], [100, 100], [1, 1], [101, 101], [2, 2]
-]);
-densifyPromotePath.setSamplePlotRows(null);
-densifyPromotePath.setInterpolatedCount(0);
+densifyPromotePath.lay({
+  waypoints: [0, 100, 1, 101, 2],
+  xy: [[0, 0], [100, 100], [1, 1], [101, 101], [2, 2]]
+});
 assert(!densifyPromotePath.hasInteriorSamples,
   "after densify→Other promote, path length equals waypoints (no interior layer)");
 assert(densifyPromoteSession.waypointCount() === 5,
@@ -223,28 +206,21 @@ assert(
   densifyPromoteStore.manualActiveCustomPlotRows.join(",") === "100,101",
   "densify interiors are active Other rows"
 );
-const densifyIds = densifyPromoteSession.waypointRows().map(row =>
-  row < 100 ? ("pc1:" + row) : ("custom:" + row)
-);
-const densifyVolumes = new VolumeState();
-densifyVolumes.alignToIds(densifyIds);
-assert(densifyVolumes.slotCount() === 5, "densify-as-Other uses one slot per waypoint");
-assert(densifyVolumes.ids().join(",") === "pc1:0,custom:100,pc1:1,custom:101,pc1:2",
-  "densify-as-Other slot ids interleave catalog and custom");
+assert(densifyPromoteSession.volumes().slotCount() === 5,
+  "densify-as-Other has one slot per waypoint");
 
-// Add-random onto a loaded PC1 catalog: rematch keeps PC decoded; only Other
-// slots owe decode (Decode 10, not Decode 20).
+// Add-random onto a loaded PC1 catalog: the PC points stay decoded; only the Other
+// points owe decode (Decode 10, not Decode 20).
 const appendDecodeStoreIds = Array.from({ length: 10 }, (_, i) => "pc1:" + i);
 const appendDecodeVols = appendDecodeStoreIds.map((_, i) => ({ volume_b64: "PC" + i }));
 const appendDecodeImgs = appendDecodeStoreIds.map((_, i) => "img-pc-" + i);
-const appendDecodeState = new VolumeState();
-appendDecodeState.replaceSlots(appendDecodeStoreIds, appendDecodeVols, appendDecodeImgs);
+const appendDecodeState = followedState(appendDecodeStoreIds, appendDecodeVols, appendDecodeImgs);
 const appendMixedIds = [];
 for (let i = 0; i < 10; i++) {
   appendMixedIds.push("pc1:" + i);
   appendMixedIds.push("custom:" + (200 + i));
 }
-appendDecodeState.alignToIds(appendMixedIds);
+appendDecodeState.lay(appendMixedIds);
 assert(appendDecodeState.slotCount() === 20, "append expands to PC + Other slots");
 assert(appendDecodeState.decodedCount() === 10, "PC catalog volumes stay decoded after append");
 assert(appendDecodeState.missingDecodeIndices().length === 10,
@@ -254,11 +230,10 @@ assert(
   "missing decode indices are the Other slots"
 );
 
-// Path grow (PC1×10 + 10 Other) must rematch catalog ChimeraX by durable id, not XY.
+// Path grow (PC1×10 + 10 Other): the catalog points keep their ChimeraX frames, by id.
 const growPcIds = Array.from({ length: 10 }, (_, i) => "pc1:" + i);
 const growPcImgs = growPcIds.map((_, i) => "img-pc-" + i);
-const growState = new VolumeState();
-growState.replaceSlots(
+const growState = followedState(
   growPcIds,
   growPcIds.map((_, i) => ({ volume_b64: "PC" + i })),
   growPcImgs
@@ -266,8 +241,8 @@ growState.replaceSlots(
 const grownMixedIds = growPcIds.concat(
   Array.from({ length: 10 }, (_, i) => "custom:" + (300 + i))
 );
-growState.alignToIds(grownMixedIds);
-assert(growState.slotCount() === 20, "alignToIds grows to PC + Other slots");
+growState.lay(grownMixedIds);
+assert(growState.slotCount() === 20, "the path grows to PC + Other slots");
 assert(growState.renderedCount() === 10, "catalog ChimeraX survives path grow");
 for (let gpi = 0; gpi < 10; gpi++) {
   assert(growState.isRendered(gpi), "PC slot keeps ChimeraX after grow");
@@ -275,7 +250,7 @@ for (let gpi = 0; gpi < 10; gpi++) {
 
 // Add-random → clear Other must restore undensified catalog waypoints (PC1 × 10),
 // not a densified (nAnchors-1)*(nInterp+1)+1 path such as 19.
-const restoreStore = {
+const restoreStore = pathStore({
   trajectoryMode: "manual",
   manualSelectedVolIds: Array.from({ length: 10 }, (_, i) => "pc1:" + i),
   manualMarkersByVolId: Object.fromEntries(
@@ -284,15 +259,12 @@ const restoreStore = {
   manualActiveCustomPlotRows: Array.from({ length: 10 }, (_, i) => 1000 + i),
   manualCustomPlotRows: Array.from({ length: 10 }, (_, i) => 1000 + i),
   manualVolumeSnapActive: false,
-  manualParticleSnapPathActive: false,
   graphTraversalActive: false,
-  manualInterpTrajectoryCount: 0,
-  lastLatentTrajectoryPointCount: 0,
   anchorIndicesActive: null,
   anchorTrajXY: null,
   trajPlotRows: null,
   currentPath: null
-};
+});
 const restoreSession = new Session({
   store: restoreStore,
   pathHooks: {
@@ -316,20 +288,16 @@ assert(rebuiltCatalog.ok && rebuiltCatalog.rows.length === 10,
 assert(rebuiltCatalog.rows.join(",") === "0,1,2,3,4,5,6,7,8,9",
   "restored catalog order matches PC1 selection");
 assert(!restorePath.hasInteriorSamples, "restored catalog path has no interiors");
-assert(restorePath.getInterpolatedCount() === 0, "restored catalog clears interpolated count");
 assert(restoreSession.waypointCount() === 10, "session reports compact PC1 after clearing Other");
 assert(restoreSession.sampleCount() === 10, "sampleCount stays compact after clearing Other");
-// Path length equals anchors — undensified bookkeeping must not claim densify.
-restoreStore.manualInterpTrajectoryCount = 0;
+// Path length equals anchors — no denser geometry is left to claim densify.
 assert(
-  !(restoreStore.manualInterpTrajectoryCount > 10
-    || (restoreStore.anchorTrajXY && restoreStore.anchorTrajXY.length > 10)),
+  !(restoreStore.anchorTrajXY && restoreStore.anchorTrajXY.length > 10),
   "no densified geometry remains after clearing Other"
 );
 
-// Reverse must keep decode/render readiness with slot identity (not index).
-const reverseReady = new VolumeState();
-reverseReady.replaceSlots(
+// Reverse keeps decode/render readiness with each point (not its index).
+const reverseReady = followedState(
   ["pc1:0", "custom:1", "pc1:2", "custom:3"],
   [
     { volume_b64: "A" },
@@ -341,9 +309,9 @@ reverseReady.replaceSlots(
 );
 assert(reverseReady.missingDecodeIndices().length === 2, "two Other slots owe decode");
 assert(reverseReady.missingRenderIndices().length === 2, "two Other slots owe render");
-reverseReady.reverse();
+reverseReady.lay(reverseReady.points().reverse());
 assert(reverseReady.ids().join(",") === "custom:3,pc1:2,custom:1,pc1:0",
-  "reverse permutes ids with the path");
+  "reverse turns the ids with the path");
 assert(reverseReady.isDecoded(1) && reverseReady.isRendered(1),
   "PC media stays ready after reverse (by identity)");
 assert(reverseReady.isDecoded(3) && reverseReady.isRendered(3),
@@ -353,23 +321,21 @@ assert(reverseReady.missingDecodeIndices().length === 2,
 assert(reverseReady.missingRenderIndices().length === 2,
   "render debt unchanged by reverse");
 
-// Reverse must keep null-id interior media with its geometry (not flip XY alone).
-const reverseGeom = new VolumeState();
+// Reverse keeps null-id interior media with its place (not flip XY alone).
 const revPath = [[0, 0], [1, 0], [2, 0], [3, 0]];
-reverseGeom.replaceSlots(
-  ["pc1:0", null, null, "pc1:9"],
+const reverseGeom = followedState(
+  ["pc1:0", null, null, "pc1:9"].map((id, i) => ({ id: id, xy: revPath[i] })),
   [
     { volume_b64: "E0", decoded: true },
     { volume_b64: "I1", decoded: true },
     { volume_b64: "I2", decoded: true },
     { volume_b64: "E1", decoded: true }
   ],
-  ["p0", "p1", "p2", "p3"],
-  revPath
+  ["p0", "p1", "p2", "p3"]
 );
 const i1Before = reverseGeom.volumes()[1].volume_b64;
 const i1T = Number(reverseGeom.volumes()[1].path_t);
-reverseGeom.reverse();
+reverseGeom.lay(reverseGeom.points().reverse());
 assert(reverseGeom.slotIdAt(0) === "pc1:9" && reverseGeom.slotIdAt(3) === "pc1:0",
   "reverse swaps endpoint catalog ids");
 assert(reverseGeom.volumes()[2].volume_b64 === i1Before,
@@ -379,45 +345,10 @@ assert(Number(reverseGeom.volumes()[2].path_t).toFixed(3) === "0.667",
 assert(Number(reverseGeom.volumes()[1].path_t).toFixed(3) === "0.333",
   "other interior path_t restamped");
 assert(
-  reverseGeom.slotXyAt(0)[0] === 3 && reverseGeom.volumes()[0].volume_b64 === "E1",
+  reverseGeom.pathXy()[0][0] === 3 && reverseGeom.volumes()[0].volume_b64 === "E1",
   "endpoint media stays paired with reversed XY"
 );
 assert(i1T.toFixed(3) === "0.333", "precondition: interior started at t=1/3");
-
-// Compact catalog reverse: extract anchor media from a pre-reverse snapshot,
-// reverse the compact arrays, and re-seed onto the densified layout.
-const compactRev = new VolumeState();
-const compactNAnchors = 3;
-const compactNInterp = 1;
-const compactPathN = (compactNAnchors - 1) * (compactNInterp + 1) + 1;
-const snapVols = new Array(compactPathN).fill(null);
-const snapImgs = new Array(compactPathN).fill(null);
-const snapIds = new Array(compactPathN).fill(null);
-snapVols[0] = { volume_b64: "A", decoded: true };
-snapVols[2] = { volume_b64: "B", decoded: true };
-snapVols[4] = { volume_b64: "C", decoded: true };
-snapIds[0] = "pc1:0";
-snapIds[2] = "pc1:5";
-snapIds[4] = "pc1:9";
-compactRev.alignToPath(null, {
-  pathN: compactPathN,
-  nAnchors: compactNAnchors,
-  nInterp: compactNInterp
-});
-compactRev.reverseCompactCatalog({
-  nAnchors: compactNAnchors,
-  nInterp: compactNInterp,
-  pathN: compactPathN,
-  snapshot: { volumes: snapVols, images: snapImgs, ids: snapIds }
-});
-assert(compactRev.slotIdAt(0) === "pc1:9",
-  "compact reverse anchors first slot to former last id");
-assert(compactRev.slotIdAt(4) === "pc1:0",
-  "compact reverse anchors last slot to former first id");
-assert(compactRev.volumes()[0].volume_b64 === "C",
-  "first anchor gets reversed endpoint media");
-assert(compactRev.volumes()[4].volume_b64 === "A",
-  "last anchor gets reversed endpoint media");
 
 // Original order: PC1 / PC2 / kmeans subsets sort by native index; Other ignored.
 const catalogMeta = {
@@ -494,7 +425,7 @@ assert(
 // Direct-trace densify: two endpoint catalog ids on a 3-point path (Decode 1).
 const DirectTraceCtor = Path.DirectTracePath;
 assert(DirectTraceCtor, "DirectTracePath is exported");
-const directTraceStore = {
+const directTraceStore = pathStore({
   trajectoryMode: "direct",
   directEndpointVolumeIds: ["pc1:0", "pc1:9"],
   editableTrajXY: [[0, 0], [0.5, 0.5], [1, 1]],
@@ -503,7 +434,6 @@ const directTraceStore = {
   trajPlotRows: null,
   startXY: [0, 0],
   endXY: [1, 1],
-  manualInterpTrajectoryCount: 3,
   manualSelectedVolIds: [],
   manualTrajectoryVolumeIds: [],
   anchorKmeansVolumeIds: [],
@@ -511,7 +441,7 @@ const directTraceStore = {
   manualCustomPlotRows: [],
   manualActiveCustomPlotRows: [],
   currentPath: null
-};
+});
 const directTracePath = new DirectTraceCtor(directTraceStore, {});
 assert(directTracePath.isDirectTraceMode(), "direct path reports direct-trace mode");
 assert(
@@ -525,29 +455,90 @@ assert(
   "insert preserves endpoint catalog ids"
 );
 assert(directTracePath.sampleCount() === 4, "insert grows path to 4 samples");
-// Restore 3-point geometry for densify seed checks below.
-directTraceStore.editableTrajXY = [[0, 0], [0.5, 0.5], [1, 1]];
-directTraceStore.manualInterpTrajectoryCount = 3;
+
+// A point added to a line snapped to particles is at its nearest particle until the
+// server snaps it: the line keeps a particle, and each slot its name, at every point.
+// (With a point more than particles, the slots between the ends lost their names.)
+const snappedStore = pathStore(Object.assign(pathFields(directTraceStore), {
+  trajectoryMode: "nearest",
+  editableTrajXY: [[0, 0], [0.5, 0.5], [1, 1]],
+  trajPlotRows: [10, 20, 30]
+}));
+const snappedLine = new DirectTraceCtor(snappedStore, { nearestPlotRowForXY: () => 77 });
+const snappedInsert = snappedLine.addCoordinate([0.25, 0.25], { nearestSegment: true });
+assert(
+  snappedInsert.ok && snappedInsert.index === 1
+    && snappedLine.getVolumeSlotIds(4).join(",")
+      === "custom:10,custom:77,custom:20,custom:30",
+  "a point added to a snapped line is named by its nearest particle"
+);
+
+// A path of particles (typed, random, or a snapped line a particle was taken off) has
+// no line to put a point on: the page puts the particle on as an Other particle.
+const particlesStore = pathStore(Object.assign(pathFields(snappedStore), {
+  editableTrajXY: [[0, 0], [0.5, 0.5], [1, 1]],
+  trajPlotRows: [10, 20, 30],
+  anchorIndicesActive: [10, 20, 30]
+}));
+const particlesPath = new DirectTraceCtor(particlesStore, { nearestPlotRowForXY: () => 77 });
+const particlesInsert = particlesPath.addCoordinate([0.25, 0.25], { nearestSegment: true });
+assert(
+  !particlesInsert.ok && particlesInsert.reason === "path_of_particles"
+    && (particlesPath.getPathXY() || []).length === 3
+    && particlesPath.pointRows().join(",") === "10,20,30",
+  "a path of particles takes no point of a line"
+);
+
+// A double click on the particle a point of a line stands on takes that point off
+// (doubleClickEdit): a snapped line stands on its particles, a drawn line on the
+// particle a double click put a point between its ends on. Its ends are at catalog
+// volumes and stay.
+assert(
+  snappedLine.particleRowsOnLine(77).join(",") === snappedStore.trajPlotRows.join(",")
+    && snappedStore.trajPlotRows.indexOf(77) === 1,
+  "a snapped line stands on its particles"
+);
+const drawnStore = pathStore(Object.assign(pathFields(directTraceStore), {
+  editableTrajXY: [[0, 0], [0.25, 0.25], [0.5, 0.5], [1, 1]]
+}));
+const drawnLine = new DirectTraceCtor(drawnStore, {
+  rowXYForPlotRow: row => ({ 7: [0.2503, 0.2497], 8: [0.75, 0.75] })[Number(row)] || [0, 0]
+});
+assert(
+  drawnLine.particleRowsOnLine(7).join(",") === ",7,,"
+    && drawnLine.particleRowsOnLine(3).join(",") === ",,,",
+  "a drawn line stands on a particle only where a point between its ends was put on it"
+);
+const drawnEnd = drawnLine.removeCoordinateAt(0);
+assert(
+  !drawnEnd.ok && drawnStore.editableTrajXY.length === 4,
+  "a drawn line keeps its ends"
+);
+const drawnBefore = JSON.stringify(drawnStore.editableTrajXY);
+const drawnPut = drawnLine.addCoordinate([0.75, 0.75], { nearestSegment: true });
+assert(
+  drawnPut.ok && drawnLine.particleRowsOnLine(8)[drawnPut.index] === 8,
+  "a particle double clicked onto a drawn line is where its point stands"
+);
+const drawnOff = drawnLine.removeCoordinateAt(drawnPut.index);
+assert(
+  drawnOff.ok && JSON.stringify(drawnStore.editableTrajXY) === drawnBefore
+    && drawnLine.sampleCount() === 4,
+  "a second double click on that particle gives the drawn line back"
+);
+// A 3-point direct line between two catalog volumes: the ends are theirs, and the
+// point between them owes its decode.
+directTracePath.layLine([[0, 0], [0.5, 0.5], [1, 1]]);
 directTracePath.setEndpointVolumeIds(["pc1:0", "pc1:9"]);
 assert(
   directTracePath.getSelectedVolumeIds().join(",") === "pc1:0,pc1:9",
   "direct compact ids are the two endpoints"
 );
-const directTraceVolumes = new VolumeState();
-directTraceVolumes.seedCompactCatalog(
-  directTracePath.getSelectedVolumeIds(),
-  [],
-  [],
-  { pathN: 3, nAnchors: 2, nInterp: 1 }
-);
-assert(directTraceVolumes.slotCount() === 3, "direct densify yields pathN slots");
+const directTraceVolumes = followedState(directTracePath.points());
+assert(directTraceVolumes.slotCount() === 3, "a slot for each point of the direct line");
 assert(
-  String(directTraceVolumes.ids()[0]) === "pc1:0" && String(directTraceVolumes.ids()[2]) === "pc1:9",
-  "seedCompactCatalog places endpoint ids on densified direct path"
-);
-assert(
-  directTraceVolumes.ids()[1] == null,
-  "direct interior slot has null id (needs decode)"
+  directTraceVolumes.ids().join(",") === "pc1:0,,pc1:9",
+  "the ends are the catalog volumes, the point between them has no id"
 );
 directTraceVolumes.setDecoded(0, { decoded: true, catalog_id: "pc1:0" });
 directTraceVolumes.setDecoded(2, { decoded: true, catalog_id: "pc1:9" });
@@ -555,93 +546,43 @@ assert(
   directTraceVolumes.missingDecodeIndices().join(",") === "1",
   "catalog endpoints do not inflate Decode debt on a 3-point direct path"
 );
-// Freely dragged endpoints keep stale until Decode; seed must not wipe that.
-directTraceVolumes.markStale(0);
-directTraceVolumes.seedCompactCatalog(
-  ["pc1:0", "pc1:9"],
-  [{ decoded: true, catalog_id: "pc1:0" }, { decoded: true, catalog_id: "pc1:9" }],
-  [{ image_b64: "old-end-0" }, { image_b64: "old-end-2" }],
-  { pathN: 3, nAnchors: 2, nInterp: 1 }
-);
-assert(directTraceVolumes.isStale(0), "seedCompactCatalog preserves stale endpoint");
-assert(
-  !directTraceVolumes.images()[0],
-  "seedCompactCatalog does not reseed media onto a stale endpoint"
-);
-assert(
-  String(directTraceVolumes.ids()[2]) === "pc1:9",
-  "seedCompactCatalog still refreshes non-stale endpoint"
-);
-assert(
-  !!directTraceVolumes.images()[2],
-  "seedCompactCatalog reseeds media onto a fresh endpoint"
-);
-// Decode with volume_b64 must not clear stale / allow catalog image reseed.
+// A volume decoded for a moved end leaves it owed to ChimeraX until its frame lands.
 directTraceVolumes.markStale(2);
 directTraceVolumes.setRendered(2, null);
 directTraceVolumes.setDecoded(2, { volume_b64: "vtk-end-2", catalog_id: "pc1:9" });
 assert(directTraceVolumes.isStale(2), "setDecoded keeps stale until ChimeraX");
-directTraceVolumes.seedCompactCatalog(
-  ["pc1:0", "pc1:9"],
-  [{ decoded: true, catalog_id: "pc1:0" }, { volume_b64: "vtk-end-2", catalog_id: "pc1:9" }],
-  [{ image_b64: "old-end-0" }, { image_b64: "stale-catalog-end" }],
-  { pathN: 3, nAnchors: 2, nInterp: 1 }
-);
-assert(directTraceVolumes.isStale(2), "seed skips stale decoded-without-image endpoint");
-assert(
-  !directTraceVolumes.images()[2],
-  "seed does not reseed catalog PNG onto decoded-without-image endpoint"
-);
 directTraceVolumes.setRendered(2, "fresh-cx-end");
 assert(!directTraceVolumes.isStale(2), "setRendered clears stale after ChimeraX");
 assert(
   directTraceVolumes.images()[2] === "fresh-cx-end",
   "ChimeraX frame lands on previously stale endpoint"
 );
-// alignToPath must not drop stale on catalog-id endpoints (pc1:*).
-directTraceVolumes.markStale(0);
-directTraceVolumes.setRendered(0, null);
-directTraceVolumes.seedCompactCatalog(
-  ["pc1:0", "pc1:9"],
-  [{ decoded: true, catalog_id: "pc1:0" }, { decoded: true, catalog_id: "pc1:9" }],
-  [{ image_b64: "resurrect-0" }, { image_b64: "resurrect-2" }],
-  { pathN: 3, nAnchors: 2, nInterp: 1 }
-);
-assert(directTraceVolumes.isStale(0), "seed/align preserves stale on catalog-id endpoint");
-assert(
-  !directTraceVolumes.images()[0],
-  "seed does not resurrect catalog PNG onto stale catalog-id endpoint"
-);
 
-// DirectTraceUiState: controls alignment + reverse invalidation maps.
+// An end moved off its catalog volume keeps its mark wherever the path puts it.
+const endPoints = (xs) => xs.map((x, i) => ({
+  id: i === 0 ? "pc1:0" : (i === xs.length - 1 ? "pc1:9" : null),
+  xy: [x, 0]
+}));
+const movedEnd = followedState(
+  endPoints([0, 1, 2, 3]),
+  [{ volume_b64: "E0" }, { volume_b64: "I1" }, { volume_b64: "I2" }, { volume_b64: "W9" }],
+  ["f0", "f1", "f2", "g9"]
+);
+movedEnd.markDetached(3);
+movedEnd.markStale(3);
+movedEnd.lay(endPoints([0, 0.6, 1.2, 1.8, 2.4, 3]));
+assert(movedEnd.detachedIndices().join() === "5", "more points: the moved end keeps its mark");
+movedEnd.lay(movedEnd.points().reverse());
+assert(movedEnd.detachedIndices().join() === "0", "reversed: the mark goes with the end");
+movedEnd.clearStaleAt(0);
+assert(movedEnd.isDetached(0), "the volume owed landing keeps the end off its catalog volume");
+movedEnd.clearDetached();
+assert(!movedEnd.detachedIndices().length, "a new path: no point is off its sample");
+
+// DirectTraceUiState: controls alignment.
 const DirectUi = DirectTraceUiState;
 assert(DirectUi, "CryoDirectTraceUiState is exported");
 const ui = new DirectUi();
-ui.markStale(1);
-ui.markDetached(2);
-ui.markDragInvalidated(1);
-ui.reverseInvalidationMaps(4);
-assert(ui.isStale(2), "stale index 1 reverses to 2 on pathN=4");
-assert(ui.isDetached(1), "detached index 2 reverses to 1 on pathN=4");
-assert(ui.isDragInvalidated(2), "drag-invalidated index 1 reverses to 2");
-const uiClear = new DirectUi();
-uiClear.markStale(1);
-uiClear.markDetached(2);
-uiClear.markDragInvalidated(1);
-uiClear.clearInvalidationAtIndices([1]);
-assert(uiClear.isDetached(2), "clearInvalidationAtIndices preserves detached endpoint labels");
-assert(!uiClear.isStale(1), "clearInvalidationAtIndices clears stale");
-assert(!uiClear.isDragInvalidated(1), "clearInvalidationAtIndices clears drag-invalidated");
-const uiRemap = new DirectUi();
-uiRemap.markDetached(0);
-uiRemap.markDetached(3);
-uiRemap.markStale(3);
-uiRemap.remapFlagsBySlotMap({ "0": 0, "1": 4, "2": 7, "3": 11 });
-assert(uiRemap.isDetached(0) && uiRemap.isDetached(11),
-  "densify rematch map moves detached endpoints to new indices");
-assert(!uiRemap.isDetached(3), "orphan detached at old end index is dropped");
-assert(uiRemap.isStale(11) && !uiRemap.isStale(3),
-  "densify rematch map moves stale with media");
 let controlN = 3;
 const aligned = ui.alignControlsToLivePath({
   editableTrajXY: [[0, 0], [0.3, 0.3], [0.6, 0.6], [1, 1]],
@@ -668,76 +609,33 @@ assert(
 assert(ui.pathDisplayLengthMismatch(5, 3), "detects path vs slider length mismatch");
 assert(!ui.pathDisplayLengthMismatch(4, 4), "matching lengths are not a mismatch");
 
-// Nearest snap: stamp must not rebind decode XY; off-path indices drive tick inactivity.
-const nearestSnap = new VolumeState();
+// Nearest snap: a point the server snaps away from its place has no volume there, and
+// one that drifts by less than the server's rounding of places keeps its own.
 const freePath = [[0, 0], [0.5, 0.25], [1, 1]];
-nearestSnap.replaceSlots(
-  ["pc1:0", null, "pc1:9"],
+const snapPoints = (xy) => ["pc1:0", null, "pc1:9"].map((id, i) => ({ id: id, xy: xy[i] }));
+const nearestSnap = followedState(
+  snapPoints(freePath),
   [
     { volume_b64: "E0", decoded: true },
     { volume_b64: "FREE", decoded: true },
     { volume_b64: "E1", decoded: true }
   ],
-  ["p0", "p1", "p2"],
-  freePath
+  ["p0", "p1", "p2"]
 );
+nearestSnap.lay(snapPoints([[0, 0], [0.5004, 0.2504], [1, 1]]));
 assert(
-  nearestSnap.decodedXyAt(1)[0] === 0.5 && nearestSnap.decodedXyAt(1)[1] === 0.25,
-  "decodedXyAt reads vol.traj_xy for free interior"
+  nearestSnap.missingDecodeIndices().length === 0,
+  "sub-rounding drift on both axes keeps every volume"
 );
-const snappedPath = [[0, 0], [0.7, 0.7], [1, 1]];
-nearestSnap.stampPathXy(snappedPath);
+nearestSnap.lay(snapPoints([[0, 0], [0.7, 0.7], [1, 1]]));
 assert(
-  nearestSnap.decodedXyAt(1)[0] === 0.5 && nearestSnap.decodedXyAt(1)[1] === 0.25,
-  "stampPathXy keeps decode traj_xy when live path snaps away"
+  nearestSnap.missingDecodeIndices().join(",") === "1",
+  "only the snapped-away interior owes a decode"
 );
+nearestSnap.lay(snapPoints(freePath));
 assert(
-  nearestSnap.slotXyAt(1)[0] === 0.7 && nearestSnap.slotXyAt(1)[1] === 0.7,
-  "stampPathXy still updates live slot XY"
-);
-assert(
-  nearestSnap.indicesOffDecodedPath(snappedPath).join(",") === "1",
-  "only the snapped-away interior is off the decoded path"
-);
-assert(
-  nearestSnap.indicesOffDecodedPath(freePath).length === 0,
-  "original free path still matches all decoded geometries"
-);
-// Already-on-particle: full-precision particle XY vs rounded decode must not
-// deactivate the tick (matches server direct-mode rounding half-ulp, per-axis).
-assert(
-  nearestSnap.indicesOffDecodedPath([
-    [0, 0],
-    [0.5004, 0.2504],
-    [1, 1]
-  ]).length === 0,
-  "sub-rounding drift on both axes does not mark off-path"
-);
-// Nearest snap: invalidate by movement, not decode-vs-particle XY mismatch.
-assert(
-  nearestSnap.indicesMovedBetweenPaths(freePath, freePath).length === 0,
-  "unmoved path keeps all decoded ticks"
-);
-assert(
-  nearestSnap.indicesMovedBetweenPaths(freePath, [
-    [0, 0],
-    [0.5003, 0.2503],
-    [1, 1]
-  ]).length === 0,
-  "already-on-particle rounding drift is not treated as movement"
-);
-assert(
-  nearestSnap.indicesMovedBetweenPaths(freePath, snappedPath).join(",") === "1",
-  "only the sample that snapped away is marked moved"
-);
-nearestSnap.setDecoded(1, null);
-nearestSnap.setRendered(1, null);
-nearestSnap.markStale(1);
-assert(!nearestSnap.isDecoded(1) && nearestSnap.isStale(1),
-  "cleared off-path slot is not decoded (inactive tick)");
-assert(
-  nearestSnap.indicesOffDecodedPath(snappedPath).length === 0,
-  "no media left off-path after invalidate"
+  nearestSnap.isDecoded(1) && nearestSnap.volumes()[1].volume_b64 === "FREE",
+  "back at its place, the interior shows its volume again"
 );
 
 // Choose-waypoints: endpoint displacement vs default PC1 vol 1 / vol 10 pair.
@@ -790,7 +688,7 @@ assert(
 
 // Direct-trace particle-set selection: rebuildFromSelection places one point
 // per catalog volume at marker XY (choose-waypoints parity) — never densify.
-const directPcStore = {
+const directPcStore = pathStore({
   trajectoryMode: "direct",
   startXY: [0, 0],
   endXY: [1, 1],
@@ -808,10 +706,8 @@ const directPcStore = {
   anchorIndicesActive: null,
   anchorTrajXY: null,
   trajPlotRows: null,
-  manualInterpTrajectoryCount: 4,
-  lastLatentTrajectoryPointCount: 4,
   currentPath: null
-};
+});
 const directPcPath = new DirectTraceCtor(directPcStore, {});
 assert(directPcPath.isDirectTraceMode(), "particle-set direct path stays direct");
 const directPcRebuild = directPcPath.rebuildFromSelection({ force: true });
@@ -827,7 +723,173 @@ assert(
   "direct-trace particle-set points use catalog marker XY"
 );
 assert(!directPcStore.editableTrajXY, "particle-set rebuild clears editable polyline");
-assert(directPcStore.manualInterpTrajectoryCount === 0,
-  "particle-set rebuild clears densify count");
+assert(directPcPath.sampleCount() === 10 && !directPcPath.hasInteriorSamples,
+  "particle-set rebuild leaves no densified samples");
+
+// The path is one list of points: a waypoint is the first point at its particle after
+// the one before, the lists the page reads are drawn from the points, and an edit moves
+// a point's particle, place and colour together.
+const listStore = Path.newState();
+const listPath = Path.ensureCurrentPath(listStore, {});
+const placesOf = path => (path.getPathXY() || []).map(pt => pt[0]).join(",");
+listPath.lay({
+  waypoints: [5, 9],
+  rows: [5, 7, 7, 9],
+  xy: [[0, 0], [1, 0], [2, 0], [3, 0]],
+  colors: ["red", null, null, "blue"]
+});
+assert(
+  listStore.anchorIndicesActive.join(",") === "5,9"
+    && listStore.trajPlotRows.join(",") === "5,7,7,9"
+    && placesOf(listPath) === "0,1,2,3" && !listStore.editableTrajXY,
+  "a path through two waypoints and two samples reads as its waypoints, rows and places"
+);
+let viewWritten = null;
+try {
+  listStore.trajPlotRows = [1, 2];
+} catch (err) {
+  viewWritten = err;
+}
+assert(viewWritten && listStore.trajPlotRows.length === 4,
+  "the lists the page reads of a path cannot be written over its points");
+listPath.setWaypoints([9, 5]);
+assert(
+  listPath.points().map(p => p.row + "@" + p.xy[0] + ":" + p.color).join(" ")
+    === "9@3:blue 5@0:red"
+    && !listStore.trajPlotRows,
+  "waypoints in a new order keep their places and colours; the samples between them go"
+);
+listPath.lay({ waypoints: [5, 8, 9], rows: [5, 7, 8, 9] });
+listPath.removePointsAt([2]);
+assert(
+  listStore.anchorIndicesActive.join(",") === "5,9"
+    && listStore.trajPlotRows.join(",") === "5,7,9",
+  "a waypoint taken off the path is off its waypoints too"
+);
+listPath.lay({ waypoints: [5, 9], rows: [5, 7, 8] });
+assert(
+  listPath.pointRows().join(",") === "5,9" && listPath.points().every(p => p.waypoint),
+  "rows that miss a waypoint give the waypoints alone, to be filled in again"
+);
+listPath.lay({ waypoints: [5, 9], rows: [5, 7, 9], xy: [[0, 0], [1, 0], [3, 0]] });
+listPath.forgetPlaces(true);
+assert(listPath.pointRows().join(",") === "5,7,9" && !listPath.getPathXY(),
+  "a path of particles keeps its points when the axes change, but not their places");
+listPath.lay({ waypoints: [5, 9], rows: [5, 7, 9], xy: [[0, 0], [1, 0], [3, 0]] });
+listPath.forgetPlaces(false);
+assert(listPath.pointRows().join(",") === "5,9" && !listPath.getPathXY(),
+  "else only its waypoints stay when the axes change");
+listPath.lay({ line: true, rows: [3, 4, 6], xy: [[0, 0], [1, 1], [2, 2]] });
+listPath.layLine([[0, 0], [1, 2], [2, 2]]);
+listPath.movePoint(2, [4, 4]);
+assert(
+  listPath.pointRows().join(",") === "3,4,6" && placesOf(listPath) === "0,1,4"
+    && listStore.editableTrajXY && !listStore.anchorIndicesActive
+    && listPath.getEnd().join(",") === "4,4",
+  "a snapped line laid again keeps its particles, and ends where its last point is dragged"
+);
+
+// Each point carries the id of its volume: a waypoint at a particle the path had a point
+// at keeps that volume, a particle new to the path takes the page's id for it, the
+// points of a snapped line are their particles, and a drawn line's ends are its catalog
+// volumes, with the points between them known by their places.
+const idsOf = path => path.pointIds().map(String).join(" ");
+const idStore = Path.newState();
+const idPath = Path.ensureCurrentPath(idStore, {
+  slotIdForRow: row => (row === 9 ? "kmeans20:3" : "custom:" + row)
+});
+idPath.lay({ waypoints: [5, 7, 9], ids: ["pc1:0", null, null] });
+assert(idsOf(idPath) === "pc1:0 custom:7 kmeans20:3",
+  "a waypoint path's points are its catalog volume and the particles as the page names them");
+idPath.setWaypoints([9, 5, 7]);
+idPath.lay({ waypoints: [9, 5, 7], rows: [9, 6, 5, 7] });
+assert(idsOf(idPath) === "kmeans20:3 custom:6 pc1:0 custom:7",
+  "waypoints in a new order keep their volumes, and a reply's samples are their particles");
+idPath.lay({
+  waypoints: [5, 5, 7], ids: ["pc1:0", "custom:5", null], xy: [[0, 0], [1, 1], [2, 2]]
+});
+idPath.setWaypoints([7, 5, 5]);
+assert(idsOf(idPath) === "custom:7 pc1:0 custom:5",
+  "two volumes at one particle stay apart, in their order, when the path is reordered");
+idPath.setWaypoints([5, 7, 5], ["custom:5", "custom:7", "pc1:0"]);
+assert(
+  idsOf(idPath) === "custom:5 custom:7 pc1:0"
+    && placesOf(idPath) === "1,2,0"
+    && idPath.idsForRows([5, 5]).join(" ") === "custom:5 pc1:0",
+  "an order that names its waypoints' volumes puts each, with its place, where it says"
+);
+idPath.lay({ waypoints: [5, 7], ids: ["pc1:0", null] });
+idPath.lay({ waypoints: [5, 9], ids: idPath.particleIds([5, 9]) });
+assert(idsOf(idPath) === "custom:5 kmeans20:3",
+  "particles typed in place of the path are themselves, also at a PC sample's particle");
+const lineIdStore = Path.newState();
+lineIdStore.trajectoryMode = "direct";
+const lineIdPath = Path.ensureCurrentPath(lineIdStore, {});
+lineIdPath.setEndpointVolumeIds(["pc1:0", "pc1:9"]);
+lineIdPath.lay({ line: true, xy: [[0, 0], [1, 1], [2, 2]] });
+lineIdPath.setEndpointVolumeIds(["pc2:0", "pc2:9"]);
+assert(idsOf(lineIdPath) === "pc2:0 null pc2:9",
+  "a drawn line's ends are its catalog volumes, which it takes as they come");
+lineIdStore.trajectoryMode = "nearest";
+lineIdPath.lay({ line: true, rows: [3, 4, 6], xy: [[0, 0], [1, 1], [2, 2]] });
+assert(idsOf(lineIdPath) === "custom:3 custom:4 custom:6",
+  "the points of a line snapped to particles are those particles, its ends too");
+
+// A line snapped to particles keeps where each point was drawn, to be laid again from
+// there ("Points") as a line not snapped is: a reply snaps the places sent, or, sent
+// none, the line between the ends; a point dragged is drawn where it is dropped.
+const snapStore = Path.newState();
+snapStore.trajectoryMode = "nearest";
+const snapPath = Path.ensureCurrentPath(snapStore, {});
+snapPath.setEndpoints([0, 0], [4, 0]);
+snapPath.applyCoordsPayload({ traj_rows: [1, 2, 3], traj_xy: [[0, 1], [2.5, 1], [4, -1]] });
+assert(
+  JSON.stringify(snapPath.drawnXY()) === "[[0,0],[2,0],[4,0]]"
+    && JSON.stringify(snapPath.getPathXY()) === "[[0,1],[2.5,1],[4,-1]]",
+  "a line the reply laid between the ends and snapped was drawn between them"
+);
+snapPath.layLine([[0, 0], [1, 0], [3, 0], [4, 0]]);
+snapPath.applyCoordsPayload({
+  traj_rows: [1, 5, 6, 3], traj_xy: [[0, 1], [1, 2], [3, 2], [4, -1]]
+});
+snapPath.movePoint(1, [1, 3]);
+snapPath.applyCoordsPayload({
+  traj_rows: [1, 7, 6, 3], traj_xy: [[0, 1], [1, 4], [3, 2], [4, -1]]
+});
+assert(
+  JSON.stringify(snapPath.drawnXY()) === "[[0,0],[1,3],[3,0],[4,0]]"
+    && snapPath.pointRows().join(",") === "1,7,6,3",
+  "snapped again, a line keeps where its points were drawn, a dragged one where dropped"
+);
+
+// The waypoint selection keeps which volumes and Other particles are chosen; their order
+// is the path's: a Reverse, a visit order or Original order turns or reorders the
+// points alone. Those chosen with no point of their own follow, as they were chosen.
+const choiceStore = Path.newState();
+const choicePath = Path.ensureCurrentPath(choiceStore, {
+  slotIdForRow: row => "custom:" + row
+});
+choiceStore.manualSelectedVolIds = ["pc1:0", "pc1:1", "kmeans20:2", "pc1:2"];
+choiceStore.manualActiveCustomPlotRows = [7, 8, 3];
+choicePath.lay({ waypoints: [5, 7, 6, 3, 4], ids: ["pc1:0", null, "pc1:1", null, "pc1:2"] });
+const chosenOf = store => store.manualSelectedVolIds.join(" ")
+  + " | " + store.manualActiveCustomPlotRows.join(" ");
+assert(chosenOf(choiceStore) === "pc1:0 pc1:1 pc1:2 kmeans20:2 | 7 3 8",
+  "the chosen are in the path's order, those with no point of their own after");
+choicePath.reverse();
+assert(chosenOf(choiceStore) === "pc1:2 pc1:1 pc1:0 kmeans20:2 | 3 7 8",
+  "a Reverse turns the selection with its points");
+choicePath.setWaypoints([6, 3, 5, 7, 4]);
+assert(chosenOf(choiceStore) === "pc1:1 pc1:0 pc1:2 kmeans20:2 | 3 7 8",
+  "a visit order reorders it with them");
+let frozenChoice = false;
+try {
+  choiceStore.manualSelectedVolIds.push("pc1:3");
+} catch (e) {
+  frozenChoice = e.name === "TypeError";
+}
+choiceStore.manualSelectedVolIds = choiceStore.manualSelectedVolIds.concat(["pc1:3"]);
+assert(frozenChoice && chosenOf(choiceStore) === "pc1:1 pc1:0 pc1:2 kmeans20:2 pc1:3 | 3 7 8",
+  "a volume is chosen by naming the chosen anew, never in place");
 
 console.log("session_path_sync: ok");

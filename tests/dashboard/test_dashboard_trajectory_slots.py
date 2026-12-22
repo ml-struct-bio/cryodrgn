@@ -42,31 +42,82 @@ TRAJECTORY_JS_MODULES = (
     "trajectory_direct_trace_ui.js",
 )
 
-# ``cryoRunState(spec)`` builds a path's slots, applies ``spec.ops`` (each the name of a
-# method of the volume state and its arguments) and returns what the tables compare.
+# ``cryoRunState(spec)`` lays a path, gives its slots what they hold, applies
+# ``spec.ops`` (each the name of a method of the volume state and its arguments) and
+# returns what the tables compare. The slots are the points of the path: those of
+# ``spec.follow``, or a point for each of ``spec.ids`` (at the places ``spec.xy``)
+# holding ``spec.vols`` and ``spec.imgs``. ``["lay", points]`` lays other points,
+# ``["reverse"]`` turns them, and ``["list", ...]`` and ``["load", ...]`` lay the points
+# of a list of the page's and give the list to the volume state (``listed``,
+# ``loaded``); ``spec.particles`` names the particle a point of the direct tab's line
+# decodes at each place ("x,y").
 _VOLUME_STATE_JS = """
+// The points of a path: each a point ({id, row, xy, waypoint}) or the id of one at xy.
+function cryoPoints(points, xy) {
+  return (points || []).map(function (p, i) {
+    if (p && typeof p === "object") return p;
+    var at = (xy || [])[i] || null;
+    return { id: p == null ? null : p, row: null, xy: at, waypoint: false };
+  });
+}
+
+// A session whose path has ``points`` (cryoPoints), the slots of its volume state, and
+// lays others (``session.lay``). ``opts.store`` is the path's state (a new one unless
+// given), ``opts.volumes`` the volume state, ``opts.particleAt`` the particle that a
+// point of the direct tab's line decodes at a place, ``opts.hooks`` the page's hooks.
+function cryoPathSession(points, xy, opts) {
+  opts = opts || {};
+  var store = opts.store || window.CryoTrajectoryPath.newState();
+  var session = new window.CryoTrajectorySession({
+    store: store,
+    volumes: opts.volumes,
+    hooks: Object.assign({
+      drawnLineParticleRule: function () { return opts.particleAt || null; }
+    }, opts.hooks || {})
+  });
+  session.lay = function (next, at) { store.points = cryoPoints(next, at); };
+  session.points = function () { return (store.points || []).slice(); };
+  if (points) session.lay(points, xy);
+  return session;
+}
+
 function cryoRunState(spec) {
-  var st = new window.CryoTrajectoryVolumeState();
-  if (spec.seed) st.seedCompactCatalog.apply(st, spec.seed);
-  else st.replaceSlots(spec.ids, spec.vols, spec.imgs, spec.xy || []);
+  var session = cryoPathSession(spec.follow || spec.ids || [], spec.xy, {
+    particleAt: spec.particles
+      ? function (xy) { return spec.particles[xy.join(",")]; }
+      : null
+  });
+  var st = session.volumes();
+  var ids = function () { return session.points().map(function (p) { return p.id; }); };
+  if (!spec.follow) st.replaceSlots(ids(), spec.vols, spec.imgs);
   (spec.stale || []).forEach(function (i) { st.markStale(i); });
+  (spec.detached || []).forEach(function (i) { st.markDetached(i); });
   (spec.ops || []).forEach(function (op) {
     if (op[0] === "applyOwnPayloadAsRender") st.applyRenderResult(st.toPayload());
-    else if (typeof st[op[0]] !== "function") throw new Error("no operation " + op[0]);
-    else st[op[0]].apply(st, op.slice(1));
+    else if (op[0] === "lay") session.lay(op[1]);
+    else if (op[0] === "reverse") session.lay(session.points().reverse());
+    else if (op[0] === "list") {
+      session.lay(op[1], op[4]);
+      st.replaceSlots(ids(), op[2], op[3]);
+    } else if (op[0] === "load") {
+      session.lay(op[1].ids, op[2]);
+      st.loadSnapshot(op[1]);
+    } else if (typeof st[op[0]] === "function") st[op[0]].apply(st, op.slice(1));
+    else throw new Error("no operation " + op[0]);
   });
   var slots = [];
   for (var i = 0; i < st.slotCount(); i++) slots.push(i);
   var each = function (fn) { return slots.map(fn); };
-  var session = new window.CryoTrajectorySession({ volumes: st });
   return {
     ids: each(function (i) { return st.slotIdAt(i); }),
     labels: each(function (i) { return st.tickLabelAt(i); }),
     vols: st.volumes().map(function (v) { return (v && v.volume_b64) || null; }),
     imgs: st.images(),
+    outdated: each(function (i) { return st.pictureOutdated(st.slotIdAt(i)); }),
     path_t: st.volumes().map(function (v) {
       return v && v.path_t != null ? Number(Number(v.path_t).toFixed(3)) : null;
     }),
+    detached: st.detachedIndices(),
     decode_debt: st.decodeDebtIndices(),
     render_debt: st.inactiveTickIndices("chimerax"),
     inactive_vtk: st.inactiveTickIndices("vtk"),
@@ -137,9 +188,96 @@ def then(spec: dict, *ops) -> dict:
     return {**spec, "ops": [*spec.get("ops", []), *ops]}
 
 
+def listed(ids: str, vols: str = "", imgs: str = "", xy=None) -> list:
+    """The path laid with a point for each of ``ids`` (at the places ``xy``), and the
+    page giving the volume state its list of them, as ``path`` writes one."""
+    spec = path(ids, vols, imgs)
+    return ["list", spec["ids"], spec["vols"], spec["imgs"], xy]
+
+
+def loaded(ids: str, vols: str = "", imgs: str = "", xy=None) -> list:
+    """The same list as a snapshot, as the page's payload commits give it."""
+    spec = path(ids, vols, imgs)
+    return [
+        "load",
+        {"ids": spec["ids"], "volumes": spec["vols"], "images": spec["imgs"]},
+        xy,
+    ]
+
+
+def noted(ids: str, vols: str = "", imgs: str = "") -> list:
+    """The volumes and frames of ``ids`` noted wherever the path has their points, as
+    the page notes those of the catalogue."""
+    spec = path(ids, vols, imgs)
+    return ["noteVolumes", spec["ids"], spec["vols"], spec["imgs"]]
+
+
+def point(x: float, id=None, row=None, waypoint: bool = False) -> dict:
+    """A point of a path on the x axis: its volume's id, its particle, whether it is a
+    waypoint."""
+    return {"id": id, "row": row, "xy": [x, 0.0], "waypoint": waypoint}
+
+
+def decoded(*names) -> list:
+    """Volumes decoded for the first slots, a name per slot ("-": none)."""
+    return [
+        ["setDecoded", i, {"volume_b64": name}]
+        for i, name in enumerate(names)
+        if name != "-"
+    ]
+
+
 def evenly(n: int, span: float = 3.0) -> list:
     """``n`` evenly spaced samples along the x axis, as the resampler emits them."""
     return [[(i * span) / (n - 1), 0.0] for i in range(n)]
+
+
+def line(n: int, span: float = 3.0) -> list:
+    """The direct tab's line between two catalog volumes: ``n`` points evenly spaced
+    along the x axis, its ends at the volumes."""
+    return [
+        point(x, "pc1:0" if i == 0 else "pc1:9" if i == n - 1 else None)
+        for i, (x, _) in enumerate(evenly(n, span))
+    ]
+
+
+def catalog_path(ids: list) -> list:
+    """The catalog volumes ``ids`` as waypoints along the x axis, a point between each
+    two."""
+    return [
+        point(i, None if i % 2 else ids[i // 2], waypoint=not i % 2)
+        for i in range(2 * len(ids) - 1)
+    ]
+
+
+# A path between two waypoints at particles 1 and 2, laid along the latent line between
+# them, and the direct tab's line between two catalog volumes, whose points decode the
+# particles nearest them (``LINE_PARTICLES``).
+TWO_WAYPOINTS = [
+    point(0, "custom:1", 1, True),
+    point(1),
+    point(2),
+    point(3, "custom:2", 2, True),
+]
+LINE = line(4)
+LINE_PARTICLES = {"1,0": 5, "1.2,0": 5, "1.6,0": 6, "2,0": 7}
+# The line on its way to other axes: its points have no places, and stand at the
+# particles they decode.
+LINE_ON_ITS_WAY = [
+    {**p, "row": row, "xy": None} for p, row in zip(LINE, [None, 5, 7, None])
+]
+# The volume of a particle that a decode into the cache "now" brings, a file of it, and
+# the one an earlier decode gave the particle.
+NOW = {"volume_b64": "NOW", "file_key": "now#0"}
+EARLIER = {"volume_b64": "OLD", "file_key": "earlier#2"}
+
+
+def decode_reply(by_slot: dict) -> list:
+    """The reply of a decode into the cache "now": the volumes it brings by slot."""
+    return [
+        "applyDecodeResult",
+        {"cacheId": "now", "keyed": True, "volumesByIndex": by_slot},
+    ]
 
 
 def frames(imgs: str, slots=None) -> list:
@@ -151,7 +289,6 @@ def frames(imgs: str, slots=None) -> list:
     ]
 
 
-ENDS = {"compactIds": ["pc1:0", "pc1:9"]}
 # Four points between two catalog volumes, all decoded and shown.
 FOUR = path("pc1:0 - - pc1:9", "E0 I1 I2 E1", "p0 p1 p2 p3", xy=evenly(4))
 # The ten slots of the path the page opens on, only its two ends decoded and shown.
@@ -161,35 +298,60 @@ TEN = path(
     "f0 - - - - - - - - f9",
     xy=evenly(10, 9.0),
 )
-TO_FOUR = ["alignToPath", None, {"pathN": 4, "nAnchors": 2, "nInterp": 2, **ENDS}]
-# The same change with the four points as the page draws them.
-TO_FOUR_DRAWN = [
-    "alignToPath",
-    None,
-    {
-        **TO_FOUR[2],
-        "pathXY": evenly(4, 9.0),
-        "pathSamples": [
-            {"xy": xy, "membership": {0: "pc1:0", 3: "pc1:9"}.get(i)}
-            for i, xy in enumerate(evenly(4, 9.0))
-        ],
-    },
-]
+# The same line given four points.
+TO_FOUR = ["lay", line(4, 9.0)]
 # A path whose second point was dragged away from where its volume was rendered.
 DRAGGED = path("pc1:0 - - pc1:3", "V - - V", "f0 f1 f2 f3", stale=[1])
+# Four particles decoded and shown, "b" since moved by hand: its slot still holds the
+# volume and the frame of where it was.
+MOVED = path("a b c d", "A B C D", "fa fb fc fd", stale=[1])
+IN_ORDER = listed("a b c d", "A B C D", "fa fb fc fd")
+# The same on a line whose points between its ends have no ids.
+MOVED_ON_LINE = path(
+    "pc1:0 - - pc1:3", "V0 V1 V2 V3", "f0 f1 f2 f3", xy=evenly(4), stale=[1]
+)
+# The end of a line dragged off its catalog volume, decoded and drawn where it is now.
+MOVED_END = path(
+    "pc1:0 - - pc1:9", "V0 V1 V2 W9", "f0 f1 f2 g9", xy=evenly(4), detached=[3]
+)
+# A point between the ends of the same line dragged.
+MOVED_BETWEEN = path(
+    "pc1:0 - - pc1:9", "V0 W1 V2 V9", "f0 g1 f2 f9", xy=evenly(4), detached=[1]
+)
 # A fully shown path that still carries the slot list of an earlier partial decode.
 LEFTOVER = then(
     path("pc1:0 - - pc1:9", "V0 * * V9", "f0 f1 f2 f9", xy=evenly(4)),
-    ["setSubsetSlotIndices", [1, 2]],
+    ["attachDecodeCache", "earlier", [1, 2]],
 )
-# Ten catalog frames and a point between each two: nineteen slots.
+# Ten catalog volumes and a point between each two: nineteen slots, and the frames of
+# the ten noted.
 TEN_IDS = [f"pc1:{i}" for i in range(10)]
-NINETEEN = {"pathN": 19, "nAnchors": 10, "nInterp": 1}
+NINETEEN = catalog_path(TEN_IDS)
+CATALOG_FRAMES = noted(" ".join(TEN_IDS), "", "0 1 2 3 4 5 6 7 8 9")
 BETWEEN = list(range(1, 19, 2))
 
 
-def resampled(xy: list) -> dict:
-    return then(FOUR, ["realignToPathXy", xy, ENDS])
+def resampled(n: int, span: float = 3.0) -> dict:
+    """The line of ``FOUR`` given ``n`` points over ``span``."""
+    return then(FOUR, ["lay", line(n, span)])
+
+
+# A decode asked for the four points of a path, and its reply: the volumes by the slots
+# they were asked for.
+ASKED = then(path("a b c d"), ["markDecodeRequest", "first", [0, 1, 2, 3]])
+# The same for two waypoints, "e" and "f", and two points between them.
+E_TO_F = [
+    point(0, "e", waypoint=True),
+    point(1),
+    point(2),
+    point(3, "f", waypoint=True),
+]
+BETWEEN_ENDS = then({"follow": E_TO_F}, ["markDecodeRequest", "first", [0, 1, 2, 3]])
+REPLY = [
+    "placeDecoded",
+    "first",
+    {str(i): {"volume_b64": name} for i, name in enumerate("ABCD")},
+]
 
 
 @pytest.mark.jsunit
@@ -205,6 +367,7 @@ class TestVolumeSlotBookkeeping:
     def _load(self, dashboard_js):
         self.js = dashboard_js.load(
             "trajectory_volume_state.js",
+            "trajectory_path.js",
             "trajectory_volume_pipeline.js",
             "trajectory_session.js",
         ).define(_VOLUME_STATE_JS)
@@ -289,17 +452,18 @@ class TestVolumeSlotBookkeeping:
         got = self.js.evaluate(
             """
             () => {
-              var st = new window.CryoTrajectoryVolumeState();
+              var store = window.CryoTrajectoryPath.newState();
+              var vtk = cryoPathSession(["a", "b", "c", "d"], null, {
+                store: store,
+                hooks: { volumeBackend: function () { return "vtk"; } }
+              });
+              var st = vtk.volumes();
               st.replaceSlots(
                 ["a", "b", "c", "d"],
                 [{volume_b64: "V"}, {decoded: true}, null, {volume_b64: "V"}],
                 ["f", null, null, null]
               );
-              var vtk = new window.CryoTrajectorySession({
-                volumes: st,
-                hooks: { volumeBackend: function () { return "vtk"; } }
-              });
-              var chimera = new window.CryoTrajectorySession({ volumes: st });
+              var chimera = cryoPathSession(null, null, { store: store, volumes: st });
               return {
                 vtkRender: vtk.renderDebtCount(),
                 vtkDecode: vtk.decodeDebtIndices(),
@@ -381,17 +545,209 @@ class TestVolumeSlotBookkeeping:
     @pytest.mark.parametrize(
         "spec, expected",
         [
+            pytest.param(MOVED, {"ids": "a b c d", "owed": [1]}, id="as it was"),
+            pytest.param(
+                then(MOVED, listed("b a c d", "B A C D", "fb fa fc fd")),
+                {"ids": "b a c d", "owed": [0]},
+                id="the list in another order",
+            ),
+            pytest.param(
+                then(MOVED, loaded("b a c d", "B A C D", "fb fa fc fd")),
+                {"ids": "b a c d", "owed": [0]},
+                id="the same as a snapshot",
+            ),
+            pytest.param(
+                then(MOVED, listed("a c d", "A C D", "fa fc fd"), IN_ORDER),
+                {"ids": "a b c d", "owed": [1]},
+                id="taken off and put back",
+            ),
+            pytest.param(
+                then(MOVED, ["reverse"]),
+                {"ids": "d c b a", "owed": [2]},
+                id="reversed",
+            ),
+            pytest.param(
+                then(MOVED, ["reverse"], IN_ORDER),
+                {"ids": "a b c d", "owed": [1]},
+                id="reversed, then listed as before",
+            ),
+            pytest.param(
+                then(MOVED, ["lay", ["d", "b", "a", "c"]]),
+                {"ids": "d b a c", "owed": [1]},
+                id="put in another order by id",
+            ),
             pytest.param(
                 then(
-                    path("a b c", "A - C", "fa - fc"), ["alignToIds", ["c", "a", "d"]]
+                    MOVED,
+                    ["setRendered", 1, "fresh"],
+                    ["reverse"],
+                    listed("a b c d", "A B C D", "fa fresh fc fd"),
                 ),
+                {"ids": "a b c d", "owed": []},
+                id="drawn where it is now, then reversed and listed as before",
+            ),
+            pytest.param(
+                then(
+                    MOVED, ["clearStale"], listed("b a c d", "B A C D", "fb fa fc fd")
+                ),
+                {"ids": "b a c d", "owed": []},
+                id="the tab it was moved on left",
+            ),
+            pytest.param(
+                {
+                    "follow": catalog_path(["k0", "k1", "k2"]),
+                    "ops": [
+                        noted("k0 k1 k2", "K0 K1 K2", "f0 f1 f2"),
+                        ["markStale", 0],
+                        ["reverse"],
+                    ],
+                },
+                {"ids": "k2 - k1 - k0", "owed": [1, 3, 4]},
+                id="points between catalog volumes, the first moved, reversed",
+            ),
+            pytest.param(
+                then(
+                    MOVED_ON_LINE,
+                    listed(
+                        "pc1:0 - - pc1:3", "V0 V1 V2 V3", "f0 f1 f2 f3", xy=evenly(4)
+                    ),
+                ),
+                {"ids": "pc1:0 - - pc1:3", "owed": [1]},
+                id="a point without an id, the same points listed again",
+            ),
+            pytest.param(
+                then(
+                    MOVED_ON_LINE,
+                    listed("pc1:0 - pc1:3", "V0 V2 V3", "f0 f2 f3", xy=evenly(3)),
+                ),
+                {"ids": "pc1:0 - pc1:3", "owed": []},
+                id="a point without an id, once the list changed the points",
+            ),
+        ],
+    )
+    def test_a_moved_point_owes_its_volume_wherever_the_path_takes_it(
+        self, spec, expected
+    ):
+        """A point moved by hand owes its volume and its frame until new ones land on
+        it, whatever the path does in between: reordered, reversed, taken off and put
+        back, listed again by the page. The mark goes with the point's id; a point
+        without one is known by its place, as long as the list keeps the points it
+        had. (A new list of slots dropped the mark, and the point read as decoded and
+        shown with the volume and the frame of where it had been; catalog volumes
+        reversed marked the one that came to its place as well.)
+        """
+        owed = expected.pop("owed")
+        self.check(spec, {**expected, "decode_debt": owed, "render_debt": owed})
+
+    @pytest.mark.parametrize(
+        "spec, expected",
+        [
+            pytest.param(MOVED_END, {"detached": [3]}, id="as it was"),
+            pytest.param(
+                then(MOVED_END, ["reverse"]), {"detached": [0]}, id="reversed"
+            ),
+            pytest.param(
+                then(MOVED_END, ["reverse"], ["reverse"]),
+                {"detached": [3]},
+                id="reversed twice",
+            ),
+            pytest.param(
+                then(MOVED_END, ["lay", line(6)]),
+                {"ids": "pc1:0 - - - - pc1:9", "detached": [5]},
+                id="more points on the line",
+            ),
+            pytest.param(
+                then(MOVED_END, ["lay", line(3)]),
+                {"ids": "pc1:0 - pc1:9", "detached": [2]},
+                id="fewer points on the line",
+            ),
+            pytest.param(
+                then(MOVED_END, listed("pc1:0 - - - pc1:9", "V0 V1 - V2 W9")),
+                {"detached": [4]},
+                id="a point added before it",
+            ),
+            pytest.param(
+                then(MOVED_END, loaded("pc1:0 - - - pc1:9", "V0 V1 - V2 W9")),
+                {"detached": [4]},
+                id="the same as a snapshot",
+            ),
+            pytest.param(
+                then(MOVED_END, listed("pc1:0 - pc1:9", "V0 V2 W9")),
+                {"detached": [2]},
+                id="a point before it taken off",
+            ),
+            pytest.param(
+                then(MOVED_END, ["lay", ["pc1:9", "pc1:0"]]),
+                {"ids": "pc1:9 pc1:0", "detached": [0]},
+                id="put in another order by id",
+            ),
+            pytest.param(
+                then(
+                    MOVED_END,
+                    listed("pc1:0 - -", "V0 V1 V2"),
+                    listed("pc1:0 - - pc1:9", "V0 V1 V2 W9"),
+                ),
+                {"detached": [3]},
+                id="taken off and put back",
+            ),
+            pytest.param(
+                then(
+                    MOVED_END,
+                    ["markStale", 3],
+                    ["setDecoded", 3, {"volume_b64": "X9"}],
+                    ["setRendered", 3, "h9"],
+                ),
+                {"render_debt": [], "detached": [3]},
+                id="moved again, decoded and drawn there",
+            ),
+            pytest.param(
+                then(MOVED_END, ["clearDetached"], ["reverse"]),
+                {"detached": []},
+                id="a new path",
+            ),
+            pytest.param(
+                then(
+                    MOVED_BETWEEN,
+                    listed("pc1:0 - - pc1:9", "V0 W1 V2 V9", xy=evenly(4)),
+                ),
+                {"detached": [1]},
+                id="a point without an id, the same points listed again",
+            ),
+            pytest.param(
+                then(
+                    MOVED_BETWEEN,
+                    listed("pc1:0 - - - pc1:9", "V0 W1 - V2 V9", xy=evenly(5)),
+                ),
+                {"detached": []},
+                id="a point without an id, once the list changed the points",
+            ),
+        ],
+    )
+    def test_a_point_moved_off_its_sample_stays_so_wherever_the_path_takes_it(
+        self, spec, expected
+    ):
+        """A point moved off the sample its id names, as an end of the direct tab's
+        line dragged off its PC1 volume, stays known as moved whatever the path does
+        after: reversed, given more or fewer points, listed again with points added or
+        taken off before it, decoded and drawn where it is now. Its tick then reads as
+        a volume of the path, and no volume or frame of the sample stands for its own.
+        The mark goes with the point's id; a point without one is known by its place,
+        as long as the list keeps the points it had.
+        """
+        self.check(spec, expected)
+
+    @pytest.mark.parametrize(
+        "spec, expected",
+        [
+            pytest.param(
+                then(path("a b c", "A - C", "fa - fc"), ["lay", ["c", "a", "d"]]),
                 {"ids": "c a d", "vols": "C A -", "imgs": "fc fa -"},
                 id="a new order of ids",
             ),
             pytest.param(
                 then(
                     path("a b c", "A - C", "fa - fc"),
-                    ["alignToIds", ["c", "a", "d"]],
+                    ["lay", ["c", "a", "d"]],
                     ["reverse"],
                 ),
                 {"ids": "d a c", "vols": "- A C", "imgs": "- fa fc"},
@@ -416,20 +772,15 @@ class TestVolumeSlotBookkeeping:
                 then(
                     path("pc1:0 - - pc1:9", "V0 - - V9", "f0 - - f9"),
                     ["forgetIdsExcept", ["pc1:0", "pc1:9"]],
-                    ["alignToIds", ["pc1:0", "pc1:1", "pc1:2", "pc1:9"]],
+                    ["lay", ["pc1:0", "pc1:1", "pc1:2", "pc1:9"]],
                 ),
                 {"vols": "V0 - - V9", "imgs": "f0 - - f9", "decode_debt": [1, 2]},
                 id="ids the path had dropped come back empty",
             ),
             pytest.param(
                 {
-                    "seed": [
-                        ["k0", "k1", "k2"],
-                        [{"volume_b64": b} for b in ("K0", "K1", "K2")],
-                        ["f0", "f1", None],
-                        {"pathN": 5, "nAnchors": 3, "nInterp": 1},
-                    ],
-                    "ops": [["reverseCompactCatalog", {}]],
+                    "follow": catalog_path(["k0", "k1", "k2"]),
+                    "ops": [noted("k0 k1 k2", "K0 K1 K2", "f0 f1 -"), ["reverse"]],
                 },
                 {"ids": "k2 - k1 - k0", "vols": "K2 - K1 - K0", "imgs": "- - f1 - f0"},
                 id="catalog volumes with points between them, reversed",
@@ -443,6 +794,273 @@ class TestVolumeSlotBookkeeping:
         decoded or rendered for it: the button's counts are the same before and after.
         An id the path has let go of must not bring its old frame back later."""
         self.check(spec, expected)
+
+    @pytest.mark.parametrize(
+        "spec, expected",
+        [
+            pytest.param(
+                {
+                    "follow": TWO_WAYPOINTS,
+                    "ops": [
+                        *decoded("A", "I1", "I2", "B"),
+                        ["lay", TWO_WAYPOINTS[::-1]],
+                    ],
+                },
+                {
+                    "ids": "custom:2 - - custom:1",
+                    "vols": "B I2 I1 A",
+                    "decode_debt": [],
+                },
+                id="a path between waypoints reversed",
+            ),
+            pytest.param(
+                {
+                    "follow": [TWO_WAYPOINTS[0], point(1.5), TWO_WAYPOINTS[3]],
+                    "ops": [
+                        *decoded("A", "M", "B"),
+                        [
+                            "lay",
+                            [
+                                TWO_WAYPOINTS[0],
+                                point(0.75),
+                                point(1.5),
+                                point(2.25),
+                                TWO_WAYPOINTS[3],
+                            ],
+                        ],
+                    ],
+                },
+                {"vols": "A - M - B", "decode_debt": [1, 3]},
+                id="given more points: the one halfway is the one halfway before",
+            ),
+            pytest.param(
+                {
+                    "follow": LINE,
+                    "particles": LINE_PARTICLES,
+                    "ops": [
+                        *decoded("-", "V5", "V7"),
+                        ["lay", [LINE[0], point(1.2), *LINE[2:]]],
+                    ],
+                },
+                {"vols": "- V5 V7 -", "decode_debt": [0, 3]},
+                id="a point of the line moved within the particle it decodes",
+            ),
+            pytest.param(
+                {
+                    "follow": LINE,
+                    "particles": LINE_PARTICLES,
+                    "ops": [
+                        *decoded("-", "V5", "V7"),
+                        ["lay", [LINE[0], point(1.6), *LINE[2:]]],
+                    ],
+                },
+                {"vols": "- - V7 -", "decode_debt": [0, 1, 3]},
+                id="moved onto another particle",
+            ),
+            pytest.param(
+                {
+                    "follow": LINE,
+                    "particles": LINE_PARTICLES,
+                    "ops": [
+                        *decoded("-", "V5", "V7"),
+                        ["lay", [LINE[0], point(1.6), *LINE[2:]]],
+                        ["lay", LINE],
+                    ],
+                },
+                {"vols": "- V5 V7 -", "decode_debt": [0, 3]},
+                id="and back onto its own",
+            ),
+            pytest.param(
+                {
+                    "follow": [LINE[0], point(1), point(1.2), LINE[3]],
+                    "particles": LINE_PARTICLES,
+                    "ops": decoded("-", "V5"),
+                },
+                {"vols": "- V5 V5 -", "decode_debt": [0, 3]},
+                id="two points of the line that decode one particle",
+            ),
+            pytest.param(
+                {
+                    "follow": LINE,
+                    "particles": LINE_PARTICLES,
+                    "ops": [
+                        *decoded("-", "V5", "V7"),
+                        ["lay", [LINE[0], LINE[2], LINE[3]]],
+                        ["lay", LINE],
+                    ],
+                },
+                {"vols": "- V5 V7 -", "decode_debt": [0, 3]},
+                id="a point taken off the line and put back",
+            ),
+            pytest.param(
+                {
+                    "follow": LINE,
+                    "particles": LINE_PARTICLES,
+                    "ops": [
+                        ["markDecodeRequest", "job", [1, 2]],
+                        ["lay", LINE[::-1]],
+                        [
+                            "placeDecoded",
+                            "job",
+                            {"1": {"volume_b64": "V5"}, "2": {"volume_b64": "V7"}},
+                        ],
+                    ],
+                },
+                {"ids": "pc1:9 - - pc1:0", "vols": "- V7 V5 -", "decode_debt": [0, 3]},
+                id="the line reversed while its decode was on its way",
+            ),
+            pytest.param(
+                {
+                    "follow": LINE,
+                    "particles": LINE_PARTICLES,
+                    "ops": [*decoded("-", "V5", "V7"), ["lay", LINE_ON_ITS_WAY]],
+                },
+                {"vols": "- V5 V7 -", "decode_debt": [0, 3]},
+                id="the line on its way to other axes",
+            ),
+            pytest.param(
+                {
+                    "follow": [LINE[0], point(1), point(1.2), LINE[3]],
+                    "particles": LINE_PARTICLES,
+                    "ops": [decode_reply({"1": EARLIER, "2": NOW})],
+                },
+                {"vols": "- NOW NOW -", "decode_debt": [0, 3]},
+                id="two points of one particle, the second given the latest volume",
+            ),
+            pytest.param(
+                {
+                    "follow": [LINE[0], point(1), point(1.2), LINE[3]],
+                    "particles": LINE_PARTICLES,
+                    "ops": [decode_reply({"1": NOW, "2": EARLIER})],
+                },
+                {"vols": "- NOW NOW -", "decode_debt": [0, 3]},
+                id="the first given it",
+            ),
+            pytest.param(
+                {
+                    "follow": [point(0, "a"), point(1, "b")],
+                    "ops": [
+                        *decoded("A", "B"),
+                        ["setRendered", 0, "fa"],
+                        ["setRendered", 1, "fb"],
+                        [
+                            "loadSnapshot",
+                            {
+                                "ids": ["a", "b"],
+                                "volumes": [{"volume_b64": "A"}],
+                                "images": ["fa"],
+                            },
+                        ],
+                    ],
+                },
+                {"vols": "A B", "imgs": "fa fb", "render_debt": []},
+                id="a list of the page's with fewer volumes than points",
+            ),
+            pytest.param(
+                {
+                    "follow": [point(0, "a"), point(1, "b")],
+                    "ops": [
+                        *decoded("A", "B"),
+                        ["setRendered", 0, "fa"],
+                        ["setRendered", 1, "fb"],
+                        ["lay", [point(1, "b")]],
+                        [
+                            "loadSnapshot",
+                            {
+                                "ids": ["b", "a"],
+                                "volumes": [{"volume_b64": "B"}, None],
+                                "images": ["fb", None],
+                            },
+                        ],
+                        ["lay", [point(0, "a"), point(1, "b")]],
+                    ],
+                },
+                {"vols": "A B", "imgs": "fa fb", "render_debt": []},
+                id="a point taken off a moment, the page listing it empty meanwhile",
+            ),
+        ],
+    )
+    def test_each_point_of_a_path_shows_the_volume_it_decodes(self, spec, expected):
+        """The slider's slots are the path's points, each known by the volume it
+        decodes: a point between two waypoints by those waypoints and how far between
+        them it is, a point of the direct tab's line by the particle nearest it. Each
+        shows its own volume, or owes it, whatever the path did with its points. Points
+        that decode one volume show the one the latest decode brought, whichever of
+        them it was given to, and a list of the page's says nothing of the volumes it
+        leaves out or lists empty while the path has no point of them. (The slots were
+        a list of their own, matched to the points after each change of the path by id,
+        particle, place and nearest point: a volume decoded at one place went to the
+        new point nearest it, which decodes another.)
+        """
+        self.check(spec, expected)
+
+    @pytest.mark.parametrize(
+        "ops, outdated, imgs, render_debt",
+        [
+            pytest.param(
+                [], [False, False, False], "fa fb fc", [], id="every volume on the path"
+            ),
+            pytest.param(
+                [
+                    ["lay", ["a", "c"]],
+                    ["outdatePicturesOffPath"],
+                    ["lay", ["a", "b", "c"]],
+                ],
+                [False, True, False],
+                "fa - fc",
+                [1],
+                id="one off the path while the pictures were drawn again",
+            ),
+            pytest.param(
+                [
+                    ["lay", ["a", "c"]],
+                    ["outdatePicturesOffPath"],
+                    ["lay", ["a", "b", "c"]],
+                    ["setRendered", 1, "fb"],
+                ],
+                [False, False, False],
+                "fa fb fc",
+                [],
+                id="and then drawn again as it was",
+            ),
+            pytest.param(
+                [
+                    ["lay", ["a", "c"]],
+                    ["outdatePicturesOffPath"],
+                    ["lay", ["a", "b", "c"]],
+                    ["setRendered", 1, "again"],
+                ],
+                [False, False, False],
+                "fa again fc",
+                [],
+                id="and then drawn again itself",
+            ),
+            pytest.param(
+                [
+                    ["lay", ["a", "c"]],
+                    ["lay", ["a", "b", "c"]],
+                    ["outdatePicturesOffPath"],
+                ],
+                [False, False, False],
+                "fa fb fc",
+                [],
+                id="back on the path before they were drawn again",
+            ),
+        ],
+    )
+    def test_a_picture_kept_off_the_path_is_owed_again_once_the_others_are_drawn_anew(
+        self, ops, outdated, imgs, render_debt
+    ):
+        """A volume taken off the path keeps its picture for when it comes back. A turn
+        of the view, or a change of level or colours, meanwhile draws the path's
+        pictures only: the one kept is of the view before, so it is dropped, and back
+        on the path the volume shows none and owes its render until a picture is drawn
+        for it again, even one with the bytes of the old (a level that changes no
+        pixel).
+        """
+        spec = then(path("a b c", "A B C", "fa fb fc"), *ops)
+        expected = {"outdated": outdated, "imgs": imgs, "render_debt": render_debt}
+        self.check(spec, {"ids": "a b c", "vols": "A B C", **expected})
 
     @pytest.mark.parametrize(
         "spec, imgs",
@@ -460,7 +1078,7 @@ class TestVolumeSlotBookkeeping:
             pytest.param(
                 then(
                     mixture("v v v v"),
-                    ["setSubsetSlotIndices", [1, 3]],
+                    ["attachDecodeCache", "earlier", [1, 3]],
                     frames("A B C D"),
                 ),
                 "A B C D",
@@ -486,13 +1104,56 @@ class TestVolumeSlotBookkeeping:
                 "L0 L1 L2 L3",
                 id="a late list for the longer path the user left is cut",
             ),
+            pytest.param(
+                then(
+                    path("a b c", "A B C"),
+                    ["lay", ["a", "x", "b", "c"]],
+                    ["applyPictures", [{"id": v, "image": f"F{v}"} for v in "abc"]],
+                ),
+                "Fa - Fb Fc",
+                id="frames named by volume, after a point was added between them",
+            ),
+            pytest.param(
+                then(
+                    path("a b c", "A B C"),
+                    ["lay", ["a", "c"]],
+                    ["applyPictures", [{"id": v, "image": f"F{v}"} for v in "abc"]],
+                ),
+                "Fa Fc",
+                id="and after one was taken off",
+            ),
+            pytest.param(
+                then(
+                    {
+                        "ids": ["a", None, None, "d"],
+                        "vols": [
+                            {"volume_b64": "A"},
+                            {"volume_b64": "I1", "file_key": "k#1"},
+                            {"volume_b64": "I2", "file_key": "k#2"},
+                            {"volume_b64": "D"},
+                        ],
+                        "imgs": [None] * 4,
+                        "xy": evenly(4),
+                    },
+                    ["reverse"],
+                    [
+                        "applyPictures",
+                        [{"file": f"k#{k}", "image": f"P{k}"} for k in (1, 2)],
+                    ],
+                ),
+                "- P2 P1 -",
+                id="frames of volumes without an id, by their files, after a reverse",
+            ),
         ],
     )
     def test_rendered_frames_land_on_the_slots_they_were_rendered_for(self, spec, imgs):
         """ChimeraX frames arrive as a full-path list or as a short list with the slots
-        it is for. Taking one for the other lost frames already shown, or put one
-        frame on two neighbouring slider positions; a late reply for a path the user
-        had shortened made the slider grow back."""
+        it is for, or, once the path has changed since they were asked for, named by
+        the volume each is of. Taking one for the other lost frames already shown, or
+        put one frame on two neighbouring slider positions; a late reply for a path the
+        user had shortened made the slider grow back, and one put back by place after
+        a point was added left every frame after the point one position off.
+        """
         self.check(spec, {"imgs": imgs})
 
     @pytest.mark.parametrize(
@@ -518,18 +1179,36 @@ class TestVolumeSlotBookkeeping:
                 id="a partial decode leaves its slot list for the next request",
             ),
             pytest.param(
-                {"seed": [TEN_IDS, [], words("0 1 2 3 4 5 6 7 8 9"), NINETEEN]},
+                then(
+                    path("a c d", "* * *", "fa fc fd"),
+                    ["attachDecodeCache", "whole", [0, -1, 1, 2]],
+                ),
+                {"payload_slots": [0, -1, 1, 2]},
+                id="a decoded volume taken off the path keeps its entry, with no slot",
+            ),
+            pytest.param(
+                then(
+                    path("a c d", "* * *", "fa fc fd"),
+                    ["attachDecodeCache", "whole", [0, -1, 1, 2]],
+                    ["reverse"],
+                ),
+                {"ids": "d c a", "payload_slots": [2, -1, 1, 0]},
+                id="and the entries after it follow their volumes through a reverse",
+            ),
+            pytest.param(
+                {"follow": NINETEEN, "ops": [CATALOG_FRAMES]},
                 {
                     "ids": " - ".join(TEN_IDS),
                     "imgs": "0 - 1 - 2 - 3 - 4 - 5 - 6 - 7 - 8 - 9",
                     "decode_debt": BETWEEN,
                 },
-                id="catalog frames are spread over a path with points between them",
+                id="catalog frames go to their points, with points between them",
             ),
             pytest.param(
                 {
-                    "seed": [TEN_IDS, [], words("0 1 2 3 4 5 6 7 8 9"), NINETEEN],
+                    "follow": NINETEEN,
                     "ops": [
+                        CATALOG_FRAMES,
                         [
                             "applyDecodeResult",
                             {
@@ -553,12 +1232,14 @@ class TestVolumeSlotBookkeeping:
             ),
             pytest.param(
                 {
-                    "seed": [
-                        TEN_IDS,
-                        [{"volume_b64": f"V{i}"} for i in range(10)],
-                        words("0 1 2 3 4 5 6 7 8 9"),
-                        {"pathN": 10, "nAnchors": 2, "nInterp": 8},
-                    ]
+                    "follow": line(10, 9.0),
+                    "ops": [
+                        noted(
+                            " ".join(TEN_IDS),
+                            " ".join(f"V{i}" for i in range(10)),
+                            "0 1 2 3 4 5 6 7 8 9",
+                        )
+                    ],
                 },
                 {
                     "ids": "pc1:0 - - - - - - - - pc1:9",
@@ -584,7 +1265,7 @@ class TestVolumeSlotBookkeeping:
                 id="each volume remembers where along the path it was decoded",
             ),
             pytest.param(
-                resampled([[float(i), 0.0] for i in range(10)]),
+                resampled(10, 9.0),
                 {
                     "ids": "pc1:0 - - - - - - - - pc1:9",
                     "vols": "E0 I1 I2 - - - - - - E1",
@@ -594,7 +1275,7 @@ class TestVolumeSlotBookkeeping:
                 id="four points to ten: the old points are the first of the new",
             ),
             pytest.param(
-                resampled(evenly(10)),
+                resampled(10),
                 {
                     "ids": "pc1:0 - - - - - - - - pc1:9",
                     "vols": "E0 - - I1 - - I2 - - E1",
@@ -604,44 +1285,25 @@ class TestVolumeSlotBookkeeping:
                 id="four points to ten, evenly spaced: every third is an old one",
             ),
             pytest.param(
-                resampled(evenly(6)),
+                resampled(6),
                 {
                     "ids": "pc1:0 - - - - pc1:9",
-                    "vols": "E0 - I1 I2 - E1",
-                    "imgs": "p0 - p1 p2 - p3",
-                    "decode_debt": [1, 4],
+                    "vols": "E0 - - - - E1",
+                    "imgs": "p0 - - - - p3",
+                    "decode_debt": [1, 2, 3, 4],
                 },
-                id="four points to six: old interiors move to the nearest new point",
+                id="four points to six: the points between, at new places, owe theirs",
             ),
             pytest.param(
-                resampled(evenly(12)),
+                resampled(12),
                 {
                     "ids": "pc1:0 - - - - - - - - - - pc1:9",
                     "labels": "pc1:0 - - - - - - - - - - pc1:9",
-                    "imgs": "p0 - - - p1 - - p2 - - - p3",
-                    "decode_debt": [1, 2, 3, 5, 6, 8, 9, 10],
-                    "render_debt": [1, 2, 3, 5, 6, 8, 9, 10],
+                    "imgs": "p0 - - - - - - - - - - p3",
+                    "decode_debt": list(range(1, 11)),
+                    "render_debt": list(range(1, 11)),
                 },
-                id="four points to twelve: all frames stay, only the ends are catalog",
-            ),
-            pytest.param(
-                then(
-                    FOUR,
-                    [
-                        "rematchToPath",
-                        [
-                            {"xy": xy, "membership": {0: "pc1:0", 11: "pc1:9"}.get(i)}
-                            for i, xy in enumerate(evenly(12))
-                        ],
-                        {"ids": words("pc1:0 - - - - - - - - - - pc1:9"), **ENDS},
-                    ],
-                ),
-                {
-                    "ids": "pc1:0 - - - - - - - - - - pc1:9",
-                    "vols": "E0 - - - I1 - - I2 - - - E1",
-                    "decode_debt": [1, 2, 3, 5, 6, 8, 9, 10],
-                },
-                id="the same for a path that names only its ends",
+                id="four points to twelve: only the ends keep their frames",
             ),
             pytest.param(
                 then(
@@ -652,12 +1314,12 @@ class TestVolumeSlotBookkeeping:
                 id="ten points to four: the ends keep their volumes",
             ),
             pytest.param(
-                then(TEN, TO_FOUR_DRAWN),
+                then(TEN, TO_FOUR),
                 {"imgs": "f0 - - f9", "render_debt": [1, 2]},
-                id="ten points to four on the plot: the ends keep their frames",
+                id="ten points to four: the ends keep their frames",
             ),
             pytest.param(
-                then(TEN, TO_FOUR_DRAWN, frames("a b", [1, 2])),
+                then(TEN, TO_FOUR, frames("a b", [1, 2])),
                 {"imgs": "f0 a b f9", "labels": "pc1:0 - - pc1:9", "render_debt": []},
                 id="and frames for the two new interiors make every tick active",
             ),
@@ -671,52 +1333,159 @@ class TestVolumeSlotBookkeeping:
     def test_a_resampled_path_keeps_the_volumes_whose_positions_it_still_has(
         self, spec, expected
     ):
-        """Changing the number of points renumbers every slot between the ends. Volumes
-        follow their position in latent space: matching by slot number or by distance
-        along the path put volumes on points they were not decoded for, and reading
-        the layout off a stale catalog made the count of volumes to decode change
-        between two looks at it."""
+        """Changing the number of points renumbers every slot between the ends. A
+        volume stays with the place in latent space it was decoded at: a new point at
+        an old place shows it, and a point at a new place owes its own. (Matching by
+        slot number or by distance along the path put volumes on points they were not
+        decoded for, the volumes left over went to the new point nearest each, which
+        decodes another place, and reading the layout off a stale catalog made the
+        count of volumes to decode change between two looks at it.)
+        """
         self.check(spec, expected)
 
     @pytest.mark.parametrize(
-        "call, result",
+        "spec, expected",
         [
-            ("anchorSlotIndices(10, 1, 19)", [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]),
-            ("anchorSlotIndices(2, 8, 10)", [0, 9]),
-            ("anchorSlotIndices(3, 0, 3)", [0, 1, 2]),
-            ("anchorSlotIndices(4, 2, 5)", [0, 3]),
-            ("anchorSlotIndices(1, 4, 9)", []),
-            ("permuteArray(['x', 'y'], [1, 0, 2])", ["y", "x", None]),
-        ],
-        ids=[
-            "ten anchors, a point between each",
-            "two ends of ten points",
-            "anchors only",
-            "anchors beyond the path are left out",
-            "one anchor is no path",
-            "a reorder pads what it has no entry for",
+            pytest.param(
+                then(ASKED, REPLY),
+                {"ids": "a b c d", "vols": "A B C D", "decode_debt": []},
+                id="nothing changed",
+            ),
+            pytest.param(
+                then(ASKED, ["reverse"], REPLY),
+                {"ids": "d c b a", "vols": "D C B A", "decode_debt": []},
+                id="reversed",
+            ),
+            pytest.param(
+                then(ASKED, ["lay", ["a", "c", "d"]], REPLY),
+                {"ids": "a c d", "vols": "A C D", "decode_debt": []},
+                id="a point taken off",
+            ),
+            pytest.param(
+                then(
+                    ASKED,
+                    ["lay", ["a", "c", "d"]],
+                    ["lay", ["a", "b", "c", "d"]],
+                    REPLY,
+                ),
+                {"ids": "a b c d", "vols": "A B C D", "decode_debt": []},
+                id="taken off and put back",
+            ),
+            pytest.param(
+                then(
+                    ASKED,
+                    ["lay", ["a", "c", "d"]],
+                    REPLY,
+                    ["lay", ["a", "b", "c", "d"]],
+                ),
+                {"ids": "a b c d", "vols": "A B C D", "decode_debt": []},
+                id="taken off, and put back after the reply",
+            ),
+            pytest.param(
+                then(ASKED, ["lay", ["a", "b", "x", "c", "d"]], REPLY),
+                {"ids": "a b x c d", "vols": "A B - C D", "decode_debt": [2]},
+                id="a point put on",
+            ),
+            pytest.param(
+                then(ASKED, ["setDecoded", 1, None], REPLY),
+                {"ids": "a b c d", "vols": "A - C D", "decode_debt": [1]},
+                id="a point dragged",
+            ),
+            pytest.param(
+                then(ASKED, ["markStale", 2], REPLY),
+                {"ids": "a b c d", "vols": "A B - D", "decode_debt": [2]},
+                id="a point gone stale",
+            ),
+            pytest.param(
+                then(ASKED, ["markDecodeRequest", "later", [1]], REPLY),
+                {"vols": "- - - -", "decode_debt": [0, 1, 2, 3]},
+                id="another decode asked for",
+            ),
+            pytest.param(
+                then(ASKED, ["dropDecodeMarks", "first"], REPLY),
+                {"vols": "- - - -", "decode_debt": [0, 1, 2, 3]},
+                id="the decode failed",
+            ),
+            pytest.param(
+                then(BETWEEN_ENDS, ["reverse"], REPLY),
+                {"ids": "f - - e", "vols": "D C B A", "decode_debt": []},
+                id="points with no id, reversed",
+            ),
+            pytest.param(
+                then(BETWEEN_ENDS, ["list", E_TO_F], REPLY),
+                {"ids": "e - - f", "vols": "A B C D", "decode_debt": []},
+                id="points with no id, the same slots again",
+            ),
+            pytest.param(
+                then(
+                    BETWEEN_ENDS,
+                    ["lay", [*E_TO_F[:3], point(3, "g", waypoint=True)]],
+                    REPLY,
+                ),
+                {"ids": "e - - g", "vols": "A - - -", "decode_debt": [1, 2, 3]},
+                id="points with no id, between ends that changed",
+            ),
+            pytest.param(
+                then(
+                    BETWEEN_ENDS,
+                    [
+                        "lay",
+                        [E_TO_F[0], *(point(k / 2) for k in range(1, 6)), E_TO_F[3]],
+                    ],
+                    REPLY,
+                ),
+                {
+                    "ids": "e - - - - - f",
+                    "vols": "A - B - C - D",
+                    "decode_debt": [1, 3, 5],
+                },
+                id="points with no id, the path resampled",
+            ),
         ],
     )
-    def test_where_the_anchors_of_a_path_sit_among_its_slots(self, call, result):
-        utils = "window.CryoTrajectoryVolumeStateUtils."
-        assert self.js.evaluate(f"() => {utils}{call}") == result
+    def test_a_decode_lands_on_the_points_it_was_asked_for(self, spec, expected):
+        """A decode is asked for every point, and the path changes before its reply:
+        each volume goes to the point it was decoded for, wherever the change put it,
+        and one taken off gets it when it comes back. A point put on meanwhile owes its
+        volume, and so does one dragged or gone stale. A point with no id between two
+        waypoints is known by them and by how far between them it is: it keeps its
+        decode through a reverse and a resample, and loses it when an end changes. (The
+        reply filled the slots by the numbers they had when it was asked for: the path
+        could not change until it came.)
+        """
+        self.check(spec, expected)
 
 
-# What a path mutation is applied to: the path's particle rows, the slots of its volumes
+# What a path mutation is applied to: a path of points at the particle rows
+# ``spec.rows`` (with the ids ``spec.ids``), a volume state whose slots are its points,
 # and the page's hooks (each records its argument and returns the value given here).
 _MUTATION_JS = """
 function cryoRunMutation(spec) {
   var called = [];
-  var rows = (spec.rows || [1, 2, 3]).slice();
+  var ids = spec.ids || [];
+  var points = (spec.rows || [1, 2, 3]).map(function (row, i) {
+    return { id: ids[i] == null ? null : ids[i], row: row, xy: null, waypoint: true };
+  });
+  var rows = function () { return points.map(function (p) { return p.row; }); };
   var path = {
     kind: "waypoint",
-    sampleCount: function () { return rows.length; },
-    getAnchorRows: function () { return rows.slice(); },
-    reverse: function () { rows.reverse(); },
-    setAnchorsFromOrderedRows: function (r) { rows = r.slice(); },
-    clearGeometry: function () { rows = []; }
+    sampleCount: function () { return points.length; },
+    getAnchorRows: rows,
+    reverse: function () { points = points.slice().reverse(); },
+    setAnchorsFromOrderedRows: function (r) {
+      var was = points;
+      points = r.map(function (row) {
+        return was.find(function (p) { return p.row === row; })
+          || { id: null, row: row, xy: null, waypoint: true };
+      });
+    },
+    clearGeometry: function () { points = []; }
   };
   var volumes = new window.CryoTrajectoryVolumeState();
+  volumes.followPoints(function () {
+    var keys = window.CryoTrajectoryVolumeStateUtils.volumeKeys(points);
+    return { points: points, keys: keys };
+  });
   if (spec.ids) volumes.replaceSlots(spec.ids, spec.vols || [], []);
   var hooks = {};
   Object.keys(spec.hooks || {}).forEach(function (name) {
@@ -734,7 +1503,7 @@ function cryoRunMutation(spec) {
   var result = M[spec.mutation[0]].apply(M, spec.mutation.slice(1)).apply(session);
   return {
     result: result,
-    rows: rows,
+    rows: rows(),
     called: called,
     ids: volumes.ids(),
     vols: volumes.volumes().map(function (v) { return (v && v.volume_b64) || null; })
@@ -746,8 +1515,8 @@ ABC = path("a b c", "A - -")
 
 @pytest.mark.jsunit
 class TestTrajectoryPathMutations:
-    """``trajectory_path_mutations.js``: Reverse, a visit order, added points and Clear,
-    each changing the path and the slots of its volumes in one step."""
+    """``trajectory_path_mutations.js``: Reverse, a visit order, added points and Clear
+    change the path, and with it the slots of its volumes, which are its points."""
 
     @pytest.fixture(autouse=True)
     def _load(self, dashboard_js):
@@ -779,25 +1548,6 @@ class TestTrajectoryPathMutations:
                 id="reverse needs a path",
             ),
             pytest.param(
-                {
-                    **ABC,
-                    "mutation": ["reverse"],
-                    "hooks": {
-                        "shouldReverseCompactCatalog": True,
-                        "reverseCompactCatalogVolumes": True,
-                    },
-                },
-                {
-                    "rows": [3, 2, 1],
-                    "called": [
-                        ["shouldReverseCompactCatalog"],
-                        ["reverseCompactCatalogVolumes"],
-                    ],
-                    "ids": ["a", "b", "c"],
-                },
-                id="reverse leaves catalog slots to the page when it asks for them",
-            ),
-            pytest.param(
                 {**ABC, "mutation": ["visitOrder", "exact", [5]]},
                 {
                     "result": {
@@ -814,18 +1564,12 @@ class TestTrajectoryPathMutations:
             pytest.param(
                 {
                     "mutation": ["visitOrder", "exact", [3, 1, 2]],
-                    "hooks": {
-                        "reorderSelectionFromRows": None,
-                        "setVisitOrderMode": None,
-                    },
+                    "hooks": {"setVisitOrderMode": None},
                 },
                 {
                     "result": {"ok": True, "mutation": "visit-order", "order": "exact"},
                     "rows": [3, 1, 2],
-                    "called": [
-                        ["reorderSelectionFromRows", [3, 1, 2]],
-                        ["setVisitOrderMode", "exact"],
-                    ],
+                    "called": [["setVisitOrderMode", "exact"]],
                 },
                 id="a visit order sets the rows and tells the page",
             ),
@@ -850,27 +1594,6 @@ class TestTrajectoryPathMutations:
                 {"result": {"ok": True, "mutation": "clear"}, "rows": [], "ids": []},
                 id="clear empties path and slots",
             ),
-            pytest.param(
-                {**ABC, "mutation": ["alignVolumes", ["only"]]},
-                {
-                    "result": {
-                        "ok": True,
-                        "mutation": "align-volumes",
-                        "cleared": True,
-                    },
-                    "ids": [],
-                },
-                id="fewer than two ids clear the slots",
-            ),
-            pytest.param(
-                {**ABC, "mutation": ["alignVolumes", ["c", "b", "a"]]},
-                {
-                    "result": {"ok": True, "mutation": "align-volumes", "count": 3},
-                    "ids": ["c", "b", "a"],
-                    "vols": [None, None, "A"],
-                },
-                id="slots follow a new order of ids",
-            ),
         ],
     )
     def test_a_mutation_changes_path_and_slots_together(self, spec, expected):
@@ -890,7 +1613,10 @@ class TestTrajectorySessionAndPipeline:
         got = js.evaluate(
             """() => {
               const session = new window.CryoTrajectorySession();
-              session.volumes().replaceSlots(["pc1:1", "pc1:0", null, "custom:4"]);
+              session.path().lay({
+                waypoints: [1, 0, 7, 4],
+                ids: ["pc1:1", "pc1:0", null, "custom:4"]
+              });
               const slots = session.cachedVolumeSlots(
                 ["path:0", "pc1:0", "kmeans:4", "pc1:1", null], [1, 0, 3, 1, 2]
               );
@@ -907,37 +1633,60 @@ class TestTrajectorySessionAndPipeline:
             """() => {
               const session = new window.CryoTrajectorySession();
               const state = session.volumes();
-              state.replaceSlots(["pc1:1", "custom:4", "pc1:0"]);
+              session.path().lay({
+                waypoints: [1, 4, 0],
+                ids: ["pc1:1", "custom:4", "pc1:0"]
+              });
               const wrong = session.restoreParkedDecode("wrong", ["kmeans:1"], [0]);
               const right = session.restoreParkedDecode("kept", ["pc1:0", "pc1:1"], [2, 0]);
               return {
                 wrong, right, cache: state.cacheId(),
-                slots: state.subsetSlotIndices(), ready: state.snapshot().ready
+                slots: state.subsetSlotIndices(),
+                decoded: [0, 1, 2].map((slot) => state.isDecoded(slot)),
+                rendered: state.renderedCount()
               };
             }"""
         )
+        # Each slot the cache stands behind holds a decoded volume, owed a render.
         assert got == {
             "wrong": None,
             "right": [2, 0],
             "cache": "kept",
             "slots": [2, 0],
-            "ready": False,
+            "decoded": [True, False, True],
+            "rendered": 0,
         }
 
-    def test_catalogue_loads_keep_frames_only_for_the_same_ordered_set(
+    def test_a_catalogue_load_notes_each_volume_for_its_id_in_any_order(
         self, dashboard_js
     ):
+        """The catalogue's volumes are noted for their ids, in whatever order it lists
+        them: each, and the frame noted for it, stays with its point. (The slots were
+        laid from the catalogue's list, and a list in another order dropped every
+        frame.)
+        """
         js = dashboard_js.load(*TRAJECTORY_JS_MODULES)
         got = js.evaluate(
             """() => {
               const session = new window.CryoTrajectorySession();
+              session.path().lay({ waypoints: [0, 1], ids: ["pc1:0", "pc1:1"] });
               session.volumes().replaceSlots(["pc1:0", "pc1:1"], [], ["left", "right"]);
-              const same = session.acceptCatalogSlots(["pc1:0", "pc1:1"], []);
-              const next = session.acceptCatalogSlots(["pc1:1", "pc1:0"], []);
-              return {same: same.images, next: next.images};
+              const shown = (snap) => ({
+                images: snap.images,
+                volumes: snap.volumes.map((v) => (v && v.volume_b64) || null)
+              });
+              const loaded = session.acceptCatalogSlots(
+                ["pc1:1", "pc1:0"], [{ volume_b64: "V1" }, { volume_b64: "V0" }]
+              );
+              session.reverse();
+              const turned = session.volumes().snapshot();
+              return { loaded: shown(loaded), turned: shown(turned) };
             }"""
         )
-        assert got == {"same": ["left", "right"], "next": [None, None]}
+        assert got == {
+            "loaded": {"images": ["left", "right"], "volumes": ["V0", "V1"]},
+            "turned": {"images": ["right", "left"], "volumes": ["V1", "V0"]},
+        }
 
     def test_the_session_forwards_the_changes_of_its_volume_state(self, dashboard_js):
         js = dashboard_js.load(*TRAJECTORY_JS_MODULES)
@@ -945,6 +1694,7 @@ class TestTrajectorySessionAndPipeline:
             """() => {
               var st = new window.CryoTrajectoryVolumeState();
               var session = new window.CryoTrajectorySession({ volumes: st });
+              session.path().lay({ waypoints: [0, 1], ids: ["a", "b"] });
               var seen = [];
               session.on(function (type, detail) { seen.push([type, detail.reason]); });
               st.replaceSlots(["a", "b"], [], []);
@@ -983,84 +1733,6 @@ class TestTrajectorySessionAndPipeline:
             "busy": False,
             "logged": ["[cryodrgn] trajectory volume pipeline: onCancel hook failed"],
         }
-
-
-@pytest.mark.jsunit
-class TestDirectTraceFlags:
-    """``trajectory_direct_trace_ui.js``: which slider ticks of a direct trace are
-    stale, detached or dragged. Reversing the trace has to carry each flag to the
-    mirrored slot; one dropped or misplaced leaves the slider on the wrong volume."""
-
-    @pytest.fixture(autouse=True)
-    def _load(self, dashboard_js):
-        self.js = dashboard_js.load("trajectory_direct_trace_ui.js")
-
-    @pytest.mark.parametrize(
-        "n, mirrored", [(0, []), (1, [0]), (2, [1, 0]), (5, [4, 3, 2, 1, 0]), (-3, [])]
-    )
-    def test_reversing_maps_each_slot_to_its_mirror(self, n, mirrored):
-        got = self.js.evaluate(
-            "(n) => window.CryoDirectTraceUiState.reversePermutation(n)", n
-        )
-        assert got == mirrored
-
-    @pytest.mark.parametrize(
-        "flagged, n, times, after",
-        [
-            ({"0": True, "3": True}, 4, 1, {"0": True, "3": True}),
-            ({"1": True}, 5, 1, {"3": True}),
-            ({"0": False, "2": True, "9": True, "-1": True}, 4, 1, {"1": True}),
-            ({"0": True}, 0, 1, {}),
-            ({"0": True}, 1, 1, {}),
-            ({"2": True}, 6, 2, {"2": True}),
-        ],
-        ids=[
-            "the two ends swap",
-            "an interior flag moves to its mirror",
-            "unset and out-of-range flags are dropped",
-            "no slots, no flags",
-            "one slot has no order to keep flags for",
-            "reversed twice, a flag is back where it was",
-        ],
-    )
-    def test_flags_move_with_their_slots_when_a_trace_is_reversed(
-        self, flagged, n, times, after
-    ):
-        got = self.js.evaluate(
-            """([flagged, n, times]) => {
-              var U = window.CryoDirectTraceUiState;
-              for (var i = 0; i < times; i++) {
-                flagged = U.remapIndexFlags(flagged, U.reversePermutation(n));
-              }
-              return flagged;
-            }""",
-            [flagged, n, times],
-        )
-        assert got == after
-
-    @pytest.mark.parametrize(
-        "projected, stale",
-        [(False, 1), (True, 3)],
-        ids=["UI reverses", "Session reversed"],
-    )
-    def test_a_reversed_trace_keeps_each_kind_of_flag_apart(self, projected, stale):
-        got = self.js.evaluate(
-            """([projected, stale]) => {
-              var ui = new window.CryoDirectTraceUiState();
-              ui.markStale(stale).markDetached(0).markDragInvalidated(3);
-              ui.reverseInvalidationMaps(5, {staleAlreadyReversed: projected});
-              var at = function (fn) {
-                return [0, 1, 2, 3, 4].filter(function (i) { return ui[fn](i); });
-              };
-              return {
-                stale: at("isStale"),
-                detached: at("isDetached"),
-                dragged: at("isDragInvalidated")
-              };
-            }""",
-            [projected, stale],
-        )
-        assert got == {"stale": [3], "detached": [4], "dragged": [1]}
 
 
 @pytest.mark.jsunit

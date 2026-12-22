@@ -178,6 +178,61 @@ def resolve_trajectory_decode_plan(
     return z_decode, slot_indices, n_traj
 
 
+def kept_cache_volumes(
+    data: dict, decode_slots: list[int], n_traj: int
+) -> tuple[str, list[int], list[int]] | None:
+    """The volumes of an earlier decode that a decode request keeps in its own cache.
+
+    A page that decodes the points it has no volume for names the cache of the decode
+    before (``keep_volume_cache_id``), the volumes it still shows or can show again,
+    each by its place in that cache (``keep_cache_indices``), and the path slot each
+    stands at now (``keep_slot_indices``; -1 for a volume that is not on the path).
+    The cache of the new decode then holds every decoded volume of the path, for the
+    page to draw again and to save.
+
+    Returns ``(token, cache_indices, slot_indices)`` without the volumes whose slot
+    this request decodes, or ``None`` when nothing is kept.
+    """
+    token = data.get("keep_volume_cache_id")
+
+    if token is None or token == "":
+        return None
+
+    if not isinstance(token, str):
+        raise ValueError("keep_volume_cache_id must be a string.")
+
+    numbers = data.get("keep_cache_indices")
+    slots = data.get("keep_slot_indices")
+
+    if (
+        not isinstance(numbers, list)
+        or not isinstance(slots, list)
+        or len(numbers) != len(slots)
+    ):
+        raise ValueError(
+            "keep_cache_indices and keep_slot_indices must be lists of one length."
+        )
+
+    on_path = [s for s in slots if s != -1]
+
+    if not all(
+        isinstance(s, int) and not isinstance(s, bool) and -1 <= s < n_traj
+        for s in slots
+    ) or len(set(on_path)) != len(on_path):
+        raise ValueError(
+            "keep_slot_indices must give each kept volume its slot on the path "
+            f"(0 to {n_traj - 1}, each once), or -1."
+        )
+
+    decoded = set(decode_slots)
+    kept = [(i, s) for i, s in zip(numbers, slots) if s not in decoded]
+
+    if not kept:
+        return None
+
+    return token.strip(), [i for i, _ in kept], [s for _, s in kept]
+
+
 def parse_anchor_path_order(data: dict) -> str:
     """``preserve`` (default), ``heuristic``, or ``exact``."""
     raw = str(data.get("anchor_path_order", "preserve") or "preserve").strip().lower()
@@ -253,31 +308,49 @@ def _xy_already_on_particle(pt: np.ndarray, particle_xy: np.ndarray) -> bool:
 def _snap_points_to_nearest_particles(
     coords: np.ndarray, pts: np.ndarray
 ) -> tuple[list[int], np.ndarray]:
-    """Nearest-particle rows / XY for each sample.
-
-    Samples that already lie on their nearest particle (within direct-mode
-    rounding) keep their input XY unchanged so snap has no visual effect on
-    points that already correspond to real particles.
+    """The particle (plot row) and place of each point of the direct tab's line snapped
+    to particles, which passes each particle once. A point on a particle (within
+    direct-mode rounding) keeps it, and the place it was sent at, so that the snap
+    moves nothing the user sees there. Each other point, the line's ends first and
+    then the points between them in turn, takes the nearest particle that no point
+    of the line is on yet, at that particle's place. (Two points nearest the same
+    particle were both at it.)
     """
     coords = np.asarray(coords, dtype=np.float64)
     pts = np.asarray(pts, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] < 2:
         raise ValueError("pts must be an (N, 2) array")
-    rows: list[int] = []
-    out_xy = np.empty((pts.shape[0], 2), dtype=np.float64)
-    for i, pt in enumerate(pts):
-        row = _nearest_plot_row_for_xy(coords, pt)
-        particle_xy = np.asarray(coords[row], dtype=np.float64)
-        rows.append(row)
-        if _xy_already_on_particle(pt, particle_xy):
-            out_xy[i] = pt[:2]
-        else:
-            out_xy[i] = particle_xy[:2]
+    n = pts.shape[0]
+    nearest = [_nearest_plot_row_for_xy(coords, pt) for pt in pts]
+    rows: list[int | None] = [None] * n
+    out_xy = np.empty((n, 2), dtype=np.float64)
+    for i, row in enumerate(nearest):
+        if _xy_already_on_particle(pts[i], coords[row]):
+            rows[i], out_xy[i] = row, pts[i, :2]
+
+    taken = {row for row in rows if row is not None}
+    for i in [0, n - 1, *range(1, n - 1)][:n]:
+        if rows[i] is not None:
+            continue
+
+        row = nearest[i]
+        # A line of more points than there are particles passes some twice.
+        if row in taken and len(taken) < len(coords):
+            far = np.sum((coords[:, :2] - pts[i, :2]) ** 2, axis=1)
+            far[list(taken)] = np.inf
+            row = int(np.argmin(far))
+        rows[i], out_xy[i] = row, coords[row, :2]
+        taken.add(row)
+
     return rows, out_xy
 
 
 def parse_anchor_indices_txt(raw: bytes) -> list[int]:
-    """Parse whitespace-delimited integer indices from a UTF-8 text blob."""
+    """Parse whitespace-delimited integer indices from a UTF-8 text blob.
+
+    A particle listed again is not another point of the path: it is kept once, where
+    the file lists it first.
+    """
     try:
         txt = raw.decode("utf-8")
     except UnicodeDecodeError as err:
@@ -287,11 +360,14 @@ def parse_anchor_indices_txt(raw: bytes) -> list[int]:
     toks = [t for t in re.split(r"[\s,;]+", txt.strip()) if t]
     if len(toks) < 2:
         raise ValueError("Need at least two anchor indices")
-    out: list[int] = []
     for t in toks:
         if not re.fullmatch(r"-?\d+", t):
             raise ValueError(f"Invalid anchor index token: {t!r}")
-        out.append(int(t))
+
+    out = list(dict.fromkeys(int(t) for t in toks))
+    if len(out) < 2:
+        raise ValueError("Need at least two different anchor indices")
+
     return out
 
 
@@ -1020,7 +1096,13 @@ def parse_trajectory_request_body(e: DashboardExperiment, data: dict) -> dict:
             raise ValueError("start/end coordinates must be numeric.") from err
 
     xcol, ycol = trajectory_axes_from_payload(e, data)
-    if mode == "direct" and not _trajectory_xy_ok_for_direct(xcol, ycol):
+    # A line given by its ends mixes their latent vectors, which only z or PC axes can
+    # place; a line sent with its points decodes the particle nearest each, on any axes.
+    if (
+        mode == "direct"
+        and traj_xy_custom is None
+        and not _trajectory_xy_ok_for_direct(xcol, ycol)
+    ):
         raise ValueError(
             "Direct traversal is only available for principal-component "
             "or z latent axes."
@@ -1112,6 +1194,10 @@ def compute_trajectory_latent_path(
             return z_traj, traj_rows, traj_xy
         traj_rows = [int(np.argmin(np.sum((coords - pt) ** 2, axis=1))) for pt in pts]
         z_traj = e.z[np.asarray(traj_rows, dtype=int)]
+        # Named apart from the rows of a snapped line: these points stay where they
+        # were drawn. On other axes the page draws each at the particle it decodes.
+        p["z_rows"] = traj_rows
+
         return z_traj, None, _round_direct_mode_traj_xy(pts)
 
     if mode == "direct":
@@ -1440,7 +1526,11 @@ def trajectory_shared_json_payload(
     color_col: str | None = None,
     continuous_palette: str | None = None,
     discrete_label_colors: dict[str, str] | None = None,
+    z_rows: list[int] | None = None,
 ) -> dict:
+    """The reply of a path request. ``z_rows``: the particle (plot row) whose latent
+    each point of a drawn line decodes, where the line is not snapped to them.
+    """
     payload: dict = {
         "ok": True,
         "n_points": n_points,
@@ -1456,6 +1546,8 @@ def trajectory_shared_json_payload(
         payload["traj_particle_indices"] = [
             _plot_row_particle_index(e, r) for r in traj_rows
         ]
+    if z_rows is not None:
+        payload["z_rows"] = [int(r) for r in z_rows]
     attach_trajectory_marker_colors(
         e,
         payload,

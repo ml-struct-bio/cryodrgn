@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import shutil
 import time
 
 from flask import (
@@ -46,6 +47,8 @@ from cryodrgn.dashboard.particle_explorer import (
     explorer_volumes_eligible,
     generate_trajectory_volume_b64_list,
     generate_trajectory_volume_pngs,
+    hold_cached_volumes,
+    keep_held_volumes,
     primary_mrc_path_from_volume_cache,
     rerender_chimerax_pngs_from_volume_cache,
     save_cached_volumes_to_dir,
@@ -664,6 +667,7 @@ def api_trajectory_coords():
             color_col=str(data.get("color") or "none"),
             continuous_palette=data.get("palette"),
             discrete_label_colors=discrete_label_colors,
+            z_rows=p.get("z_rows"),
         )
         _add_direct_anchor_pidx(payload, p, z_traj, e)
         attach_trajectory_marker_colors(
@@ -716,6 +720,8 @@ def api_trajectory_volumes():
         return err
 
     progress_token: str | None = None
+    # The volumes a decode keeps of the decode before it, until its cache has them.
+    held_dir: str | None = None
     try:
         data = _request_json_dict()
         raw_job = data.get("decode_job_id")
@@ -804,10 +810,13 @@ def api_trajectory_volumes():
             except ValueError as err:
                 return jsonify(error=str(err)), 400
             volume_colors = None
+            # The volumes to draw, each by its place in the decode: a page whose path
+            # no longer has every decoded volume, or that needs some of them drawn.
+            cache_indices = data.get("cache_indices")
             try:
-                slot_indices = volume_cache_slot_indices(cache_token)
-            except ValueError:
-                slot_indices = ()
+                slot_indices = volume_cache_slot_indices(cache_token, cache_indices)
+            except ValueError as err:
+                return jsonify(error=str(err)), 400
             try:
                 discrete_label_colors = _parse_optional_discrete_label_colors(
                     data.get("discrete_label_colors")
@@ -831,6 +840,7 @@ def api_trajectory_volumes():
                 volume_level=iso_level,
                 volume_colors=volume_colors,
                 progress_token=progress_token,
+                cache_indices=cache_indices,
             )
             images = [base64.standard_b64encode(b).decode("ascii") for b in blobs]
             payload = {
@@ -839,6 +849,9 @@ def api_trajectory_volumes():
                 "volume_cache_id": cache_token,
                 "render_backend": "chimerax",
             }
+            if cache_indices is not None:
+                payload["cache_indices"] = list(cache_indices)
+
             # If we know the trajectory slot indices for each cached PNG,
             # return them so the frontend can re-align dense rerender
             # results back onto the full slider index space.
@@ -846,17 +859,20 @@ def api_trajectory_volumes():
                 payload["slot_indices"] = [int(i) for i in slot_indices]
 
             # By its place on the decoded path. The trajectory creator names white
-            # frames by the slots it shows them in, which a reorder changes.
+            # frames by the slots it shows them in, which a reorder changes. A volume
+            # that is not on the path (-1) has no place to name.
             slots = payload.get("slot_indices") or range(len(blobs))
             white = [
                 slot + 1
                 for slot, png in zip(slots, blobs, strict=True)
-                if shows_nothing(png)
+                if slot >= 0 and shows_nothing(png)
             ]
             if white:
                 payload["warning"] = nothing_shown_warning(white)
 
-            mrc_path = primary_mrc_path_from_volume_cache(cache_token)
+            mrc_path = primary_mrc_path_from_volume_cache(
+                cache_token, cache_indices[0] if cache_indices else 0
+            )
             if mrc_path:
                 payload.update(
                     chimerax_iso_response_fields(mrc_path, iso_level=iso_level)
@@ -874,7 +890,10 @@ def api_trajectory_volumes():
 
         p = parse_trajectory_request_body(e, data)
         z_traj, traj_rows, traj_xy = compute_trajectory_latent_path(e, p)
-        from cryodrgn.dashboard.trajectory import resolve_trajectory_decode_plan
+        from cryodrgn.dashboard.trajectory import (
+            kept_cache_volumes,
+            resolve_trajectory_decode_plan,
+        )
         from cryodrgn.dashboard.volume_slice_viewer import (
             latent_path_through_pc_volumes,
         )
@@ -886,6 +905,11 @@ def api_trajectory_volumes():
             data, z_traj
         )
         partial_decode = len(decode_slot_indices) < n_traj
+        kept = kept_cache_volumes(data, decode_slot_indices, n_traj)
+
+        if kept is not None:
+            held_dir = hold_cached_volumes(kept[0], kept[1])
+
         cc = int(data.get("chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL))
         progress_display_total = None
         raw_djt = data.get("decode_job_total")
@@ -1031,6 +1055,18 @@ def api_trajectory_volumes():
             if omit_xfer:
                 payload["omit_volume_transfer"] = True
                 payload["slot_indices"] = [int(i) for i in decode_slot_indices]
+
+        if kept is not None:
+            # The cache now holds the kept volumes, then those decoded: the reply
+            # says which of the older cache's volumes the kept ones are, and the
+            # path slot of every volume of the new cache.
+            keep_held_volumes(cache_token, held_dir, kept[2])
+            held_dir = None
+            payload["kept_cache_indices"] = list(kept[1])
+            payload["cache_slot_indices"] = [
+                int(i) for i in volume_cache_slot_indices(cache_token)
+            ]
+
         if traj_rows is not None and p["mode"] in ("nearest", "graph"):
             payload["particle_thumbs"] = [
                 particle_thumbnail_b64_from_row(e, int(r)) for r in traj_rows
@@ -1044,6 +1080,9 @@ def api_trajectory_volumes():
         logger.exception("trajectory volume generation failed")
         return jsonify(error=str(err)), 500
     finally:
+        if held_dir:
+            shutil.rmtree(held_dir, ignore_errors=True)
+
         if progress_token:
             volume_job_progress_unregister(progress_token)
             volume_job_partial_unregister(progress_token)

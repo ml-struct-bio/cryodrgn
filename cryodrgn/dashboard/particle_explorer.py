@@ -123,6 +123,77 @@ def _register_vol_mrc_cache(
     return _mrc_cache.register(mrc_dir, vol_files, rows)
 
 
+def _cached_volume_numbers(
+    name: str, numbers: object, n: int, *, distinct: bool = True
+) -> list[int]:
+    """The request's list ``name``: volumes of a decode's cache of ``n`` volumes, each
+    by its place in the decode (from 0), and none twice when ``distinct``.
+    """
+    if not (
+        isinstance(numbers, list)
+        and numbers
+        and all(
+            isinstance(i, int) and not isinstance(i, bool) and 0 <= i < n
+            for i in numbers
+        )
+        and (not distinct or len(set(numbers)) == len(numbers))
+    ):
+        raise ValueError(
+            f"{name} must be a list of {'distinct ' if distinct else ''}numbers of "
+            f"cached volumes (0 to {n - 1})."
+        )
+
+    return numbers
+
+
+def hold_cached_volumes(token: str, cache_indices: list[int]) -> str:
+    """Link the volumes ``cache_indices`` of a decode's cache into a folder of their
+    own, in that order, and return the folder.
+
+    A decode that keeps volumes of the decode before it holds them first: registering
+    its own cache may make room by dropping the older one, and its files with it.
+    """
+    meta = _mrc_cache.require_meta(token)
+    vol_files = list(meta["vol_files"])
+    kept = _cached_volume_numbers("keep_cache_indices", cache_indices, len(vol_files))
+    held_dir = make_tempdir(prefix="cryodrgn_trajectory_kept_")
+    try:
+        for i, number in enumerate(kept):
+            src = vol_files[number]
+
+            if not os.path.isfile(src):
+                raise ValueError(
+                    "Cached volume files are no longer available. Regenerate first."
+                )
+
+            dst = os.path.join(held_dir, f"kept_{i:05d}.mrc")
+            try:
+                os.link(src, dst)
+            except OSError:  # a file system without links, or another one
+                shutil.copy2(src, dst)
+    except Exception:
+        shutil.rmtree(held_dir, ignore_errors=True)
+        raise
+
+    return held_dir
+
+
+def keep_held_volumes(token: str, held_dir: str, rows: list[int]) -> None:
+    """Put the volumes held in ``held_dir`` (:func:`hold_cached_volumes`) into the cache
+    ``token``, ahead of the volumes it has: ``rows`` are their slots on the path now,
+    -1 for one that is not on it. The folder becomes part of the cache's own.
+    """
+    meta = _mrc_cache.require_meta(token)
+    kept_dir = os.path.join(str(meta["mrc_dir"]), "kept")
+    shutil.move(held_dir, kept_dir)
+    names = [f"kept_{i:05d}.mrc" for i in range(len(rows))]
+    _mrc_cache.put_first(
+        token,
+        [os.path.join(kept_dir, name) for name in names],
+        tuple(int(r) for r in rows),
+    )
+
+
 def volume_cell_gif_from_cache(
     token: str,
     cell_index: int,
@@ -1241,10 +1312,19 @@ def rerender_chimerax_pngs_from_volume_cache(
     volume_level: float | None = None,
     volume_colors: Sequence[str | None] | None = None,
     progress_token: str | None = None,
+    cache_indices: list[int] | None = None,
 ) -> tuple[list[bytes], str | None]:
-    """Re-render ChimeraX PNGs from a prior trajectory/montage decode cache."""
+    """Re-render ChimeraX PNGs from a prior trajectory/montage decode cache: of all
+    its volumes in the order of the decode, or of the volumes ``cache_indices`` (each
+    by its place in the decode) in the order of that list.
+    """
     meta = _mrc_cache.require_meta(token)
     vol_files = list(meta["vol_files"])
+
+    if cache_indices is not None:
+        drawn = _cached_volume_numbers("cache_indices", cache_indices, len(vol_files))
+        vol_files = [vol_files[i] for i in drawn]
+
     return _chimerax_png_bytes_from_mrc_paths(
         vol_files,
         chimerax_cpus=chimerax_cpus,
@@ -1257,27 +1337,40 @@ def rerender_chimerax_pngs_from_volume_cache(
     )
 
 
-def primary_mrc_path_from_volume_cache(token: str) -> str | None:
-    """First cached ``.mrc`` path for a volume cache token, if any."""
+def primary_mrc_path_from_volume_cache(token: str, index: int = 0) -> str | None:
+    """A cached ``.mrc`` path for a volume cache token: the first, or the one at
+    ``index`` (the first a render of some of the volumes drew), if any.
+    """
     meta = _mrc_cache.get_meta(token)
     if not meta:
         return None
     vol_files = meta.get("vol_files") or []
-    return str(vol_files[0]) if vol_files else None
+    return str(vol_files[index]) if 0 <= index < len(vol_files) else None
 
 
-def volume_cache_slot_indices(token: str) -> tuple[int, ...]:
+def volume_cache_slot_indices(
+    token: str, cache_indices: list[int] | None = None
+) -> tuple[int, ...]:
     """Trajectory slot indices for each cached volume in ``images`` order.
 
     For trajectory PNG cache tokens created by
     :func:`generate_trajectory_volume_pngs`, the stored ``rows`` metadata
-    aligns each cached PNG back onto the corresponding slider index.
+    aligns each cached PNG back onto the corresponding slider index. A volume kept
+    from an earlier decode that is not on the path has -1. With ``cache_indices``,
+    the slots of those volumes, in the order of that list.
     """
     meta = _mrc_cache.require_meta(token)
     rows = meta.get("rows") or ()
     if not rows:
         return ()
-    return tuple(int(r) for r in rows)
+
+    rows = tuple(int(r) for r in rows)
+
+    if cache_indices is not None:
+        drawn = _cached_volume_numbers("cache_indices", cache_indices, len(rows))
+        rows = tuple(rows[i] for i in drawn)
+
+    return rows
 
 
 def trajectory_volume_b64_list_from_cache(

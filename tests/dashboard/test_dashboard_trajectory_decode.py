@@ -668,6 +668,229 @@ class TestTrajectoryVolumes:
             False,
         )
 
+    @staticmethod
+    def two_points_decoded(client) -> dict:
+        """A first decode, of the second and the fourth of the five path points."""
+        return volumes_for(
+            client, **FIVE, omit_volume_transfer=True, decode_indices=[1, 3]
+        )
+
+    @pytest.mark.parametrize(
+        "again, kept, at, cache",
+        [
+            ([0, 4], [0, 1], [1, 3], {"kept": [0, 1], "slots": [1, 3, 0, 4]}),
+            ([0, 2], [1, 0], [4, -1], {"kept": [1, 0], "slots": [4, -1, 0, 2]}),
+            ([1, 4], [0, 1], [1, 3], {"kept": [1], "slots": [3, 1, 4]}),
+        ],
+        ids=["where they were", "one moved, one off the path", "one decoded again"],
+    )
+    def test_a_decode_keeps_volumes_of_the_decode_before_it(
+        self, decoding_client, zdim, tmp_path, again, kept, at, cache
+    ):
+        """A page decodes the points it has no volume for and names the volumes it
+        keeps, each with its slot now: the new decode's cache holds those, then its
+        own, also once the older cache is gone, so the page can draw and save every
+        volume of its path. (The cache of a second decode held that decode's volumes
+        only: a Rotate drew those, and Save wrote those.)
+        """
+        from cryodrgn.dashboard import particle_explorer
+
+        first = self.two_points_decoded(decoding_client)
+        second = volumes_for(
+            decoding_client,
+            **FIVE,
+            omit_volume_transfer=True,
+            decode_indices=again,
+            keep_volume_cache_id=first["volume_cache_id"],
+            keep_cache_indices=kept,
+            keep_slot_indices=at,
+        )
+        with particle_explorer._VOL_CACHE_LOCK:
+            particle_explorer._vol_cache_evict_unlocked(first["volume_cache_id"])
+
+        token = only(second, "volume_cache_id")
+        drawn = self.rendered(decoding_client, **token, chimerax_rerender_only=True)
+        saved = ask(
+            decoding_client,
+            "trajectory_save_volumes",
+            **token,
+            out_dir=str(tmp_path / "out"),
+        )
+        assert {
+            "decoded": second["slot_indices"],
+            "kept": second["kept_cache_indices"],
+            "slots": second["cache_slot_indices"],
+            "drawn": drawn["slot_indices"],
+        } == {"decoded": again, **cache, "drawn": cache["slots"]}
+        # Each volume is the one decoded for its point: a kept one, for the point of
+        # the first decode it was.
+        points = [[1, 3][i] for i in cache["kept"]] + again
+        latents = np.asarray(second["z_traj"])[points]
+        np.testing.assert_allclose(
+            latents_shown(drawn["images"], zdim), latents, **SHOWN
+        )
+        np.testing.assert_allclose(
+            latents_saved(saved["files"], zdim), latents, rtol=1e-6
+        )
+
+    @pytest.mark.parametrize(
+        "asked, message",
+        [
+            ({"keep_volume_cache_id": 5}, "keep_volume_cache_id must be a string."),
+            (
+                {"keep_volume_cache_id": "from-before-a-restart"},
+                "Unknown or expired volume cache id.",
+            ),
+            (
+                {"keep_cache_indices": [0]},
+                "keep_cache_indices and keep_slot_indices must be lists of one length.",
+            ),
+            (
+                {"keep_cache_indices": [0, 0]},
+                "keep_cache_indices must be a list of distinct numbers of cached "
+                "volumes (0 to 1).",
+            ),
+            (
+                {"keep_cache_indices": [0, 2]},
+                "keep_cache_indices must be a list of distinct numbers of cached "
+                "volumes (0 to 1).",
+            ),
+            (
+                {"keep_slot_indices": [1, 1]},
+                "keep_slot_indices must give each kept volume its slot on the path "
+                "(0 to 4, each once), or -1.",
+            ),
+            (
+                {"keep_slot_indices": [1, 5]},
+                "keep_slot_indices must give each kept volume its slot on the path "
+                "(0 to 4, each once), or -1.",
+            ),
+            (
+                {"keep_slot_indices": [1, "3"]},
+                "keep_slot_indices must give each kept volume its slot on the path "
+                "(0 to 4, each once), or -1.",
+            ),
+        ],
+        ids=[
+            "a token that is no text",
+            "an unknown token",
+            "a slot for every volume but one",
+            "a volume twice",
+            "past the last volume",
+            "two volumes in one slot",
+            "past the last slot",
+            "a slot as text",
+        ],
+    )
+    def test_what_is_wrong_with_the_volumes_a_decode_is_to_keep_is_said(
+        self, decoding_client, asked, message
+    ):
+        first = self.two_points_decoded(decoding_client)
+        keep = {
+            "keep_volume_cache_id": first["volume_cache_id"],
+            "keep_cache_indices": [0, 1],
+            "keep_slot_indices": [1, 3],
+            **asked,
+        }
+        refusal = volumes_for(decoding_client, 400, **FIVE, decode_indices=[0], **keep)
+        assert refusal == {"error": message}
+
+    def test_a_decode_that_fails_leaves_the_volumes_it_was_to_keep(
+        self, decoding_client, monkeypatch, caplog
+    ):
+        """The kept volumes wait in a folder of their own while the decode runs. After
+        a decode that failed the folder is gone, and the older cache has its volumes.
+        """
+        from cryodrgn.dashboard import particle_explorer, tempdirs
+
+        first = self.two_points_decoded(decoding_client)
+        token = only(first, "volume_cache_id")
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("out of memory")
+
+        monkeypatch.setattr(particle_explorer, "_decode_z_values_to_vol_paths", fail)
+        caplog.set_level(logging.CRITICAL, logger="cryodrgn.dashboard.routes_analysis")
+        failed = volumes_for(
+            decoding_client,
+            500,
+            **FIVE,
+            decode_indices=[0],
+            keep_volume_cache_id=first["volume_cache_id"],
+            keep_cache_indices=[0, 1],
+            keep_slot_indices=[1, 3],
+        )
+        waiting = [
+            name
+            for name in os.listdir(tempdirs.session_root())
+            if name.startswith("cryodrgn_trajectory_kept_")
+        ]
+        drawn = self.rendered(decoding_client, **token, chimerax_rerender_only=True)
+        assert (failed, waiting, drawn["slot_indices"]) == (
+            {"error": "out of memory"},
+            [],
+            [1, 3],
+        )
+
+    @pytest.mark.parametrize("drawn", [[3, 0], [2]], ids=["two of them", "one"])
+    def test_some_of_the_decoded_volumes_are_drawn_again(
+        self, decoding_client, chimerax_asked, zdim, drawn
+    ):
+        """A page has the volumes of its path drawn, each named by its place in the
+        decode: those added to a path, and after a Rotate those still on it. The
+        images come in the order asked, each in the colour sent for it.
+        """
+        decoded = self.rendered(decoding_client)
+        colours = [f"#a{i}" for i in drawn]
+        again = self.rendered(
+            decoding_client,
+            volume_cache_id=decoded["volume_cache_id"],
+            chimerax_rerender_only=True,
+            cache_indices=drawn,
+            volume_colors=colours,
+        )
+        assert only(again, "cache_indices", "slot_indices") == {
+            "cache_indices": drawn,
+            "slot_indices": drawn,
+        }
+        np.testing.assert_allclose(
+            latents_shown(again["images"], zdim),
+            np.asarray(decoded["z_traj"])[drawn],
+            **SHOWN,
+        )
+        assert [v.volume_color for v in chimerax_asked[-1]] == colours
+
+    @pytest.mark.parametrize(
+        "cache_indices",
+        ["3,0", [], [0, 0, 1], [0, 5], [-1, 0], [True, False], [0.0, 1.0]],
+        ids=[
+            "text",
+            "empty",
+            "a volume twice",
+            "past the last volume",
+            "negative",
+            "booleans",
+            "fractions",
+        ],
+    )
+    def test_a_render_of_other_than_the_decoded_volumes_is_refused(
+        self, decoding_client, chimerax_asked, cache_indices
+    ):
+        token = {"volume_cache_id": self.rendered(decoding_client)["volume_cache_id"]}
+        drawn_before = len(chimerax_asked)
+        again = {
+            **token,
+            "chimerax_rerender_only": True,
+            "cache_indices": cache_indices,
+        }
+        assert (self.rendered(decoding_client, 400, **again), len(chimerax_asked),) == (
+            {
+                "error": "cache_indices must be a list of distinct numbers of cached "
+                "volumes (0 to 4)."
+            },
+            drawn_before,
+        )
+
     def test_a_missing_chimerax_is_told_apart_from_other_failures(
         self, decoding_client, monkeypatch, caplog
     ):

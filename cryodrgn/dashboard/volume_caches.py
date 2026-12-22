@@ -67,6 +67,21 @@ class VolumeMrcCache:
             }
             return token
 
+    def put_first(
+        self,
+        token: str,
+        vol_files: list[str],
+        rows: tuple[int, ...],
+    ) -> None:
+        """Put volumes ahead of a cache's own (those a decode keeps of the last one)."""
+        with self._lock:
+            meta = self._entries.get(token)
+            if not meta:
+                raise ValueError("Unknown or expired volume cache id.")
+
+            meta["vol_files"] = list(vol_files) + list(meta["vol_files"])
+            meta["rows"] = tuple(rows) + tuple(meta["rows"])
+
     def get_meta(self, token: str) -> dict[str, object] | None:
         with self._lock:
             meta = self._entries.get(token)

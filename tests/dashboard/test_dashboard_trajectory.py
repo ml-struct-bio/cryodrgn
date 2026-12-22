@@ -62,8 +62,12 @@ def plot_xy(exp, x: str, y: str) -> np.ndarray:
     return exp.plot_df[[x, y]].to_numpy(dtype=np.float64)
 
 
-def nearest_particle(xy: np.ndarray, point) -> int:
-    return int(np.argmin(((xy - np.asarray(point, dtype=np.float64)) ** 2).sum(axis=1)))
+def nearest_particle(xy: np.ndarray, point, besides=()) -> int:
+    """The particle nearest ``point`` of those not in ``besides``."""
+    far = ((xy - np.asarray(point, dtype=np.float64)) ** 2).sum(axis=1)
+    far[list(besides)] = np.inf
+
+    return int(np.argmin(far))
 
 
 def legs(points: np.ndarray, added: int) -> np.ndarray:
@@ -643,17 +647,53 @@ class TestPathBetweenTwoEnds:
         np.testing.assert_allclose(reply["traj_xy"][1:], xy[[landed, 40]])
         np.testing.assert_allclose(reply["z_traj"], exp.z[[7, landed, 40]])
 
-    def test_a_dragged_straight_line_takes_the_latents_of_the_nearest_particles(
-        self, client, dashboard_experiment
+    @pytest.mark.parametrize("sent", ["by its ends", "as points"])
+    def test_a_line_snapped_to_particles_passes_each_particle_once(
+        self, client, dashboard_experiment, sent
     ):
+        """A line so short that its three points are nearest one particle, sent by its
+        ends or as its points: its ends take their nearest particles, then the point
+        between them the nearest one that the line is not at yet, and each point is
+        drawn at its particle. (All three points were at the one particle.)
+        """
+        xy = plot_xy(dashboard_experiment, "UMAP1", "UMAP2")
+        start, end = xy[7] + [0.002, 0.0], xy[7] + [0.004, 0.0]
+        points = np.linspace(start, end, 3)
+        assert [nearest_particle(xy, p) for p in points] == [7, 7, 7]
+        taken = []
+        for p in points[[0, 2, 1]]:
+            taken.append(nearest_particle(xy, p, besides=taken))
+        line = {"start": list(start), "end": list(end), "n_points": 3}
+
+        if sent == "as points":
+            line = {"traj_xy": points.tolist()}
+
+        reply = path_for(client, mode="nearest", x="UMAP1", y="UMAP2", **line)
+        rows = [taken[0], taken[2], taken[1]]
+        assert reply["traj_rows"] == rows
+        np.testing.assert_allclose(reply["traj_xy"], xy[rows])
+
+    @pytest.mark.parametrize(
+        "x, y", [("z0", "z1"), ("UMAP1", "UMAP2")], ids=["z0 and z1", "UMAP"]
+    )
+    def test_a_dragged_straight_line_takes_the_latents_of_the_nearest_particles(
+        self, client, dashboard_experiment, x, y
+    ):
+        """Its points stay where they were drawn, and the reply names the particle each
+        decodes, at which the page draws it on other axes: on UMAP too, where a line
+        drawn on latent axes is kept at those particles. (A line sent with its points
+        on UMAP was refused, as one given by its ends is: "Direct traversal is only
+        available for principal-component or z latent axes.")
+        """
         exp = dashboard_experiment
-        xy = plot_xy(exp, "z0", "z1")
+        xy = plot_xy(exp, x, y)
         bent = [list(xy[3]), list(xy[50] + 0.0004), list(xy[77])]
-        reply = path_for(client, mode="direct", x="z0", y="z1", traj_xy=bent)
+        reply = path_for(client, mode="direct", x=x, y=y, traj_xy=bent)
         assert reply["traj_rows"] is None
         nearest = [nearest_particle(xy, point) for point in bent]
         np.testing.assert_allclose(reply["z_traj"], exp.z[nearest])
         np.testing.assert_allclose(reply["traj_xy"], np.round(bent, 3), atol=1e-12)
+        assert reply["z_rows"] == nearest
 
     @BOTH_PATH_ROUTES
     @pytest.mark.parametrize(
@@ -914,7 +954,6 @@ class TestAnchorsFromAFile:
             (b"0 5 10\n", [0, 5, 10]),
             (b"0,5;10\t12", [0, 5, 10, 12]),
             (b"\n  1  2\r\n3\n", [1, 2, 3]),
-            (b"7 7", [7, 7]),
             (b"99 0", [99, 0]),
         ],
     )
@@ -931,11 +970,23 @@ class TestAnchorsFromAFile:
         }
         np.testing.assert_allclose(reply["z_traj"], dashboard_experiment.z[anchors])
 
+    def test_a_particle_listed_again_is_on_the_path_once(self, client, tmp_path):
+        """A file that lists a particle again: a path visits each particle once, so it
+        is on the path where the file first lists it. (It was on the path as often as
+        the file listed it.)
+        """
+        reply = self.imported(client, tmp_path, b"0 5 0 10 5")
+        assert only(reply, "anchor_indices", "traj_rows") == {
+            "anchor_indices": [0, 5, 10],
+            "traj_rows": [0, 5, 10],
+        }
+
     @pytest.mark.parametrize(
         "text, message",
         [
             (b"42", "Need at least two anchor indices"),
             (b"   \n  ", "Need at least two anchor indices"),
+            (b"7 7", "Need at least two different anchor indices"),
             (b"0 5 foo", "Invalid anchor index token: 'foo'"),
             (b"0 5 3.14", "Invalid anchor index token: '3.14'"),
             (

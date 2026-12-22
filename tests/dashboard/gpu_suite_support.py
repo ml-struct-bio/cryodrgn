@@ -14,7 +14,6 @@ collects it, and CI imports nothing of it.
 """
 
 import os
-import socket
 import subprocess
 import sys
 import threading
@@ -313,27 +312,11 @@ class Dashboard(StandInDashboard):
     TOKEN = "gpu-suite"
 
     def __init__(self, run: str, *, tmp_dir: str, options=()) -> None:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
         env = dict(os.environ, TMPDIR=str(tmp_dir), CRYODRGN_DASHBOARD_TOKEN=self.TOKEN)
         # This checkout, not a cryodrgn installed in the environment.
         path = (ROOT, env.get("PYTHONPATH"))
         env["PYTHONPATH"] = os.pathsep.join(p for p in path if p)
-        argv = [sys.executable, "-c", _DASHBOARD, run]
-        argv += ["--no-browser", "--port", str(self.port), *options]
-        self.process = subprocess.Popen(
-            argv,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
-        )
-        self._printed: list[str] = []
-        self._reading = threading.Thread(target=self._read, daemon=True)
-        self._reading.start()
+        self._start([sys.executable, "-c", _DASHBOARD, run], options, env)
 
     def decode_workers(self) -> dict:
         """Its decode workers that run now: the process of each GPU's."""

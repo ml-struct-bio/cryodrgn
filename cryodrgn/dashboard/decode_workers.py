@@ -12,9 +12,13 @@ are served in the order they came. A call that raises in a worker raises the sam
 here, or a RuntimeError that names its type when the server cannot raise it as it is,
 and the worker goes on. A worker that dies (a crash, the machine out of memory) fails
 the one call it was running, with a message that says how it ended, and the next call
-starts a new one. A worker ends on its own within a second of its server's end
+starts a new one. So does a worker that is held: one not ready to take a call
+``WORKER_HELD_S`` after its start, that does not take a call within that, or that waits
+that long on end for the system to let it open a file (``_HELD_WAIT``), is killed, and
+the call fails, saying so. A worker ends on its own within a second of its server's end
 (even in the middle of a call), or after ``idle_s()`` without a call, which gives its
-GPU back. ``stop`` ends them all at once.
+GPU back. ``stop`` ends them all at once, and gives up their starts: the calls that
+wait for them fail.
 
 A call is a function and its arguments, pickled as a file is (``pickle``): a function
 of a module, which the worker imports by name, or an object such as a
@@ -35,6 +39,8 @@ import os
 import pickle
 import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -85,6 +91,21 @@ _WATCH_S = 0.5
 
 # The longest wait for a call that the system can time (24 days): longer is for ever.
 _LONGEST_WAIT_S = 2e6
+
+# How long a worker has to start and take its first call (the exec of its Python, then
+# the imports of its boot, of torch and of the call's module: some seconds), a worker
+# that runs to take a call it was sent (its module's imports, at most), and a thread of
+# a worker to wait for the system to let it open a file (``_HELD_WAIT``: milliseconds).
+# Past that it is held, and is killed (``_Worker._end_held``); its call fails, saying
+# so. On della-rse a security agent that checks each program run and each file opened
+# (fanotify) left such a process waiting in the kernel for days, and its call with it;
+# SIGKILL ends that wait.
+WORKER_HELD_S = 300.0
+
+# Where in the kernel a thread waits for a security agent to let it open, or run, a
+# file (fanotify's permission events): its ``wchan``, as /proc gives it
+# (``fanotify_get_response``, or a copy of it the compiler made, with a suffix).
+_HELD_WAIT = "fanotify_get_response"
 
 _gpu: int | None = None  # in a worker, the GPU it decodes on
 
@@ -293,13 +314,16 @@ def _exit_code(process: subprocess.Popen) -> int | None:
         return None
 
 
-def _how_it_ended(process: subprocess.Popen, code: int | None) -> str:
-    stopped = getattr(process, "stopped", None)  # set by _Worker.stop
-
+def _how_it_ended(stopped: str | None, code: int | None) -> str:
+    """How a worker ended: ``stopped`` as ``_end`` gave it (``None`` if it was not),
+    and its exit code (``_exit_code``).
+    """
     if stopped == "closed":
         return "it was stopped, as the dashboard is stopping"
 
-    if stopped:
+    if stopped == "held":
+        how = "it was held up, and was killed"
+    elif stopped:
         how = "it was stopped"
     elif code is None:
         how = "it stopped answering, and was killed"
@@ -314,6 +338,120 @@ def _how_it_ended(process: subprocess.Popen, code: int | None) -> str:
         how = f"it exited with status {code}"
 
     return f"{how}; the next decode starts a new one"
+
+
+def _end(process: subprocess.Popen, why: str) -> None:
+    """Kill a worker ``process``, unless it has ended (``why``: what ``_how_it_ended``
+    says), and wait two seconds at most for its end: not for ever, as one stuck in its
+    GPU's driver ends later.
+    """
+    if process.poll() is None:
+        process.stopped = why
+        process.kill()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+class _Held(Exception):
+    """A worker said nothing by the time it was to, or one of its threads waited
+    ``WORKER_HELD_S`` to be let open a file.
+    """
+
+
+class _Holds:
+    """The threads of a worker process that wait to be let open a file
+    (``_HELD_WAIT``), and since when each has been seen to wait (by
+    ``time.monotonic()``): one seen at any other wait, or running, starts again.
+    Linux's /proc only; elsewhere none is seen.
+    """
+
+    def __init__(self, pid: int) -> None:
+        self._pid = pid
+        self._since: dict[str, float] = {}
+
+    def longest_s(self) -> float:
+        """How long the thread held longest has been seen to wait, at a look now."""
+        now, waiting = time.monotonic(), {}
+        try:
+            tids = os.listdir(f"/proc/{self._pid}/task")
+        except OSError:  # it has ended, or no /proc
+            tids = []
+        for tid in tids:
+            try:
+                with open(f"/proc/{self._pid}/task/{tid}/wchan") as fh:
+                    wait = fh.read()
+            except OSError:  # the thread has ended
+                continue
+
+            if wait.startswith(_HELD_WAIT):
+                waiting[tid] = self._since.get(tid, now)
+        self._since = waiting
+
+        return now - min(waiting.values(), default=now)
+
+
+def _until_it_says(conn, process: subprocess.Popen, until: float | None) -> None:
+    """Wait until the worker ``process`` has said something on ``conn``, or closed it.
+    EOFError once it has ended, or was stopped, without a word: a killed worker can take
+    a while to end, and a process that it started may hold its end of the pipe open
+    after that. ``_Held`` at ``until`` (by ``time.monotonic()``; ``None``: never), and
+    once one of its threads has waited ``WORKER_HELD_S`` to be let open a file
+    (``_Holds``), which comes no sooner than ``until``, if given.
+    """
+    holds = _Holds(process.pid)
+    while True:
+        left = _WATCH_S if until is None else until - time.monotonic()
+
+        if conn.poll(max(min(left, _WATCH_S), 0.0)):
+            return
+
+        if process.poll() is not None or getattr(process, "stopped", None):
+            if conn.poll(0):  # what it said just before it ended
+                return
+            raise EOFError
+
+        if until is not None and time.monotonic() >= until:
+            raise _Held
+
+        if holds.longest_s() >= WORKER_HELD_S:
+            raise _Held
+
+
+def _limit_sends(conn) -> None:
+    """Have a send on ``conn``, the server's end of a pipe to a worker (a pair of Unix
+    sockets), fail (``BlockingIOError``) once it has waited ``WORKER_HELD_S`` for the
+    worker to read: a worker that runs reads a call as it comes, and only one held
+    before it serves reads none, which a call larger than the pipe holds would wait
+    for, for ever.
+    """
+    seconds = WORKER_HELD_S
+    timeval = struct.pack("ll", int(seconds), int(seconds % 1 * 1e6))
+    fd = os.dup(conn.fileno())
+    try:
+        sock = socket.socket(fileno=fd)
+    except OSError:  # not a socket: no limit
+        os.close(fd)
+
+        return
+
+    with sock:  # a copy of the end: closing it leaves the end open
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, timeval)
+        except OSError:
+            pass
+
+
+def _children_of(thread: threading.Thread) -> list[int]:
+    """The processes that ``thread`` of this process started and that are not yet
+    waited for (Linux's /proc; none elsewhere).
+    """
+    try:
+        with open(f"/proc/self/task/{thread.native_id}/children") as fh:
+            return [int(pid) for pid in fh.read().split()]
+    except (OSError, ValueError):
+        return []
 
 
 class _InTurn:
@@ -363,16 +501,106 @@ class _InTurn:
             return len(self._waiting)
 
 
+class _Making:
+    """A worker's process as it is made, in a thread of its own: ``Popen`` returns only
+    once the new process's exec is done, and an exec can be held in the kernel for days
+    (``WORKER_HELD_S``). What waits for it waits ``WORKER_HELD_S`` at most, and
+    ``give_up`` ends that wait at once. Then ``conn``, the server's end of its pipe, is
+    the waiter's.
+    """
+
+    def __init__(
+        self, gpu: int, command: list, env: dict, here, there, paths: list
+    ) -> None:
+        self.conn = here
+        self._lock = threading.Lock()
+        self._over = threading.Event()  # made, or given up
+        self._process: subprocess.Popen | None = None
+        self._error: OSError | None = None
+        self._given_up: str | None = None  # why: as ``_end`` takes it
+        self._thread = threading.Thread(
+            target=self._make,
+            args=(command, env, there, paths),
+            name=f"make-the-decode-worker-of-gpu-{gpu}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _make(self, command: list, env: dict, there, paths: list) -> None:
+        process = error = None
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=FOLDER,  # not the server's, which may be removed meanwhile
+                env=env,
+                pass_fds=(there.fileno(),),
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,  # Ctrl-C is for the server to act on
+            )
+        except OSError as err:
+            error = err
+        finally:
+            there.close()
+
+        if process is not None:
+            try:
+                self.conn.send(paths)
+            except OSError:
+                pass  # it has ended already, or the start was given up: the call says
+
+        with self._lock:
+            self._process, self._error = process, error
+            given_up = self._given_up
+            self._over.set()
+
+        if given_up is not None and process is not None:  # given up as it was made
+            _end(process, given_up)
+            process.wait()  # no one else has it to wait for
+
+    def wait(self, seconds: float) -> bool:
+        """Whether it was made, or given up, within ``seconds``."""
+        return self._over.wait(seconds)
+
+    def outcome(self) -> tuple:
+        """The process made (``None`` if none was), the error that ``Popen`` raised, and
+        why the start was given up (``None`` if it was not).
+        """
+        with self._lock:
+            return self._process, self._error, self._given_up
+
+    def give_up(self, why: str) -> None:
+        """End the wait for this start at once, and kill its process (``_end``), made
+        or not: one whose exec is held is the making thread's child, unknown to
+        ``Popen`` until the exec is done (killed here, or as ``Popen`` returns).
+        """
+        with self._lock:
+            if self._given_up is None:
+                self._given_up = why
+            process = self._process
+
+            if process is None:
+                for pid in _children_of(self._thread):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        self._over.set()
+
+        if process is not None:
+            _end(process, why)
+
+
 class _Worker:
     """The worker process of one GPU, started when a call needs it, or ahead of it."""
 
     def __init__(self, gpu: int) -> None:
         self.gpu = gpu
         self.turn = _InTurn()  # held for the length of a call
-        self._guard = threading.Lock()  # held while the process starts or is stopped
+        self._guard = threading.Lock()  # held to look at its process, start or stop it
         self.process: subprocess.Popen | None = None
         self.conn = None
         self.closed = False
+        self._making: _Making | None = None  # a start under way
 
     def alive(self) -> bool:
         process = self.process
@@ -380,17 +608,53 @@ class _Worker:
         return process is not None and process.poll() is None
 
     def _running(self):
-        """This GPU's worker process and its end of their pipe, started if need be."""
+        """This GPU's worker process, its end of their pipe, and when a worker started
+        now is to have taken its first call (``time.monotonic()``; ``None`` for one that
+        ran already). A start is waited for ``WORKER_HELD_S`` at most, and not with
+        ``_guard`` held: ``stop`` gives it up at once.
+        """
         with self._guard:
             if self.closed:
                 raise DecodeWorkerError("The dashboard is stopping: no more decodes.")
 
-            if not self.alive():
-                self._start()
+            if self.alive():
+                return self.process, self.conn, None
 
-            return self.process, self.conn
+            ready_by = time.monotonic() + WORKER_HELD_S
+            making = self._making = self._start()
 
-    def _start(self) -> None:
+        made = making.wait(WORKER_HELD_S)
+        with self._guard:
+            self._making = None
+
+            if not made:
+                making.give_up("held")
+            process, error, given_up = making.outcome()
+
+            if error is None and given_up is None:
+                self.process, self.conn = process, making.conn
+
+                return process, making.conn, ready_by
+
+        making.conn.close()
+        if error is not None:
+            raise DecodeWorkerError(
+                f"Could not start the decode worker of GPU {self.gpu}: {error}"
+            ) from error
+
+        if given_up == "held":
+            raise DecodeWorkerError(
+                f"The decode worker of GPU {self.gpu} could not be started within "
+                f"{WORKER_HELD_S:g} s, as making its process was held up; the next "
+                "decode starts a new one."
+            )
+
+        how = _how_it_ended(given_up, None)
+        raise DecodeWorkerError(
+            f"The decode worker of GPU {self.gpu} did not start: {how}."
+        )
+
+    def _start(self) -> _Making:
         if self.conn is not None:
             self.conn.close()
 
@@ -412,33 +676,14 @@ class _Worker:
             paths = paths_named_from(cwd, entries)
 
         here, there = multiprocessing.Pipe()
+        _limit_sends(here)
         command = [sys.executable, *(f"-W{option}" for option in sys.warnoptions)]
         command += ["-c", _BOOT, str(there.fileno()), str(self.gpu), str(os.getpid())]
         command.append("cryodrgn-decode-worker")  # its name in ps
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=_visible_device(self.gpu))
         env.update((name, str(THREADS)) for name in _THREAD_VARIABLES)
-        try:
-            self.process = subprocess.Popen(
-                command,
-                cwd=FOLDER,  # not the server's, which may be removed meanwhile
-                env=env,
-                pass_fds=(there.fileno(),),
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,  # Ctrl-C is for the server to act on
-            )
-        except OSError as err:
-            here.close()
-            raise DecodeWorkerError(
-                f"Could not start the decode worker of GPU {self.gpu}: {err}"
-            ) from err
-        finally:
-            there.close()
 
-        self.conn = here
-        try:
-            here.send(paths)
-        except OSError:
-            pass  # it has ended already: the call says how
+        return _Making(self.gpu, command, env, here, there, paths)
 
     def start(self, fn, args) -> None:
         """Start this worker in the background, unless it runs, and have it run
@@ -476,10 +721,19 @@ class _Worker:
             level = logging.getLogger("cryodrgn.dashboard").getEffectiveLevel()
             try:
                 process, conn = self._send((fn, args, kwargs, level))
-                try:
+                try:  # as long as the call takes, unless the worker ends or is held
+                    _until_it_says(conn, process, None)
                     ok, value, remote = pickle.loads(conn.recv_bytes())
+                except _Held:
+                    self._end_held(process)
+                    raise DecodeWorkerError(
+                        f"The decode worker of GPU {self.gpu} waited "
+                        f"{WORKER_HELD_S:g} s for the system to let it open a file, "
+                        "and was killed; the next decode starts a new one."
+                    ) from None
                 except (EOFError, OSError):
-                    how = _how_it_ended(process, _exit_code(process))
+                    stopped = getattr(process, "stopped", None)
+                    how = _how_it_ended(stopped, _exit_code(process))
                     raise DecodeWorkerError(
                         f"The decode worker of GPU {self.gpu} ended before it "
                         f"answered: {how}."
@@ -500,38 +754,59 @@ class _Worker:
     def _send(self, call):
         """Hand ``call`` to this GPU's worker: the process that took it and its pipe.
 
-        A worker that ended before it took the call (when idle, say) never saw it: a
-        new one takes it.
+        A worker that ended on its own before it took the call (when idle, say) never
+        saw it: a new one takes it. One that was stopped fails it. One that has not
+        taken it ``WORKER_HELD_S`` after it was sent it, or after its start, is held:
+        it is killed, and the call fails.
         """
         message = pickle.dumps(call)  # what cannot be pickled fails here, as itself
         for attempt in (1, 2):
-            process, conn = self._running()
+            process, conn, ready_by = self._running()
+            if ready_by is None:
+                ready_by = time.monotonic() + WORKER_HELD_S
+                held = f"did not take the call within {WORKER_HELD_S:g} s"
+            else:
+                held = f"was not ready {WORKER_HELD_S:g} s after it started"
             try:
                 conn.send_bytes(message)
+                _until_it_says(conn, process, ready_by)
                 conn.recv()
 
                 return process, conn
+            except (_Held, BlockingIOError):  # a send waits that long at most
+                self._end_held(process)
+                raise DecodeWorkerError(
+                    f"The decode worker of GPU {self.gpu} {held}, and was killed; the "
+                    "next decode starts a new one."
+                ) from None
             except (EOFError, OSError):
                 code = _exit_code(process)
+                stopped = getattr(process, "stopped", None)
 
-                if attempt == 2:
-                    how = _how_it_ended(process, code)
+                if stopped or attempt == 2:
+                    how = _how_it_ended(stopped, code)
                     raise DecodeWorkerError(
                         f"The decode worker of GPU {self.gpu} ended before it took "
                         f"the call: {how}."
                     ) from None
 
+    def _end_held(self, process: subprocess.Popen) -> None:
+        with self._guard:
+            _end(process, "held")
+
     def stop(self, *, close: bool = False) -> None:
+        """End this worker now, and give up its start if one is under way: the call
+        that waits for either fails at once.
+        """
         with self._guard:
             self.closed = self.closed or close
+            why = "closed" if self.closed else "stopped"
+
+            if self._making is not None:
+                self._making.give_up(why)
 
             if self.alive():
-                self.process.stopped = "closed" if self.closed else "stopped"
-                self.process.kill()
-                try:
-                    self.process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass  # not for ever: a process stuck in the GPU's driver ends later
+                _end(self.process, why)
 
 
 class _Shares:
@@ -638,8 +913,9 @@ class DecodeWorkers:
         return {w.gpu: w.turn.waiting() for w in workers}
 
     def stop(self, *, close: bool = False) -> None:
-        """End every worker now: calls under way fail, and the GPUs are free. The next
-        call starts new workers, unless ``close`` (the dashboard is stopping).
+        """End every worker now, and give up those being started: calls under way
+        fail, and the GPUs are free. The next call starts new workers, unless ``close``
+        (the dashboard is stopping).
         """
         with self._lock:
             self._closed = self._closed or close

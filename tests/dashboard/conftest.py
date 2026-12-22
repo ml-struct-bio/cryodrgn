@@ -1186,16 +1186,27 @@ BROWSER_ARGS_ENV = "CRYODRGN_TEST_BROWSER_ARGS"
 # WebGL draws every scene, so a test may expect what only a GPU shows (the control
 # census then excuses no control under Plotly's "WebGL is not supported" box).
 BROWSER_ON_A_GPU_ENV = "CRYODRGN_TEST_BROWSER_ON_A_GPU"
+# The software renderer's GPU process crashes now and then (SIGSEGV in SwiftShader's
+# compiled shader code), more often when the machine is busy. Chromium starts it again,
+# but after its third crash it turns WebGL off for the rest of the browser's life, and
+# every later page of the module (one browser per module and worker) draws Plotly's
+# "WebGL is not supported" box. With these flags the GPU process is always restarted.
+# Only for pages that crash it now and then (the explorer's): the trajectory creator
+# crashes it at nearly every load, and its browser would restart it again and again,
+# which on a busy machine stalled the dashboard's renders in the same worker.
+BROWSER_KEEPS_WEBGL_ARGS = ("--disable-gpu-process-crash-limit",)
 
 
-def _playwright_chromium_launch_kwargs() -> dict:
+def _playwright_chromium_launch_kwargs(*extra_args: str) -> dict:
     renderer = os.environ.get(BROWSER_ARGS_ENV, "").split() or [
         "--enable-unsafe-swiftshader",
         "--ignore-gpu-blocklist",
     ]
     return {
         "headless": True,
-        "args": renderer + ["--enable-webgl", "--max-active-webgl-contexts=32"],
+        "args": renderer
+        + ["--enable-webgl", "--max-active-webgl-contexts=32"]
+        + list(extra_args),
     }
 
 
@@ -1342,12 +1353,16 @@ def skip_where_the_3d_viewer_draws_in_software(page) -> None:
     )
 
 
-def _launch_playwright_chromium(playwright):
-    """Launch headless Chromium; SwiftShader helps WebGL on GPU-less CI nodes."""
+def _launch_playwright_chromium(playwright, *extra_args: str):
+    """Launch headless Chromium; SwiftShader helps WebGL on GPU-less CI nodes.
+    ``extra_args`` are added to its flags (``BROWSER_KEEPS_WEBGL_ARGS``).
+    """
     from playwright.sync_api import Error as PlaywrightError
 
     try:
-        return playwright.chromium.launch(**_playwright_chromium_launch_kwargs())
+        return playwright.chromium.launch(
+            **_playwright_chromium_launch_kwargs(*extra_args)
+        )
     except PlaywrightError as exc:
         pytest.skip(
             f"Playwright Chromium not installed ({exc}). "

@@ -156,6 +156,14 @@ def marks(path: str) -> None:
         fh.write(".")
 
 
+def opens(path: str) -> str:
+    """Open the file ``path`` and read it: of a FIFO with no writer, the open never
+    returns, as one held by a security agent's check does not.
+    """
+    with open(path) as fh:
+        return fh.read()
+
+
 def modules() -> list:
     """The modules imported in the worker it runs in."""
     return sorted(sys.modules)

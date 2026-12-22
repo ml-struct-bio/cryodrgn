@@ -69,11 +69,9 @@ import json
 import os
 import pickle
 import queue
-import random
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -94,6 +92,7 @@ from cryodrgn.dashboard import experiment_store, tempdirs
 from cryodrgn.dashboard.analyze_volume_options import analyze_volume_probe
 from cryodrgn.dashboard.context import EXPERIMENT_STORE
 from tests.dashboard.conftest import (
+    BROWSER_KEEPS_WEBGL_ARGS,
     PORT_IN_USE,
     PORT_LEFT_BY_A_DASHBOARD,
     _dashboard_write_minimal_landscape_full,
@@ -957,17 +956,16 @@ def pid_of_a_finished_process() -> int:
 
 
 class DashboardCommand:
-    """``cryodrgn dashboard <folder>`` in a process of its own, as a user starts it."""
+    """``cryodrgn dashboard <folder>`` in a process of its own, as a user starts it, on
+    a port the system chooses (``--port 0``): the dashboard binds it before it prints
+    its link, which names it. A port found free before the dashboard starts can be
+    taken by another program before the dashboard binds it.
+    """
 
     def __init__(self, folder, tmp_dir) -> None:
-        while True:  # a free port below those the system hands out by itself
-            self.port = random.randint(20000, 30000)
-            with socket.socket() as probe:
-                if probe.connect_ex(("127.0.0.1", self.port)) != 0:
-                    break
         start = "from cryodrgn.command_line import main_commands; main_commands()"
         # ``-vv`` makes the server say when it listens; the link is printed regardless.
-        options = ["--no-browser", "--port", str(self.port), "-vv"]
+        options = ["--no-browser", "--port", "0", "-vv"]
         # In a checkout that was never run, Python compiles the package first and
         # warns about an escape sequence in cryodrgn/analysis.py: not the dashboard's.
         quiet_compile = ["-W", "ignore::SyntaxWarning"]
@@ -1105,11 +1103,13 @@ class TestTheDashboardProcess:
             r"request failed: net::ERR_CONNECTION_REFUSED GET /$",
         )
         command = dashboard_command
-        address = f"http://127.0.0.1:{command.port}"
-        link = command.wait_for_line(rf"^cryoDRGN dashboard: {address}/\?token=(\S+)$")
+        link = command.wait_for_line(
+            r"^cryoDRGN dashboard: (http://127\.0\.0\.1:[1-9]\d*)/\?token=(\S+)$"
+        )
         assert command.printed == [link[0]], "the link is the first thing printed"
-        command.wait_for_line(rf"Running on {address}$")
-        token = link[1]
+        address, token = link[1], link[2]
+        # The port the link names is the one it serves on.
+        command.wait_for_line(rf"Running on {re.escape(address)}$")
         assert len(token) >= 24
         # What a dashboard that was killed left behind went when this one started.
         assert not command.left_behind.exists()
@@ -4045,6 +4045,55 @@ class TestHeadlessWebglCapability:
             # A renderer that is a stub still gives contexts, and behaves erratically.
             known = "swiftshader llvmpipe angle mesa metal apple nvidia".split()
             assert any(name in renderer.lower() for name in known), found
+
+    def test_webgl_outlasts_three_crashes_of_the_gpu_process(
+        self, playwright_instance
+    ) -> None:
+        """The software renderer's GPU process crashes now and then, the more often the
+        busier the machine. After the third crash of a browser's GPU process Chromium
+        would turn WebGL off for the rest of its life, unless started with
+        ``BROWSER_KEEPS_WEBGL_ARGS`` (as the explorer's tests start it): here it is
+        killed three times, which Chromium counts as it counts SwiftShader's crashes
+        (SIGSEGV, which would leave core files), and the next page still draws with
+        WebGL.
+        """
+        browser = _launch_playwright_chromium(
+            playwright_instance, *BROWSER_KEEPS_WEBGL_ARGS
+        )
+        try:
+            page = browser.new_page()
+            if not dashboard_webgl_report(page)["webgl1"]:
+                skip_or_fail_without_webgl("the browser gives no WebGL context")
+
+            session = browser.new_browser_cdp_session()
+
+            def crashes() -> int:
+                gpu = session.send("SystemInfo.getInfo")["gpu"]
+                return gpu["auxAttributes"]["processCrashCount"]
+
+            for _ in range(3):
+                before = crashes()
+                processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
+                gpu = [p["id"] for p in processes if p["type"] == "GPU"]
+                assert gpu, f"the browser has no GPU process: {processes}"
+                os.kill(gpu[0], signal.SIGKILL)
+                deadline = time.monotonic() + 30
+                while crashes() == before:
+                    assert time.monotonic() < deadline, "the crash was not noticed"
+                    time.sleep(0.05)
+
+            # A context asked for while the GPU process starts again can still fail.
+            page.goto("about:blank")
+            page.wait_for_function(
+                "() => { var gl = document.createElement('canvas').getContext('webgl');"
+                " return !!gl && !gl.isContextLost(); }",
+                polling=200,
+                timeout=30_000,
+            )
+            found = dashboard_webgl_report(page)
+            assert found["webgl1"] and found["rasterised"], found
+        finally:
+            browser.close()
 
 
 @pytest.mark.browser

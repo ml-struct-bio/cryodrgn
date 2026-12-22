@@ -1113,7 +1113,8 @@ class TestStartedAhead:
 @pytest.mark.skipif(not os.path.isdir("/proc"), reason="reads /proc")
 class TestStopping:
     """Workers end when they are told to, when they have had no call for a while, and
-    when their server ends, however it ends.
+    when their server ends, however it ends. A worker whose start is held is killed,
+    and its call fails, saying so.
     """
 
     def test_stop_ends_every_call_under_way_at_once(self, workers, brake):
@@ -1199,6 +1200,187 @@ class TestStopping:
         assert (len(workers), idle in workers, left) == (2, True, [])
         assert took < 3.0, took
 
+    def test_a_worker_held_before_it_serves_is_killed_and_fails_its_call(
+        self, workers, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A worker that never gets as far as serving (on della-rse a security agent
+        held the opens of one's imports for good) fails its call ``WORKER_HELD_S``
+        after its start, saying so, and is killed; the next call starts a new one.
+        Workers stopped meanwhile, or closed, fail the call at once: none is started
+        again for it.
+        """
+        boot = decode_workers._BOOT
+        monkeypatch.setattr(decode_workers, "_BOOT", _HELD_BOOT + boot)
+        monkeypatch.setattr(decode_workers, "WORKER_HELD_S", 3.0)
+        started = time.monotonic()
+        call = in_a_thread(workers.call, 0, worker_calls.now)
+        held = until(lambda: workers.pids().get(0), unless=call[0])
+        processes = {held: _started(held)}
+        call[0].join(30)
+        took = time.monotonic() - started
+        monkeypatch.setattr(decode_workers, "_BOOT", boot)
+        monkeypatch.setattr(decode_workers, "WORKER_HELD_S", 60.0)  # a start's time
+        answered = workers.call(0, worker_calls.now)[0]
+
+        assert (str(call[1].get("error")), still_running(processes)) == (
+            "The decode worker of GPU 0 was not ready 3 s after it started, and was "
+            "killed; the next decode starts a new one.",
+            [],
+        )
+        assert 3.0 <= took < 10.0, took
+        assert answered not in (None, held)
+        monkeypatch.setattr(decode_workers, "_BOOT", _HELD_BOOT + boot)
+        ended = {}
+        for close in (False, True):
+            pool = DecodeWorkers()
+            under_way = in_a_thread(pool.call, 0, worker_calls.now)
+            held = until(lambda: pool.pids().get(0), unless=under_way[0])
+            processes = {held: _started(held)}
+            stopping = time.monotonic()
+            pool.stop(close=close)
+            took = time.monotonic() - stopping
+            under_way[0].join(10)
+            ended[close] = (
+                took < 2.0,
+                under_way[0].is_alive(),
+                str(under_way[1].get("error")),
+                still_running(processes, timeout_s=5),
+                pool.pids(),
+            )
+
+        assert ended == {
+            close: (
+                True,
+                False,
+                "The decode worker of GPU 0 ended before it took the call: it was "
+                f"stopped{how}.",
+                [],
+                {},
+            )
+            for close, how in (
+                (False, "; the next decode starts a new one"),
+                (True, ", as the dashboard is stopping"),
+            )
+        }
+
+    def test_a_worker_held_opening_a_file_in_a_call_is_killed_and_fails_it(
+        self, workers, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A call runs as long as it takes, but a thread of its worker that waits
+        ``WORKER_HELD_S`` for the system to let it open a file (on della-rse a
+        security agent held such opens for days) has its worker killed, and the call
+        fails, saying so; the next call starts a new one. The stand-in: the open of a
+        FIFO that no one writes to, taken for such a wait.
+        """
+        fifo = str(tmp_path / "fifo")
+        os.mkfifo(fifo)
+        monkeypatch.setattr(decode_workers, "_HELD_WAIT", "wait_for_partner")
+        worker = workers.call(0, worker_calls.now)[0]  # started at its own pace
+        processes = {worker: _started(worker)}
+        monkeypatch.setattr(decode_workers, "WORKER_HELD_S", 2.0)
+        started = time.monotonic()
+        with pytest.raises(DecodeWorkerError) as raised:
+            workers.call(0, worker_calls.opens, fifo)
+        took = time.monotonic() - started
+        monkeypatch.setattr(decode_workers, "WORKER_HELD_S", 60.0)
+        answered = workers.call(0, worker_calls.now)[0]
+
+        assert (str(raised.value), still_running(processes)) == (
+            "The decode worker of GPU 0 waited 2 s for the system to let it open a "
+            "file, and was killed; the next decode starts a new one.",
+            [],
+        )
+        assert 2.0 <= took < 10.0, took
+        assert answered != worker
+
+    def test_a_worker_whose_exec_is_held_fails_its_call_and_is_killed(
+        self, workers, held_exec, monkeypatch: pytest.MonkeyPatch
+    ):
+        """``Popen`` waits for a worker's exec, which a security agent can hold (on
+        della-rse, for days): its call fails ``WORKER_HELD_S`` after the start, saying
+        so, and the process is killed. Stopping meanwhile returns at once, and the call
+        fails.
+        """
+        monkeypatch.setattr(decode_workers, "WORKER_HELD_S", 2.0)
+        started = time.monotonic()
+        with pytest.raises(DecodeWorkerError) as raised:
+            workers.call(0, worker_calls.now)
+        took = time.monotonic() - started
+        left = _making_threads_left()
+
+        assert (str(raised.value), left, [p.returncode for p in held_exec]) == (
+            "The decode worker of GPU 0 could not be started within 2 s, as making "
+            "its process was held up; the next decode starts a new one.",
+            [],
+            [-signal.SIGKILL],
+        )
+        assert 2.0 <= took < 10.0, took
+        monkeypatch.setattr(decode_workers, "WORKER_HELD_S", 60.0)
+        closing = DecodeWorkers()
+        under_way = in_a_thread(closing.call, 0, worker_calls.now)
+        until(lambda: len(held_exec) == 2, unless=under_way[0])
+        stopping = time.monotonic()
+        closing.stop(close=True)
+        took = time.monotonic() - stopping
+        under_way[0].join(5)
+        left = _making_threads_left()
+
+        assert (took < 2.0, left, [p.returncode for p in held_exec]) == (
+            True,
+            [],
+            [-signal.SIGKILL] * 2,
+        )
+        assert str(under_way[1].get("error")) == (
+            "The decode worker of GPU 0 did not start: it was stopped, as the "
+            "dashboard is stopping."
+        )
+
+
+# What a held worker runs before its boot: it never serves.
+_HELD_BOOT = "import time; time.sleep(10**6); "
+
+
+@pytest.fixture
+def held_exec(monkeypatch: pytest.MonkeyPatch) -> list:
+    """``subprocess.Popen`` with the exec of each decode worker held, as a security
+    agent that checks each program run can hold it: ``Popen`` waits until the process
+    ends, as it waits for a held exec. Here that process sleeps until it is killed. The
+    processes so made (``Popen``s), which the test kills or which are killed after it.
+    """
+    made = []
+
+    class HeldExec(subprocess.Popen):
+        def __init__(self, args, *more, **options):
+            if not isinstance(args, list) or args[-1] != "cryodrgn-decode-worker":
+                super().__init__(args, *more, **options)
+
+                return
+
+            super().__init__([sys.executable, "-c", "import time; time.sleep(10**6)"])
+            made.append(self)
+            self.wait()
+
+    monkeypatch.setattr(subprocess, "Popen", HeldExec)
+    yield made
+    for process in made:
+        process.kill()
+    _making_threads_left()
+
+
+def _making_threads_left(timeout_s: float = 5.0) -> list:
+    """The threads that make decode workers (``decode_workers._Making``) still running
+    once each has been waited for ``timeout_s`` at most.
+    """
+    making = [
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith("make-the-decode-worker-of-gpu-")
+    ]
+    for thread in making:
+        thread.join(timeout_s)
+
+    return [thread.name for thread in making if thread.is_alive()]
+
 
 # A server of two decode workers: the first, idle, says its process; the second's call
 # waits at the brake given.
@@ -1244,6 +1426,26 @@ def drawn_by_each_render_process(
         drawing.join(120)
 
     return out.get("value", (None,))[0], drew
+
+
+def ports_listened_on(pid: int) -> set:
+    """The TCP ports process ``pid`` listens on, by the sockets it holds (``/proc``)."""
+    held = set()
+    for fd in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            held.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
+        except OSError:  # closed meanwhile
+            pass
+
+    ports = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        with open(table) as fh:
+            rows = [line.split() for line in fh.readlines()[1:]]
+        for row in rows:  # its local address, its state (0A: LISTEN), its inode
+            if row[3] == "0A" and f"socket:[{row[9]}]" in held:
+                ports.add(int(row[1].rsplit(":", 1)[1], 16))
+
+    return ports
 
 
 # ---------------------------------------------------------------------------
@@ -1315,6 +1517,26 @@ class TestTheDashboardProcess:
             "all ended": True,
             "its temporary folders": [],
         }
+
+    def test_it_is_asked_on_a_port_its_own_process_listens_on(
+        self, dashboard_workdir, tmp_path
+    ):
+        """It is started with ``--port 0`` and asked on the port its link names, which
+        its own process bound before printing it. A port found free before it started
+        could be taken meanwhile by another program, which would answer instead (on
+        Dec 21 a reply that was not HTTP: ``http.client.BadStatusLine``).
+        """
+        run = linked_run(dashboard_workdir, str(tmp_path / "run"))
+        with StandInDashboard(run, gpus=1, tmp_dir=str(tmp_path)) as dashboard:
+            dashboard.answering()
+            with open(f"/proc/{dashboard.process.pid}/cmdline", "rb") as fh:
+                argv = fh.read().split(b"\0")
+            listened_on = ports_listened_on(dashboard.process.pid)
+
+        assert {
+            "the port it was given": argv[argv.index(b"--port") + 1],
+            "the port it was asked on": listened_on == {dashboard.port},
+        } == {"the port it was given": b"0", "the port it was asked on": True}
 
     @pytest.mark.parametrize("verbose", [False, True], ids=["without -v", "with -v"])
     def test_eval_vols_lines_reach_the_terminal_with_v_only(

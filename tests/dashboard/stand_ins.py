@@ -40,7 +40,6 @@ import re
 import select
 import shutil
 import signal
-import socket
 import struct
 import subprocess
 import sys
@@ -814,19 +813,23 @@ class StandInDashboard:
     replies, what it printed, and the processes it started. On the way out, whatever of
     it still runs is killed. The machine's own GPUs are hidden from it: on any machine
     its decode workers see none, and the stand-in GPUs decode on the CPU.
+
+    It serves on a port the system chooses (``--port 0``), which it binds before it
+    prints its link (``serving_socket``): its requests go to the port the link names.
+    A port found free before the dashboard starts can be taken by another program
+    before the dashboard binds it, and that program would answer them.
     """
 
     TOKEN = "stand-in-dashboard"
     # The folder of the script it runs, removed on the way out (a subclass that starts
     # another command has none).
     _script_folder = None
+    # The line with its link, which names the port it serves on.
+    _LINK = re.compile(r"^cryoDRGN dashboard: http://127\.0\.0\.1:(\d+)/")
 
     def __init__(
         self, run: str, *, gpus: int, tmp_dir: str, options=(), cwd=None
     ) -> None:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
         env = dict(os.environ, TMPDIR=str(tmp_dir), CRYODRGN_DASHBOARD_TOKEN=self.TOKEN)
         env["CUDA_VISIBLE_DEVICES"] = ""
         path = (_REPOSITORY, env.get("PYTHONPATH"))
@@ -835,8 +838,15 @@ class StandInDashboard:
         script = os.path.join(self._script_folder, "cryodrgn")
         with open(script, "w") as fh:
             fh.write(STAND_IN_DASHBOARD)
-        argv = [sys.executable, script, str(gpus), run]
-        argv += ["--no-browser", "--port", str(self.port), *options]
+        self._start([sys.executable, script, str(gpus), run], options, env, cwd)
+
+    def _start(self, argv: list, options, env: dict, cwd=None) -> None:
+        """Start ``argv``, the dashboard's command line up to its options, with
+        ``options`` after its own, in ``env`` and the folder ``cwd``.
+        """
+        argv = [*argv, "--no-browser", "--port", "0", *options]
+        self._served_on: int | None = None
+        self._link_read = threading.Event()
         self.process = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -854,6 +864,31 @@ class StandInDashboard:
     def _read(self) -> None:
         for line in self.process.stdout:
             self._printed.append(line)
+            found = None if self._served_on else self._LINK.match(line)
+
+            if found:
+                self._served_on = int(found[1])
+                self._link_read.set()
+
+        self._link_read.set()  # it ended: no link to wait for
+
+    def _port(self, timeout_s: float) -> int | None:
+        """The port its link names, once it has printed it (``timeout_s`` at most):
+        None if it has not, or ended without one.
+        """
+        self._link_read.wait(timeout_s)
+
+        return self._served_on
+
+    @property
+    def port(self) -> int:
+        """The port it serves on, as its link names it: waits for the link."""
+        port = self._port(120)
+
+        if port is None:
+            raise RuntimeError(f"the dashboard printed no link:\n{self.printed()}")
+
+        return port
 
     def __enter__(self) -> "StandInDashboard":
         return self
@@ -912,14 +947,19 @@ class StandInDashboard:
             return err.code, _json_or_text(err.read())
 
     def answering(self, timeout_s: float = 120.0) -> "StandInDashboard":
-        """Wait until it answers a request (``timeout_s`` at most)."""
+        """Wait until it answers a request (``timeout_s`` at most): its link names the
+        port it serves on once it has bound it, and it answers there once it serves.
+        """
         ends = time.monotonic() + timeout_s
+        if self._port(timeout_s) is None:
+            raise RuntimeError(f"the dashboard printed no link:\n{self.printed()}")
+
         while True:
             try:
                 self.ask("/api/trajectory_volumes_decode_progress?job_id=up", None, 5)
 
                 return self
-            except OSError:
+            except OSError:  # it does not serve yet
                 if self.process.poll() is not None or time.monotonic() > ends:
                     raise RuntimeError(
                         f"the dashboard never answered:\n{self.printed()}"

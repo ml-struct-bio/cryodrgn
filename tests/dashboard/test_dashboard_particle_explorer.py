@@ -58,13 +58,15 @@ from cryodrgn.dashboard.preload import (
 from cryodrgn.dashboard.tilt_images import build_tilt_by_particle, lowest_dose_order
 from tests.conftest import DATA_DIR
 from tests.dashboard.conftest import (
+    BROWSER_KEEPS_WEBGL_ARGS,
     dashboard_linked_run,
+    _launch_playwright_chromium,
     _patch_explorer_volumes_eligible,
     dashboard_live_server,
     decode_plotly_figure,
     skip_where_software_webgl_lets_go,
 )
-from tests.dashboard.browser_support import HeldReplies
+from tests.dashboard.browser_support import HeldReplies, WatchedBrowser
 from tests.dashboard.interface_pages.explorer import ExplorerPage
 from tests.dashboard.stand_ins import StandInDashboard, stand_in_gpu
 
@@ -568,6 +570,24 @@ def unmapped_tilt_client(tilt_abinit_workdir: str):
         yield client
 
 
+@pytest.fixture(scope="module")
+def playwright_browser(playwright_instance):
+    """The module's browser, which starts its GPU process again after every crash
+    (``BROWSER_KEEPS_WEBGL_ARGS``): its pages, one after another in one tab, would
+    otherwise lose WebGL with its third crash, and the box dragged with the mouse with
+    it.
+    """
+
+    def launch():
+        return _launch_playwright_chromium(
+            playwright_instance, *BROWSER_KEEPS_WEBGL_ARGS
+        )
+
+    browser = WatchedBrowser(launch(), launch)
+    yield browser
+    browser.close()
+
+
 @pytest.fixture
 def open_explorer(playwright_page):
     """Open the explorer of a dashboard: ``open_explorer(url)``.
@@ -942,7 +962,10 @@ class TestExplorerSelection:
         self, explorer, table
     ):
         """The other journeys hand Plotly's selection event to the page, because the
-        tests' software renderer loses WebGL after a redraw. Here the mouse does it."""
+        tests' software renderer loses WebGL after a redraw. Here the mouse does it, on
+        a scatter that has its WebGL scene before each box: the renderer can let it go
+        after the first.
+        """
         if not explorer.state()["plot"]["webgl"]:
             skip_where_software_webgl_lets_go(
                 "the browser gave the scatter no WebGL scene"
@@ -965,6 +988,11 @@ class TestExplorerSelection:
         assert state["selection"] == _selected(len(rows))
         assert tooltip.startswith("Box filter: ")
         assert tooltip.endswith("(val_x = UMAP1, val_y = UMAP2)")
+
+        if not explorer.state()["plot"]["webgl"]:
+            skip_where_software_webgl_lets_go(
+                "the browser let the scatter's WebGL scene go after the first box"
+            )
 
         explorer.drag_region(**RIGHT)
         both = explorer.selected_rows()

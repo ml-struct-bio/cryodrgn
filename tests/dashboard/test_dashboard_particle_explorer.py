@@ -2218,26 +2218,35 @@ class TestThumbnailReplies:
         assert sorted(reply["rows"]) == [0, 1, 2, 3] and len(reply["images"]) == 4
 
     @pytest.mark.parametrize(
-        "body",
+        "body, error",
         [
-            {"cache_size": 0},
-            {"cache_size": -3},
-            {"cache_size": True},
-            {"cache_size": False},
-            {"cache_size": 2.5},
-            {"cache_size": "2.5"},
-            {"cache_size": [2]},
-            {"selected_rows": ["bogus"]},
-            {"selected_rows": "1,2"},
-            {"initial_rows": ["bogus"]},
-            {"initial_rows": "1,2"},
-            {"response_mode": "delta", "have_rows": ["bogus"]},
-            {"response_mode": "delta", "have_rows": "1,2"},
+            ({"cache_size": 0}, "cache_size must be a positive integer."),
+            ({"cache_size": -3}, "cache_size must be a positive integer."),
+            ({"cache_size": True}, "cache_size must be a positive integer."),
+            ({"cache_size": False}, "cache_size must be a positive integer."),
+            ({"cache_size": 2.5}, "cache_size must be a positive integer."),
+            ({"cache_size": "2.5"}, "cache_size must be a positive integer."),
+            ({"cache_size": [2]}, "cache_size must be a positive integer."),
+            ({"selected_rows": ["bogus"]}, "selected_rows must be a list of integers."),
+            ({"selected_rows": "1,2"}, "selected_rows must be a list of integers."),
+            ({"initial_rows": ["bogus"]}, "initial_rows must be a list of integers."),
+            ({"initial_rows": "1,2"}, "initial_rows must be a list of integers."),
+            (
+                {"response_mode": "delta", "have_rows": ["bogus"]},
+                "have_rows must be a list of integers.",
+            ),
+            (
+                {"response_mode": "delta", "have_rows": "1,2"},
+                "have_rows must be a list of integers.",
+            ),
         ],
     )
-    def test_a_request_that_makes_no_sense_is_refused(self, subset_client, body):
+    def test_a_request_that_makes_no_sense_is_refused(self, subset_client, body, error):
+        """The reason names the value and what it must be, as other routes say it. (A
+        list of rows was said to have to be a JSON array of integers.)
+        """
         reply = subset_client.post("/api/preload_images", json=body)
-        assert reply.status_code == 400 and reply.get_json()["error"]
+        assert (reply.status_code, reply.get_json()) == (400, {"error": error})
         reply = subset_client.get("/api/preload_images?selected_rows=1,b")
         assert reply.status_code == 400
         assert PRELOAD_CACHE == {}

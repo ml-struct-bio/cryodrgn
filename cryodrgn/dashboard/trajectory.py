@@ -18,6 +18,7 @@ import pandas as pd
 
 from cryodrgn.dashboard.data import DashboardExperiment
 from cryodrgn.dashboard.palette_config import normalize_continuous_palette
+from cryodrgn.dashboard.particle_explorer import volume_color_list
 from cryodrgn.dashboard.plots_color_covariate import (
     _continuous_series_stats,
     _lower_color_series_is_discrete,
@@ -245,17 +246,33 @@ def parse_anchor_path_order(data: dict) -> str:
     return "preserve"
 
 
-def trajectory_anchor_mode_params(data: dict) -> tuple[str, int, int, int]:
+def anchor_path_fields(e: DashboardExperiment, data: dict) -> dict:
+    """The axes, mode, point and neighbour counts and anchor order of a request for
+    a path through anchors: typed ones, those of a file and the k-means centres.
+    """
+    xcol, ycol = trajectory_axes_from_payload(e, data)
     mode = str(data.get("mode", "direct")).strip().lower()
-    if mode not in ("direct", "graph"):  # as parse_trajectory_request_body says
+    if mode not in ("direct", "graph"):
         raise ValueError('anchor mode must be "direct" or "graph".')
+
     if mode == "direct":
         n_points = parse_traj_interpolation_value(data, key="n_points", default=0)
     else:
         n_points = parse_traj_points_value(data, default=4)
-    max_neighbors = parse_traj_neighbor_value(data, "max_neighbors", default=n_points)
-    avg_neighbors = parse_traj_neighbor_value(data, "avg_neighbors", default=n_points)
-    return mode, n_points, max_neighbors, avg_neighbors
+
+    return {
+        "xcol": xcol,
+        "ycol": ycol,
+        "mode": mode,
+        "n_points": n_points,
+        "max_neighbors": parse_traj_neighbor_value(
+            data, "max_neighbors", default=max(2, n_points)
+        ),
+        "avg_neighbors": parse_traj_neighbor_value(
+            data, "avg_neighbors", default=max(2, n_points)
+        ),
+        "anchor_path_order": parse_anchor_path_order(data),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1035,21 +1052,7 @@ def parse_trajectory_request_body(e: DashboardExperiment, data: dict) -> dict:
             anchor_indices = [int(x) for x in raw_anchors]
         except (TypeError, ValueError) as err:
             raise ValueError("anchor_indices must be a list of integers") from err
-        xcol, ycol = trajectory_axes_from_payload(e, data)
-        mode = str(data.get("mode", "direct")).strip().lower()
-        if mode not in ("direct", "graph"):
-            raise ValueError('anchor mode must be "direct" or "graph".')
-        if mode == "direct":
-            n_points = parse_traj_interpolation_value(data, key="n_points", default=0)
-        else:
-            n_points = parse_traj_points_value(data, default=4)
-        max_neighbors = parse_traj_neighbor_value(
-            data, "max_neighbors", default=max(2, n_points)
-        )
-        avg_neighbors = parse_traj_neighbor_value(
-            data, "avg_neighbors", default=max(2, n_points)
-        )
-        anchor_path_order = parse_anchor_path_order(data)
+        fields = anchor_path_fields(e, data)
         # Backward compatibility: older clients could request volume-marker
         # snapping via `snap_to_volume_points`; treat that as snap-to-particles.
         snap_to_nearest_particles = bool(
@@ -1058,13 +1061,7 @@ def parse_trajectory_request_body(e: DashboardExperiment, data: dict) -> dict:
         return {
             "use_anchors": True,
             "anchor_indices": anchor_indices,
-            "xcol": xcol,
-            "ycol": ycol,
-            "mode": mode,
-            "n_points": n_points,
-            "max_neighbors": max_neighbors,
-            "avg_neighbors": avg_neighbors,
-            "anchor_path_order": anchor_path_order,
+            **fields,
             "snap_to_nearest_particles": snap_to_nearest_particles,
             # Direct-line densify may send the PC/catalog polyline for display.
             "traj_xy_custom": _parse_optional_traj_xy_custom(data),
@@ -1128,7 +1125,7 @@ def compute_trajectory_latent_path(
     """Return ``(z_traj, traj_rows_or_None, traj_xy)``."""
     if p.get("use_anchors"):
         if p["mode"] == "direct":
-            path_order = str(p.get("anchor_path_order", "preserve"))
+            path_order = p["anchor_path_order"]
             n_anchors = len(p["anchor_indices"])
             if path_order == "exact" and n_anchors > EXACT_PATH_ORDER_MAX_ANCHORS:
                 path_order = p["anchor_path_order"] = "heuristic"  # named in the reply
@@ -1173,8 +1170,8 @@ def compute_trajectory_latent_path(
             p["anchor_indices"],
             p["xcol"],
             p["ycol"],
-            max_neighbors=int(p.get("max_neighbors", p["n_points"])),
-            avg_neighbors=int(p.get("avg_neighbors", p["n_points"])),
+            max_neighbors=p["max_neighbors"],
+            avg_neighbors=p["avg_neighbors"],
         )
         return z_traj, traj_rows, traj_xy
 
@@ -1227,14 +1224,14 @@ def compute_trajectory_latent_path(
 
 
 def _resolve_traj_ref_to_plot_row(exp: DashboardExperiment, ref: int) -> int | None:
-    """Map a trajectory row reference to a ``plot_df`` iloc position."""
+    """The ``plot_df`` row of a trajectory point, or None past the plot's rows.
+
+    Every caller names points by their plot row. On a run trained on part of a dataset
+    (``--ind``) a row is not the particle's dataset index, so none is looked up.
+    """
     ri = int(ref)
-    mapped = plot_df_rows_for_dataset_indices(exp, np.asarray([ri], dtype=int))
-    if mapped:
-        return int(mapped[0])
-    if 0 <= ri < len(exp.plot_df):
-        return ri
-    return None
+
+    return ri if 0 <= ri < len(exp.plot_df) else None
 
 
 def _marker_colors_for_plot_rows(
@@ -1258,6 +1255,35 @@ def _marker_colors_for_plot_rows(
     return numeric_array_to_plotly_hex(vals, plotly_cs, vmin=cmin, vmax=cmax)
 
 
+def _colors_at(
+    e: DashboardExperiment,
+    plot_rows: list[int | None],
+    color_col: str,
+    *,
+    continuous_palette: str | None = None,
+    discrete_label_colors: dict[str, str] | None = None,
+) -> list[str | None]:
+    """The covariate colour of each plot row, the rows coloured in one batch; None
+    where a row is None.
+    """
+    out: list[str | None] = [None] * len(plot_rows)
+    at = [i for i, row in enumerate(plot_rows) if row is not None]
+    if not at:
+        return out
+
+    colors = _marker_colors_for_plot_rows(
+        e,
+        [plot_rows[i] for i in at],
+        color_col,
+        continuous_palette=continuous_palette,
+        discrete_label_colors=discrete_label_colors,
+    )
+    for i, color in zip(at, colors):
+        out[i] = color
+
+    return out
+
+
 def trajectory_marker_colors_for_rows(
     e: DashboardExperiment,
     traj_rows: list[int],
@@ -1271,28 +1297,18 @@ def trajectory_marker_colors_for_rows(
         return None
     if color_col not in e.plot_df.columns:
         return None
-    resolved: list[int | None] = [
-        _resolve_traj_ref_to_plot_row(e, int(r)) for r in traj_rows
-    ]
-    if not any(r is not None for r in resolved):
+
+    rows = [_resolve_traj_ref_to_plot_row(e, r) for r in traj_rows]
+    if all(r is None for r in rows):
         return None
-    batch_rows: list[int] = []
-    batch_pos: list[int] = []
-    for i, pr in enumerate(resolved):
-        if pr is not None:
-            batch_rows.append(int(pr))
-            batch_pos.append(i)
-    batch_colors = _marker_colors_for_plot_rows(
+
+    return _colors_at(
         e,
-        batch_rows,
+        rows,
         color_col,
         continuous_palette=continuous_palette,
         discrete_label_colors=discrete_label_colors,
     )
-    out: list[str | None] = [None] * len(traj_rows)
-    for j, pos in enumerate(batch_pos):
-        out[pos] = batch_colors[j]
-    return out
 
 
 def trajectory_marker_colors_for_particle_indices(
@@ -1308,29 +1324,17 @@ def trajectory_marker_colors_for_particle_indices(
         return None
     if color_col not in e.plot_df.columns:
         return None
-    out: list[str | None] = [None] * len(particle_indices)
-    batch_rows: list[int] = []
-    batch_pos: list[int] = []
-    for i, pidx in enumerate(particle_indices):
-        if pidx is None:
-            continue
-        pr = _resolve_traj_ref_to_plot_row(e, int(pidx))
-        if pr is None:
-            continue
-        batch_rows.append(int(pr))
-        batch_pos.append(i)
-    if not batch_rows:
-        return out
-    batch_colors = _marker_colors_for_plot_rows(
+
+    return _colors_at(
         e,
-        batch_rows,
+        [
+            None if i is None else _resolve_traj_ref_to_plot_row(e, i)
+            for i in particle_indices
+        ],
         color_col,
         continuous_palette=continuous_palette,
         discrete_label_colors=discrete_label_colors,
     )
-    for j, pos in enumerate(batch_pos):
-        out[pos] = batch_colors[j]
-    return out
 
 
 def attach_trajectory_marker_colors(
@@ -1344,29 +1348,22 @@ def attach_trajectory_marker_colors(
     """Add ``traj_marker_colors`` to a trajectory coords/volumes JSON payload."""
     if payload.get("traj_marker_colors"):
         return
-    traj_rows = payload.get("traj_rows")
-    if traj_rows:
-        marker_colors = trajectory_marker_colors_for_rows(
-            e,
-            traj_rows,
-            color_col,
-            continuous_palette=continuous_palette,
-            discrete_label_colors=discrete_label_colors,
-        )
-        if marker_colors:
-            payload["traj_marker_colors"] = marker_colors
-        return
-    pidx = payload.get("traj_particle_indices")
-    if pidx:
-        marker_colors = trajectory_marker_colors_for_particle_indices(
-            e,
-            pidx,
-            color_col,
-            continuous_palette=continuous_palette,
-            discrete_label_colors=discrete_label_colors,
-        )
-        if marker_colors:
-            payload["traj_marker_colors"] = marker_colors
+
+    if payload.get("traj_rows"):
+        colors_of, points = trajectory_marker_colors_for_rows, payload["traj_rows"]
+    else:
+        colors_of = trajectory_marker_colors_for_particle_indices
+        points = payload.get("traj_particle_indices")
+
+    marker_colors = colors_of(
+        e,
+        points,
+        color_col,
+        continuous_palette=continuous_palette,
+        discrete_label_colors=discrete_label_colors,
+    )
+    if marker_colors:
+        payload["traj_marker_colors"] = marker_colors
 
 
 def request_wants_volume_covariate_colors(data: dict | None) -> bool:
@@ -1412,59 +1409,28 @@ def chimerax_volume_colors_for_slots(
 
 
 def resolve_request_chimerax_volume_colors(
-    e: DashboardExperiment,
     data: dict,
     *,
-    traj_rows: list[int] | None = None,
-    traj_particle_indices: list[int | None] | None = None,
     slot_indices: list[int] | tuple[int, ...] | None = None,
     marker_colors: list[str | None] | None = None,
 ) -> list[str | None] | None:
-    """Resolve per-volume ChimeraX colours from a dashboard request body."""
+    """Per-volume ChimeraX colours of a request: none if it turns them off, else the
+    ``volume_colors`` it sends, else the path's ``marker_colors``, in slot order.
+    """
     if not request_wants_volume_covariate_colors(data):
         return None
+
     raw_explicit = data.get("volume_colors")
     if isinstance(raw_explicit, list) and raw_explicit:
-        explicit: list[str | None] = []
-        for c in raw_explicit:
-            if c is None:
-                explicit.append(None)
-            else:
-                s = str(c).strip()
-                explicit.append(s or None)
+        explicit = volume_color_list(raw_explicit)
         if slot_indices is not None and len(explicit) != len(slot_indices):
             # Client sent full-path colours; align onto cache / decode slots.
             return chimerax_volume_colors_for_slots(explicit, slot_indices)
         if any(c is not None for c in explicit):
             return explicit
         return None
-    colors = marker_colors
-    if colors is None:
-        color_col = str(data.get("color") or "none")
-        continuous_palette = data.get("palette")
-        discrete_label_colors = None
-        raw_dlc = data.get("discrete_label_colors")
-        if isinstance(raw_dlc, dict):
-            discrete_label_colors = {
-                str(k): str(v) for k, v in raw_dlc.items() if v is not None
-            }
-        if traj_rows:
-            colors = trajectory_marker_colors_for_rows(
-                e,
-                [int(r) for r in traj_rows],
-                color_col,
-                continuous_palette=continuous_palette,
-                discrete_label_colors=discrete_label_colors,
-            )
-        elif traj_particle_indices:
-            colors = trajectory_marker_colors_for_particle_indices(
-                e,
-                traj_particle_indices,
-                color_col,
-                continuous_palette=continuous_palette,
-                discrete_label_colors=discrete_label_colors,
-            )
-    return chimerax_volume_colors_for_slots(colors, slot_indices)
+
+    return chimerax_volume_colors_for_slots(marker_colors, slot_indices)
 
 
 def analyze_volume_covariate_colors(
@@ -1482,35 +1448,17 @@ def analyze_volume_covariate_colors(
         return None
     from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_markers
 
-    markers = discover_analyze_volume_markers(e)
-    by_id = {str(m.get("vol_id")): m for m in markers}
-    out: list[str | None] = [None] * len(vol_ids)
-    batch_rows: list[int] = []
-    batch_pos: list[int] = []
-    n_plot = len(e.plot_df)
-    for i, vid in enumerate(vol_ids):
-        marker = by_id.get(str(vid))
-        if marker is None or marker.get("plot_row") is None:
-            continue
-        pr = int(marker["plot_row"])
-        if pr < 0 or pr >= n_plot:
-            continue
-        batch_rows.append(pr)
-        batch_pos.append(i)
-    if not batch_rows:
-        return None
-    batch_colors = _marker_colors_for_plot_rows(
+    markers = {str(m.get("vol_id")): m for m in discover_analyze_volume_markers(e)}
+    rows = [markers.get(str(vid), {}).get("plot_row") for vid in vol_ids]
+    colors = _colors_at(
         e,
-        batch_rows,
+        [None if r is None else _resolve_traj_ref_to_plot_row(e, r) for r in rows],
         color_col,
         continuous_palette=continuous_palette,
         discrete_label_colors=discrete_label_colors,
     )
-    for j, pos in enumerate(batch_pos):
-        out[pos] = batch_colors[j]
-    if not any(c is not None for c in out):
-        return None
-    return out
+
+    return colors if any(c is not None for c in colors) else None
 
 
 def trajectory_shared_json_payload(
@@ -1584,68 +1532,48 @@ def direct_anchor_particle_indices_payload(
     return out
 
 
+def add_anchor_fields(payload: dict, p: dict, z_traj: np.ndarray) -> None:
+    """Add to the reply of a path through anchors the anchors in their path order,
+    that order and, on a direct path, the particle of each point that is an anchor.
+    """
+    if not p.get("use_anchors"):
+        return
+
+    payload["anchor_indices"] = p["anchor_indices"]
+    payload["anchor_path_order"] = p["anchor_path_order"]
+    if p["mode"] != "direct":
+        return
+
+    pidx = direct_anchor_particle_indices_payload(
+        anchor_indices=p["anchor_indices"],
+        interpolation_points=p["n_points"],
+        n_total=int(np.asarray(z_traj).shape[0]),
+    )
+    # A path of particles (points snapped to particles) is already named in full.
+    if pidx is not None and "traj_particle_indices" not in payload:
+        payload["traj_particle_indices"] = pidx
+
+
 def trajectory_anchor_payload_from_indices(
-    e: DashboardExperiment,
-    anchor_indices: list[int],
-    xcol: str,
-    ycol: str,
-    *,
-    mode: str = "direct",
-    n_points: int = 4,
-    max_neighbors: int | None = None,
-    avg_neighbors: int | None = None,
-    anchor_path_order: str = "preserve",
+    e: DashboardExperiment, anchor_indices: list[int], fields: dict
 ) -> dict:
-    """Build coords/volume JSON for a list of dataset indices (``z.N.pkl`` rows)."""
-    mode = str(mode).strip().lower()
-
-    if mode not in ("direct", "graph"):  # as trajectory_anchor_mode_params says
-        raise ValueError('anchor mode must be "direct" or "graph".')
-
-    if mode == "direct":
-        n_points = max(0, min(int(n_points), 20))
-    else:
-        n_points = max(2, min(int(n_points), 20))
-    max_neighbors = (
-        n_points if max_neighbors is None else max(2, min(int(max_neighbors), 200))
-    )
-    avg_neighbors = (
-        n_points if avg_neighbors is None else max(2, min(int(avg_neighbors), 200))
-    )
-    p = {
-        "use_anchors": True,
-        "anchor_indices": anchor_indices,
-        "xcol": xcol,
-        "ycol": ycol,
-        "mode": mode,
-        "n_points": n_points,
-        "max_neighbors": max_neighbors,
-        "avg_neighbors": avg_neighbors,
-        "anchor_path_order": parse_anchor_path_order(
-            {"anchor_path_order": anchor_path_order}
-        ),
-    }
+    """The reply of a path through dataset indices (``z.N.pkl`` rows) given by a file
+    or the k-means centres, with the fields of :func:`anchor_path_fields`.
+    """
+    p = {"use_anchors": True, "anchor_indices": anchor_indices, **fields}
     z_traj, traj_rows, traj_xy = compute_trajectory_latent_path(e, p)
     payload = trajectory_shared_json_payload(
         e,
         z_traj,
         traj_rows,
         traj_xy,
-        mode=mode,
-        n_points=n_points,
-        xcol=xcol,
-        ycol=ycol,
+        mode=p["mode"],
+        n_points=p["n_points"],
+        xcol=p["xcol"],
+        ycol=p["ycol"],
     )
-    if "traj_particle_indices" not in payload and mode == "direct":
-        pidx = direct_anchor_particle_indices_payload(
-            anchor_indices=p["anchor_indices"],
-            interpolation_points=n_points,
-            n_total=int(np.asarray(z_traj).shape[0]),
-        )
-        if pidx is not None:
-            payload["traj_particle_indices"] = pidx
-    payload["anchor_indices"] = p["anchor_indices"]
-    payload["anchor_path_order"] = p.get("anchor_path_order", "preserve")
+    add_anchor_fields(payload, p, z_traj)
+
     return payload
 
 

@@ -4,7 +4,7 @@ Application factory: :func:`cryodrgn.dashboard.app.create_app`. HTML templates l
 under ``cryodrgn/dashboard/templates/``; shared CSS/JS under ``static/``. The
 Flask layer stays thin: experiment state and caches are in
 :mod:`cryodrgn.dashboard.context`; numerical and I/O work in sibling modules
-(``plots``, ``preload``, ``particle_explorer``, etc.).
+(``plots_*``, ``preload``, ``particle_explorer``, etc.).
 """
 
 # Agg must be selected before any submodule imports matplotlib.pyplot.

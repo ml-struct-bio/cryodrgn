@@ -10,8 +10,6 @@ import base64
 import os
 import re
 import shlex
-import shutil
-import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
@@ -21,6 +19,7 @@ from cryodrgn.dashboard.data import DashboardExperiment
 from cryodrgn.dashboard.chimerax_animation import (
     LandscapeStaticView,
     chimerax_iso_response_fields,
+    chimerax_view_matrix_camera_arg,
     normalize_chimerax_view_turns,
     nothing_shown_warning,
     render_landscape_cycle_static_views,
@@ -34,7 +33,7 @@ from cryodrgn.dashboard.particle_explorer import (
     _file_stamp,
     eval_vol_options_of,
 )
-from cryodrgn.dashboard.tempdirs import make_tempdir, session_root
+from cryodrgn.dashboard.tempdirs import temporary_folder
 from cryodrgn.mrcfile import MRCHeader, parse_mrc
 from cryodrgn import analysis as cryo_analysis
 
@@ -147,14 +146,12 @@ def _decode_volume_array(exp: DashboardExperiment, row: int) -> np.ndarray:
     n_df = len(exp.plot_df)
     if row < 0 or row >= n_df:
         raise ValueError("Row index out of range.")
-    mrc_dir = make_tempdir(prefix="cryodrgn_vslice_mrc_")
-    try:
+
+    with temporary_folder("cryodrgn_vslice_mrc_") as mrc_dir:
         zsel = exp.z[np.asarray([row], dtype=int)]
         paths = _decode_z_values_to_vol_paths(exp, zsel, mrc_dir)
         vol, _ = parse_mrc(paths[0])
         return apply_reconstruction_window(np.asarray(vol, dtype=np.float32), exp)
-    finally:
-        shutil.rmtree(mrc_dir, ignore_errors=True)
 
 
 def volume_array_b64(vol: np.ndarray) -> str:
@@ -944,8 +941,38 @@ def parse_chimerax_view_turns_from_request(raw_turns) -> list[tuple[str, float]]
             raise ValueError(
                 "view_turns entries must be objects with axis and degrees."
             )
-        parsed.append((str(item.get("axis", "")), float(item.get("degrees", 0))))
+
+        try:
+            degrees = float(item.get("degrees", 0))
+        except (TypeError, ValueError) as err:
+            raise ValueError("view_turns degrees must be numbers.") from err
+        parsed.append((str(item.get("axis", "")), degrees))
     return normalize_chimerax_view_turns(parsed)
+
+
+def view_matrix_text(data: dict) -> str | None:
+    """The ``view_matrix`` text of a request, stripped, or None when it sends none."""
+    raw = data.get("view_matrix")
+    if raw is None:
+        return None
+
+    if not isinstance(raw, str):
+        raise ValueError("view_matrix must be a string.")
+
+    return raw.strip() or None
+
+
+def chimerax_view_of_request(
+    data: dict,
+) -> tuple[str | None, list[tuple[str, float]] | None, float | None]:
+    """The ChimeraX view a request asks for: the camera of its ``view_matrix``, its
+    ``view_turns`` and its ``iso_level``, checked in that order.
+    """
+    return (
+        chimerax_view_matrix_camera_arg(view_matrix_text(data)),
+        parse_chimerax_view_turns_from_request(data.get("view_turns")),
+        parse_iso_level_from_request(data),
+    )
 
 
 def analyze_volumes_chimerax_batch_payload(
@@ -1004,9 +1031,7 @@ def analyze_volumes_chimerax_batch_payload(
     # and the page crops them all to one box.
     turns = list(view_turns) if view_turns else None
     camera = None if turns else view_matrix_camera
-    with tempfile.TemporaryDirectory(
-        prefix="cryodrgn_analyze_cx_png_", dir=session_root()
-    ) as png_dir:
+    with temporary_folder("cryodrgn_analyze_cx_png_") as png_dir:
         views = [
             LandscapeStaticView(
                 mrc_path=entry["path"],

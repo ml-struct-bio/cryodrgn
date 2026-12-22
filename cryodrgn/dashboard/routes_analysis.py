@@ -1,4 +1,8 @@
-"""HTTP routes: pair plot, trajectory creator, landscape vol-PCA APIs."""
+"""HTTP routes: pair plot, trajectory creator, landscape vol-PCA APIs.
+
+What an ``/api/...`` route raises is answered in JSON
+(:func:`route_helpers.json_errors`).
+"""
 
 from __future__ import annotations
 
@@ -32,9 +36,7 @@ from cryodrgn.dashboard.landscape_volpca import (
     save_landscape_animations,
 )
 from cryodrgn.dashboard.chimerax_animation import (
-    ChimeraxUnavailableError,
     chimerax_iso_response_fields,
-    chimerax_view_matrix_camera_arg,
     format_chimerax_view_matrix_display,
     nothing_shown_warning,
     shows_nothing,
@@ -60,22 +62,25 @@ from cryodrgn.dashboard.particle_explorer import (
 )
 from cryodrgn.dashboard.plot_gif_utils import png_base64_frames_to_gif_bytes
 from cryodrgn.dashboard.preload import particle_thumbnail_b64_from_row
-from cryodrgn.dashboard.plots import (
+from cryodrgn.dashboard.plots_pair_grid import (
     pair_grid_figure_aspect_ratio,
     pair_grid_margin_fractions_for_js,
     pair_grid_png_cached,
     pair_grid_skeleton_placeholder_layout,
 )
 from cryodrgn.dashboard.route_helpers import (
-    _add_direct_anchor_pidx,
     _covariate_display_map,
     _parse_color_filter_for_column,
     _parse_optional_discrete_label_colors,
     _parse_pairplot_request,
-    _trajectory_eligibility_error,
     discrete_color_columns_for_exp,
+    int_field,
+    int_list_field,
+    require_trajectory,
 )
 from cryodrgn.dashboard.trajectory import (
+    add_anchor_fields,
+    anchor_path_fields,
     attach_trajectory_marker_colors,
     compute_trajectory_latent_path,
     default_trajectory_endpoints_xy,
@@ -83,17 +88,18 @@ from cryodrgn.dashboard.trajectory import (
     has_umap_columns,
     load_kmeans_center_indices,
     parse_anchor_indices_txt,
-    parse_anchor_path_order,
     parse_trajectory_request_body,
     random_dataset_indices,
     resolve_request_chimerax_volume_colors,
-    trajectory_anchor_mode_params,
     trajectory_anchor_payload_from_indices,
-    trajectory_axes_from_payload,
     trajectory_default_xy_cols,
     trajectory_plot_axis_columns,
     trajectory_shared_json_payload,
     validate_trajectory_plot_axes,
+)
+from cryodrgn.dashboard.volume_slice_viewer import (
+    chimerax_view_of_request,
+    view_matrix_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -154,32 +160,21 @@ def api_pairplot():
     """
     e: DashboardExperiment = g.dashboard_exp
     payload = _request_json_dict()
-    try:
-        color_col, diagonal_emb, upper_style, palette = _parse_pairplot_request(
-            e, payload
-        )
-        color_filter = _parse_color_filter_for_column(color_col, payload)
-        discrete_label_colors = _parse_optional_discrete_label_colors(
-            payload.get("discrete_label_colors")
-        )
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    try:
-        png, cells = pair_grid_png_cached(
-            e,
-            lower_color_col=color_col,
-            diagonal_emb=diagonal_emb,
-            upper_style=upper_style,
-            continuous_palette=palette,
-            color_filter=color_filter,
-            discrete_label_colors=discrete_label_colors,
-            workers=int(current_app.config.get("PRELOAD_CPUS") or 1),
-        )
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("pair grid failed")
-        return jsonify(error=str(err)), 500
+    color_col, diagonal_emb, upper_style, palette = _parse_pairplot_request(e, payload)
+    color_filter = _parse_color_filter_for_column(color_col, payload)
+    discrete_label_colors = _parse_optional_discrete_label_colors(
+        payload.get("discrete_label_colors")
+    )
+    png, cells = pair_grid_png_cached(
+        e,
+        lower_color_col=color_col,
+        diagonal_emb=diagonal_emb,
+        upper_style=upper_style,
+        continuous_palette=palette,
+        color_filter=color_filter,
+        discrete_label_colors=discrete_label_colors,
+        workers=int(current_app.config.get("PRELOAD_CPUS") or 1),
+    )
 
     return jsonify(
         png_b64=base64.standard_b64encode(png).decode("ascii"),
@@ -191,16 +186,11 @@ def api_save_pairplot_png():
     """Write the same pair grid as ``api_pairplot`` to ``analyze.{epoch}/`` on disk."""
     e: DashboardExperiment = g.dashboard_exp
     payload = _request_json_dict()
-    try:
-        color_col, diagonal_emb, upper_style, palette = _parse_pairplot_request(
-            e, payload
-        )
-        color_filter = _parse_color_filter_for_column(color_col, payload)
-        discrete_label_colors = _parse_optional_discrete_label_colors(
-            payload.get("discrete_label_colors")
-        )
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
+    color_col, diagonal_emb, upper_style, palette = _parse_pairplot_request(e, payload)
+    color_filter = _parse_color_filter_for_column(color_col, payload)
+    discrete_label_colors = _parse_optional_discrete_label_colors(
+        payload.get("discrete_label_colors")
+    )
 
     raw_name = str(payload.get("filename") or "zdim_pairplot.png").strip()
     filename = os.path.basename(raw_name) or "zdim_pairplot.png"
@@ -209,25 +199,19 @@ def api_save_pairplot_png():
     out_dir = os.path.join(e.workdir, f"analyze.{e.epoch}")
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, filename)
-    try:
-        # The grid on screen was just made for the same request: usually cached.
-        png, _ = pair_grid_png_cached(
-            e,
-            lower_color_col=color_col,
-            diagonal_emb=diagonal_emb,
-            upper_style=upper_style,
-            continuous_palette=palette,
-            color_filter=color_filter,
-            discrete_label_colors=discrete_label_colors,
-            workers=int(current_app.config.get("PRELOAD_CPUS") or 1),
-        )
-        with open(out_path, "wb") as fh:
-            fh.write(png)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("save pairplot failed")
-        return jsonify(error=str(err)), 500
+    # The grid on screen was just made for the same request: usually cached.
+    png, _ = pair_grid_png_cached(
+        e,
+        lower_color_col=color_col,
+        diagonal_emb=diagonal_emb,
+        upper_style=upper_style,
+        continuous_palette=palette,
+        color_filter=color_filter,
+        discrete_label_colors=discrete_label_colors,
+        workers=int(current_app.config.get("PRELOAD_CPUS") or 1),
+    )
+    with open(out_path, "wb") as fh:
+        fh.write(png)
 
     return jsonify(ok=True, path=out_path, filename=filename)
 
@@ -240,18 +224,14 @@ def api_save_pairplot_png():
 def api_default_trajectory_endpoints():
     """Start/end in plot space along the long axis of the point cloud (see helper)."""
     e: DashboardExperiment = g.dashboard_exp
-    err = _trajectory_eligibility_error(e)
-    if err is not None:
-        return err
+    require_trajectory(e)
     xcol = request.args.get("x", "")
     ycol = request.args.get("y", "")
     if xcol not in e.plot_df.columns or ycol not in e.plot_df.columns:
         return jsonify(error="bad axis column"), 400
-    try:
-        validate_trajectory_plot_axes(e, xcol, ycol)
-        start, end = default_trajectory_endpoints_xy(e, xcol, ycol)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
+
+    validate_trajectory_plot_axes(e, xcol, ycol)
+    start, end = default_trajectory_endpoints_xy(e, xcol, ycol)
 
     return jsonify(ok=True, start=start, end=end)
 
@@ -307,40 +287,49 @@ def trajectory_creator_page():
     )
 
 
+def _save_beside_run(
+    e: DashboardExperiment,
+    raw_out_path: object,
+    default_name: str,
+    ext: str,
+    content: str | bytes,
+):
+    """Write ``content`` where a save request says, a relative path being taken from
+    the run folder; ``default_name`` there when it names no path, ``ext`` added to a
+    name without it. A failure to write is answered with a 500 (:func:`json_errors`).
+    """
+    if raw_out_path is None or str(raw_out_path).strip() == "":
+        path = default_name
+    elif not isinstance(raw_out_path, str):
+        raise ValueError("out_path must be a string path")
+    else:
+        path = raw_out_path.strip()
+
+    if not path.lower().endswith(ext):
+        path += ext
+
+    out_path = os.path.abspath(os.path.join(e.workdir, path))
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    if isinstance(content, str):
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    else:
+        with open(out_path, "wb") as fh:
+            fh.write(content)
+
+    return jsonify(ok=True, path=out_path)
+
+
 def api_trajectory_save_zpath():
     """Write z-path text to a server-side path (defaults to ``workdir/z-path.txt``)."""
     e: DashboardExperiment = g.dashboard_exp
-    err = _trajectory_eligibility_error(e)
-    if err is not None:
-        return err
+    require_trajectory(e)
     data = _request_json_dict()
     txt = data.get("z_path_txt")
     if not isinstance(txt, str):
         return jsonify(error="z_path_txt must be a string"), 400
-    raw_out_path = data.get("out_path")
-    if raw_out_path is None or str(raw_out_path).strip() == "":
-        out_path = os.path.join(os.path.abspath(e.workdir), "z-path.txt")
-    else:
-        if not isinstance(raw_out_path, str):
-            return jsonify(error="out_path must be a string path"), 400
-        req_path = raw_out_path.strip()
-        if not req_path:
-            return jsonify(error="out_path must not be empty"), 400
-        if not req_path.lower().endswith(".txt"):
-            req_path = req_path + ".txt"
-        if os.path.isabs(req_path):
-            out_path = os.path.abspath(req_path)
-        else:
-            out_path = os.path.abspath(os.path.join(e.workdir, req_path))
-    out_dir = os.path.dirname(out_path) or os.path.abspath(e.workdir)
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(txt)
-    except OSError as err:
-        return jsonify(error=str(err)), 500
 
-    return jsonify(ok=True, path=out_path)
+    return _save_beside_run(e, data.get("out_path"), "z-path.txt", ".txt", txt)
 
 
 def api_trajectory_save_volumes():
@@ -349,9 +338,7 @@ def api_trajectory_save_volumes():
     (``volume_order``, :func:`save_cached_volumes_to_dir`).
     """
     e: DashboardExperiment = g.dashboard_exp
-    err = _trajectory_eligibility_error(e)
-    if err is not None:
-        return err
+    require_trajectory(e)
     data = _request_json_dict()
     token = str(data.get("volume_cache_id", "") or "").strip()
     out_dir = str(data.get("out_dir", "") or "").strip()
@@ -361,44 +348,33 @@ def api_trajectory_save_volumes():
     if not out_dir:
         return jsonify(error="Choose an output folder."), 400
 
-    try:
-        from cryodrgn.dashboard.volume_slice_viewer import (
-            discover_analyze_volume_catalog,
-        )
+    from cryodrgn.dashboard.volume_slice_viewer import discover_analyze_volume_catalog
 
-        out_dir = requested_path(out_dir)
-        volume_order = data.get("volume_order")
-        analyze_volumes = {}
-        if isinstance(volume_order, list) and any(
-            isinstance(i, str) for i in volume_order
-        ):
-            analyze_volumes = {
-                entry["id"]: entry
-                for entry in discover_analyze_volume_catalog(e)
-                if entry.get("path")
-            }
+    out_dir = requested_path(out_dir)
+    volume_order = data.get("volume_order")
+    analyze_volumes = {}
+    if isinstance(volume_order, list) and any(isinstance(i, str) for i in volume_order):
+        analyze_volumes = {
+            entry["id"]: entry
+            for entry in discover_analyze_volume_catalog(e)
+            if entry.get("path")
+        }
 
-        saved = save_cached_volumes_to_dir(
-            token,
-            out_dir,
-            filename_prefix="trajectory_volume",
-            volume_order=volume_order,
-            analyze_volumes=analyze_volumes,
-        )
+    saved = save_cached_volumes_to_dir(
+        token,
+        out_dir,
+        filename_prefix="trajectory_volume",
+        volume_order=volume_order,
+        analyze_volumes=analyze_volumes,
+    )
 
-        return jsonify(ok=True, out_dir=out_dir, files=saved, n_saved=len(saved))
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except OSError as err:
-        return jsonify(error=str(err)), 500
+    return jsonify(ok=True, out_dir=out_dir, files=saved, n_saved=len(saved))
 
 
 def api_trajectory_save_gif():
     """Assemble trajectory ChimeraX PNG frames into a GIF and write server-side."""
     e: DashboardExperiment = g.dashboard_exp
-    err = _trajectory_eligibility_error(e)
-    if err is not None:
-        return err
+    require_trajectory(e)
     data = _request_json_dict()
     raw_frames = data.get("images")
     if raw_frames is None:
@@ -419,62 +395,10 @@ def api_trajectory_save_gif():
     if fps <= 0 or fps > 60:
         return jsonify(error="fps must be between 0 and 60."), 400
     duration_ms = max(1, int(round(1000.0 / fps)))
+    gif_bytes = png_base64_frames_to_gif_bytes(str_frames, durations_ms=duration_ms)
 
-    try:
-        gif_bytes = png_base64_frames_to_gif_bytes(str_frames, durations_ms=duration_ms)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except RuntimeError as err:
-        return jsonify(error=str(err)), 500
-    except Exception as err:
-        logger.exception("trajectory GIF assembly failed")
-        return jsonify(error=str(err)), 500
-
-    raw_out_path = data.get("out_path")
-    if raw_out_path is None or str(raw_out_path).strip() == "":
-        out_path = os.path.join(os.path.abspath(e.workdir), "trajectory.gif")
-    else:
-        if not isinstance(raw_out_path, str):
-            return jsonify(error="out_path must be a string path"), 400
-        req_path = raw_out_path.strip()
-        if not req_path:
-            return jsonify(error="out_path must not be empty"), 400
-        if not req_path.lower().endswith(".gif"):
-            req_path = req_path + ".gif"
-        if os.path.isabs(req_path):
-            out_path = os.path.abspath(req_path)
-        else:
-            out_path = os.path.abspath(os.path.join(e.workdir, req_path))
-    out_dir = os.path.dirname(out_path) or os.path.abspath(e.workdir)
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-        with open(out_path, "wb") as fh:
-            fh.write(gif_bytes)
-    except OSError as err:
-        return jsonify(error=str(err)), 500
-
-    return jsonify(ok=True, path=out_path)
-
-
-def _trajectory_anchor_driven_json(
-    e: DashboardExperiment, anchor_indices: list[int], data: dict
-):
-    """Shared tail for k-means/random/import anchor endpoints."""
-    xcol, ycol = trajectory_axes_from_payload(e, data)
-    mode, n_points, max_neighbors, avg_neighbors = trajectory_anchor_mode_params(data)
-    anchor_path_order = parse_anchor_path_order(data)
-    return jsonify(
-        trajectory_anchor_payload_from_indices(
-            e,
-            anchor_indices,
-            xcol,
-            ycol,
-            mode=mode,
-            n_points=n_points,
-            max_neighbors=max_neighbors,
-            avg_neighbors=avg_neighbors,
-            anchor_path_order=anchor_path_order,
-        )
+    return _save_beside_run(
+        e, data.get("out_path"), "trajectory.gif", ".gif", gif_bytes
     )
 
 
@@ -482,9 +406,7 @@ def api_trajectory_import_anchors():
     """Import anchor indices from a server-side ``.txt`` path."""
     e: DashboardExperiment = g.dashboard_exp
 
-    err = _trajectory_eligibility_error(e)
-    if err is not None:
-        return err
+    require_trajectory(e)
 
     data = _request_json_dict()
     server_path = str(data.get("server_path", "") or "").strip()
@@ -493,24 +415,20 @@ def api_trajectory_import_anchors():
     if not server_path.lower().endswith(".txt"):
         return jsonify(error="select a .txt file"), 400
 
-    try:
-        abs_path = requested_path(server_path)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
+    abs_path = requested_path(server_path)
 
     if not os.path.isfile(abs_path):
         return jsonify(error="file not found on server"), 400
 
-    try:
-        from pathlib import Path as _Path
+    from pathlib import Path as _Path
 
-        anchor_indices = parse_anchor_indices_txt(_Path(abs_path).read_bytes())
-        return _trajectory_anchor_driven_json(e, anchor_indices, data)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("trajectory anchor import failed")
-        return jsonify(error=str(err)), 500
+    anchor_indices = parse_anchor_indices_txt(_Path(abs_path).read_bytes())
+
+    return jsonify(
+        trajectory_anchor_payload_from_indices(
+            e, anchor_indices, anchor_path_fields(e, data)
+        )
+    )
 
 
 def api_list_server_files():
@@ -531,10 +449,7 @@ def api_list_server_files():
         allowed_exts = {".txt"}
     root = os.path.abspath(e.workdir)
     if req_dir:
-        try:
-            browse = requested_path(req_dir)
-        except ValueError as err:
-            return jsonify(error=str(err)), 400
+        browse = requested_path(req_dir)
     else:
         analyze_dir = os.path.join(root, f"analyze.{e.epoch}")
         browse = analyze_dir if os.path.isdir(analyze_dir) else root
@@ -560,40 +475,23 @@ def api_list_server_files():
 def api_trajectory_kmeans_centers():
     """Load ``kmeansK/centers_ind.txt`` for the current ``analyze.N``."""
     e: DashboardExperiment = g.dashboard_exp
-    err = _trajectory_eligibility_error(e)
-    if err is not None:
-        return err
+    require_trajectory(e)
 
-    try:
-        from cryodrgn.dashboard.volume_slice_viewer import (
-            kmeans_volume_ids_for_anchor_indices,
-        )
+    from cryodrgn.dashboard.volume_slice_viewer import (
+        kmeans_volume_ids_for_anchor_indices,
+    )
 
-        data = _request_json_dict()
-        xcol, ycol = trajectory_axes_from_payload(e, data)
-        mode, n_points, max_neighbors, avg_neighbors = trajectory_anchor_mode_params(
-            data
-        )
-        payload = trajectory_anchor_payload_from_indices(
-            e,
-            load_kmeans_center_indices(e),
-            xcol,
-            ycol,
-            mode=mode,
-            n_points=n_points,
-            max_neighbors=max_neighbors,
-            avg_neighbors=avg_neighbors,
-            anchor_path_order=parse_anchor_path_order(data),
-        )
-        vol_ids = kmeans_volume_ids_for_anchor_indices(e, payload["anchor_indices"])
-        if vol_ids:
-            payload["kmeans_volume_ids"] = vol_ids
-        return jsonify(payload)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("trajectory k-means centers failed")
-        return jsonify(error=str(err)), 500
+    data = _request_json_dict()
+    # A bad axis or mode is refused before the centres are read.
+    fields = anchor_path_fields(e, data)
+    payload = trajectory_anchor_payload_from_indices(
+        e, load_kmeans_center_indices(e), fields
+    )
+    vol_ids = kmeans_volume_ids_for_anchor_indices(e, payload["anchor_indices"])
+    if vol_ids:
+        payload["kmeans_volume_ids"] = vol_ids
+
+    return jsonify(payload)
 
 
 def api_trajectory_random_indices():
@@ -607,107 +505,81 @@ def api_trajectory_random_indices():
       client can place waypoints that are absent from the scatter subsample
     """
     e: DashboardExperiment = g.dashboard_exp
-    err = _trajectory_eligibility_error(e)
-    if err is not None:
-        return err
+    require_trajectory(e)
 
+    data = _request_json_dict()
+    raw_count = data.get("count", 10)
     try:
-        data = _request_json_dict()
-        raw_count = data.get("count", 10)
-        try:
-            count = max(0, int(raw_count))
-        except (TypeError, ValueError):
-            return jsonify(error="count must be an integer."), 400
-        exclude: list[int] = []
-        raw_exclude = data.get("exclude_indices")
-        if raw_exclude is not None:
-            if not isinstance(raw_exclude, list):
-                return jsonify(error="exclude_indices must be a list of integers."), 400
-            try:
-                exclude = [int(i) for i in raw_exclude]
-            except (TypeError, ValueError):
-                return jsonify(error="exclude_indices must be a list of integers."), 400
-        indices = random_dataset_indices(e, count, exclude=exclude)
-        payload: dict = {"ok": True, "indices": indices, "anchor_indices": indices}
-        xcol = data.get("x")
-        ycol = data.get("y")
-        if (
-            indices
-            and isinstance(xcol, str)
-            and isinstance(ycol, str)
-            and xcol in e.plot_df.columns
-            and ycol in e.plot_df.columns
-        ):
-            coords = e.plot_df[[xcol, ycol]].to_numpy(dtype=float, copy=False)
-            xy_out: list[list[float]] = []
-            for idx in indices:
-                ri = int(idx)
-                if 0 <= ri < len(coords):
-                    xy_out.append([float(coords[ri, 0]), float(coords[ri, 1])])
-                else:
-                    xy_out = []
-                    break
-            if len(xy_out) == len(indices):
-                payload["xy"] = xy_out
-        return jsonify(payload)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("trajectory random indices failed")
-        return jsonify(error=str(err)), 500
+        count = max(0, int(raw_count))
+    except (TypeError, ValueError):
+        return jsonify(error="count must be an integer."), 400
+    exclude = int_list_field(data, "exclude_indices") or []
+    indices = random_dataset_indices(e, count, exclude=exclude)
+    payload: dict = {"ok": True, "indices": indices, "anchor_indices": indices}
+    xcol = data.get("x")
+    ycol = data.get("y")
+    if (
+        indices
+        and isinstance(xcol, str)
+        and isinstance(ycol, str)
+        and xcol in e.plot_df.columns
+        and ycol in e.plot_df.columns
+    ):
+        coords = e.plot_df[[xcol, ycol]].to_numpy(dtype=float, copy=False)
+        xy_out: list[list[float]] = []
+        for idx in indices:
+            ri = int(idx)
+            if 0 <= ri < len(coords):
+                xy_out.append([float(coords[ri, 0]), float(coords[ri, 1])])
+            else:
+                xy_out = []
+                break
+
+        if len(xy_out) == len(indices):
+            payload["xy"] = xy_out
+
+    return jsonify(payload)
 
 
 def api_trajectory_coords():
     """Latent z along the trajectory line (no ChimeraX / volume decode)."""
     e: DashboardExperiment = g.dashboard_exp
-    err = _trajectory_eligibility_error(e)
-    if err is not None:
-        return err
+    require_trajectory(e)
 
-    try:
-        data = _request_json_dict()
-        p = parse_trajectory_request_body(e, data)
-        discrete_label_colors = _parse_optional_discrete_label_colors(
-            data.get("discrete_label_colors")
-        )
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    try:
-        z_traj, traj_rows, traj_xy = compute_trajectory_latent_path(e, p)
-        payload = trajectory_shared_json_payload(
-            e,
-            z_traj,
-            traj_rows,
-            traj_xy,
-            mode=p["mode"],
-            n_points=p["n_points"],
-            xcol=p["xcol"],
-            ycol=p["ycol"],
-            color_col=str(data.get("color") or "none"),
-            continuous_palette=data.get("palette"),
-            discrete_label_colors=discrete_label_colors,
-            z_rows=p.get("z_rows"),
-        )
-        _add_direct_anchor_pidx(payload, p, z_traj, e)
-        attach_trajectory_marker_colors(
-            e,
-            payload,
-            str(data.get("color") or "none"),
-            continuous_palette=data.get("palette"),
-            discrete_label_colors=discrete_label_colors,
-        )
-        return jsonify(payload)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("trajectory coords failed")
-        return jsonify(error=str(err)), 500
+    data = _request_json_dict()
+    p = parse_trajectory_request_body(e, data)
+    discrete_label_colors = _parse_optional_discrete_label_colors(
+        data.get("discrete_label_colors")
+    )
+    z_traj, traj_rows, traj_xy = compute_trajectory_latent_path(e, p)
+    payload = trajectory_shared_json_payload(
+        e,
+        z_traj,
+        traj_rows,
+        traj_xy,
+        mode=p["mode"],
+        n_points=p["n_points"],
+        xcol=p["xcol"],
+        ycol=p["ycol"],
+        color_col=str(data.get("color") or "none"),
+        continuous_palette=data.get("palette"),
+        discrete_label_colors=discrete_label_colors,
+        z_rows=p.get("z_rows"),
+    )
+    add_anchor_fields(payload, p, z_traj)
+    attach_trajectory_marker_colors(
+        e,
+        payload,
+        str(data.get("color") or "none"),
+        continuous_palette=data.get("palette"),
+        discrete_label_colors=discrete_label_colors,
+    )
+
+    return jsonify(payload)
 
 
 def api_trajectory_volumes_decode_progress():
     """Poll GPU volume-decode progress for an in-flight trajectory request."""
-    from flask import request
-
     token = str(request.args.get("job_id", "") or "").strip()
     if not token:
         return jsonify(ok=False, error="Missing job_id."), 400
@@ -721,8 +593,6 @@ def api_trajectory_volumes_decode_progress():
 
 def api_trajectory_volumes_partial():
     """Poll partially rendered ChimeraX images during an in-flight volume job."""
-    from flask import request
-
     token = str(request.args.get("job_id", "") or "").strip()
     if not token:
         return jsonify(ok=False, error="Missing job_id."), 400
@@ -734,9 +604,7 @@ def api_trajectory_volumes_partial():
 
 def api_trajectory_volumes():
     e: DashboardExperiment = g.dashboard_exp
-    err = _trajectory_eligibility_error(e)
-    if err is not None:
-        return err
+    require_trajectory(e)
 
     progress_token: str | None = None
     # The volumes a decode keeps of the decode before it, until its cache has them.
@@ -766,12 +634,9 @@ def api_trajectory_volumes():
             if isinstance(first, bool) or not isinstance(first, int) or first < 0:
                 return jsonify(error="first must be a whole number, 0 or more."), 400
 
-            try:
-                vol_payloads, total = trajectory_volume_b64_list_from_cache(
-                    cache_token, e, first=first
-                )
-            except ValueError as err:
-                return jsonify(error=str(err)), 400
+            vol_payloads, total = trajectory_volume_b64_list_from_cache(
+                cache_token, e, first=first
+            )
             payload = {
                 "ok": True,
                 "volumes": vol_payloads,
@@ -801,55 +666,16 @@ def api_trajectory_volumes():
                     jsonify(error="Missing volume_cache_id. Generate volumes first."),
                     400,
                 )
-            cc = int(data.get("chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL))
-            view_matrix_camera = None
-            raw_vm = data.get("view_matrix")
-            if raw_vm is not None:
-                if not isinstance(raw_vm, str):
-                    return jsonify(error="view_matrix must be a string."), 400
-                raw_vm = raw_vm.strip()
-                if raw_vm:
-                    try:
-                        view_matrix_camera = chimerax_view_matrix_camera_arg(raw_vm)
-                    except ValueError as err:
-                        return jsonify(error=str(err)), 400
-            view_turns = None
-            iso_level = None
-            try:
-                from cryodrgn.dashboard.volume_slice_viewer import (
-                    parse_chimerax_view_turns_from_request,
-                    parse_iso_level_from_request,
-                )
-
-                if data.get("view_turns") is not None:
-                    view_turns = parse_chimerax_view_turns_from_request(
-                        data.get("view_turns")
-                    )
-                iso_level = parse_iso_level_from_request(data)
-            except ValueError as err:
-                return jsonify(error=str(err)), 400
-            volume_colors = None
+            cc = int_field(data, "chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL)
+            view_matrix_camera, view_turns, iso_level = chimerax_view_of_request(data)
             # The volumes to draw, each by its place in the decode: a page whose path
             # no longer has every decoded volume, or that needs some of them drawn.
             cache_indices = data.get("cache_indices")
-            try:
-                slot_indices = volume_cache_slot_indices(cache_token, cache_indices)
-            except ValueError as err:
-                return jsonify(error=str(err)), 400
-            try:
-                discrete_label_colors = _parse_optional_discrete_label_colors(
-                    data.get("discrete_label_colors")
-                )
-            except ValueError as err:
-                return jsonify(error=str(err)), 400
-            # Re-parse into a mutable copy so colour helpers see validated overrides.
-            color_data = dict(data)
-            if discrete_label_colors is not None:
-                color_data["discrete_label_colors"] = discrete_label_colors
+            slot_indices = volume_cache_slot_indices(cache_token, cache_indices)
+            # Refused as in a decode; a redraw's colours come from volume_colors.
+            _parse_optional_discrete_label_colors(data.get("discrete_label_colors"))
             volume_colors = resolve_request_chimerax_volume_colors(
-                e,
-                color_data,
-                slot_indices=list(slot_indices) if slot_indices else None,
+                data, slot_indices=list(slot_indices) if slot_indices else None
             )
             blobs, vm = rerender_chimerax_pngs_from_volume_cache(
                 cache_token,
@@ -929,7 +755,7 @@ def api_trajectory_volumes():
         if kept is not None:
             held_dir = hold_cached_volumes(kept[0], kept[1])
 
-        cc = int(data.get("chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL))
+        cc = int_field(data, "chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL)
         progress_display_total = None
         raw_djt = data.get("decode_job_total")
         if raw_djt is not None:
@@ -937,38 +763,11 @@ def api_trajectory_volumes():
                 progress_display_total = max(0, int(raw_djt))
             except (TypeError, ValueError):
                 return jsonify(error="decode_job_total must be an integer."), 400
-        view_matrix_camera = None
-        raw_vm = data.get("view_matrix")
-        if raw_vm is not None:
-            if not isinstance(raw_vm, str):
-                return jsonify(error="view_matrix must be a string."), 400
-            raw_vm = raw_vm.strip()
-            if raw_vm:
-                try:
-                    view_matrix_camera = chimerax_view_matrix_camera_arg(raw_vm)
-                except ValueError as err:
-                    return jsonify(error=str(err)), 400
-        view_turns = None
-        iso_level = None
-        try:
-            from cryodrgn.dashboard.volume_slice_viewer import (
-                parse_chimerax_view_turns_from_request,
-                parse_iso_level_from_request,
-            )
 
-            if data.get("view_turns") is not None:
-                view_turns = parse_chimerax_view_turns_from_request(
-                    data.get("view_turns")
-                )
-            iso_level = parse_iso_level_from_request(data)
-        except ValueError as err:
-            return jsonify(error=str(err)), 400
-        try:
-            discrete_label_colors = _parse_optional_discrete_label_colors(
-                data.get("discrete_label_colors")
-            )
-        except ValueError as err:
-            return jsonify(error=str(err)), 400
+        view_matrix_camera, view_turns, iso_level = chimerax_view_of_request(data)
+        discrete_label_colors = _parse_optional_discrete_label_colors(
+            data.get("discrete_label_colors")
+        )
         payload = trajectory_shared_json_payload(
             e,
             z_traj,
@@ -982,7 +781,7 @@ def api_trajectory_volumes():
             continuous_palette=data.get("palette"),
             discrete_label_colors=discrete_label_colors,
         )
-        _add_direct_anchor_pidx(payload, p, z_traj, e)
+        add_anchor_fields(payload, p, z_traj)
         # As in api_trajectory_coords: anchors between added points have colours too.
         attach_trajectory_marker_colors(
             e,
@@ -992,16 +791,8 @@ def api_trajectory_volumes():
             discrete_label_colors=discrete_label_colors,
         )
         if render_backend == "chimerax":
-            color_data = dict(data)
-            if discrete_label_colors is not None:
-                color_data["discrete_label_colors"] = discrete_label_colors
             volume_colors = resolve_request_chimerax_volume_colors(
-                e,
-                color_data,
-                traj_rows=(
-                    [int(r) for r in traj_rows] if traj_rows is not None else None
-                ),
-                traj_particle_indices=payload.get("traj_particle_indices"),
+                data,
                 slot_indices=(list(decode_slot_indices) if partial_decode else None),
                 marker_colors=payload.get("traj_marker_colors"),
             )
@@ -1091,13 +882,6 @@ def api_trajectory_volumes():
                 particle_thumbnail_b64_from_row(e, int(r)) for r in traj_rows
             ]
         return jsonify(payload)
-    except ChimeraxUnavailableError as err:
-        return jsonify(error=str(err), need_chimerax=True), 503
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("trajectory volume generation failed")
-        return jsonify(error=str(err)), 500
     finally:
         if held_dir:
             shutil.rmtree(held_dir, ignore_errors=True)
@@ -1187,8 +971,8 @@ def api_landscape_volpca_scatter():
             400,
         )
     else:
-        axis_x = f"pc:{int(request.args.get('pc_x', '0'))}"
-        axis_y = f"pc:{int(request.args.get('pc_y', '1'))}"
+        axis_x = f"pc:{int_field(request.args, 'pc_x', 0)}"
+        axis_y = f"pc:{int_field(request.args, 'pc_y', 1)}"
     # Only the two sentinels are case-insensitive: covariate columns keep the exact
     # names ``landscape_color_options`` advertises, so lower-casing them here would
     # reject every mixed-case column (UMAP1, PC1, ...) the colour menu offers.
@@ -1220,11 +1004,6 @@ def api_landscape_volpca_scatter():
         )
     except FileNotFoundError as err:
         return jsonify(error=str(err)), 400
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("landscape volpca scatter failed")
-        return jsonify(error=str(err)), 500
 
     return Response(js, mimetype="application/json")
 
@@ -1246,9 +1025,9 @@ def api_landscape_volpca_generate_animations():
     except (TypeError, ValueError):
         return jsonify(error="vol_indices must be integers."), 400
     mode = str(data.get("mode") or "cycle").strip().lower()
-    gf = int(data.get("gif_frames", LANDSCAPE_SKETCH_GIF_FRAMES_DEFAULT))
-    cc = int(data.get("chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL))
-    cf = int(data.get("cycle_frames_per_vol", 8))
+    gf = int_field(data, "gif_frames", LANDSCAPE_SKETCH_GIF_FRAMES_DEFAULT)
+    cc = int_field(data, "chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL)
+    cf = int_field(data, "cycle_frames_per_vol", 8)
     plot_color_raw = str(data.get("color_mode") or data.get("color") or "none").strip()
     pcm_lower = plot_color_raw.lower()
     if pcm_lower == "none":
@@ -1275,11 +1054,8 @@ def api_landscape_volpca_generate_animations():
             jsonify(error="view_rotations must be an object with x, y, and z degrees."),
             400,
         )
-    view_matrix = data.get("view_matrix")
-    if view_matrix is not None and not isinstance(view_matrix, str):
-        return jsonify(error="view_matrix must be a string."), 400
-    if view_matrix is not None:
-        view_matrix = str(view_matrix).strip() or None
+
+    view_matrix = view_matrix_text(data)
     # The letters the page shows for the volumes, so that the previews carry them.
     vol_labels_raw = data.get("vol_labels")
     vol_labels = None
@@ -1293,50 +1069,43 @@ def api_landscape_volpca_generate_animations():
         if any(not label or len(label) > 4 for label in vol_labels.values()):
             return jsonify(error="vol_labels must map volume numbers to letters."), 400
 
-    try:
-        t0 = time.perf_counter()
-        token, files, rendered_vol_indices = generate_landscape_volume_animations(
-            landscape_dir,
-            vol_indices,
-            exp=e,
-            mode=mode,
-            gif_frames=gf,
-            chimerax_cpus=cc,
-            cycle_frames_per_vol=cf,
-            color_mode=cm,
-            plot_color_mode=pcm,
-            continuous_palette=palette,
-            reuse_rotate_keyframes_token=reuse_tok,
-            view_rotations=view_rotations,
-            view_matrix=view_matrix,
-            vol_labels=vol_labels,
-        )
-        items = animation_payload_b64(token)
-        view_matrix = next(
-            (it.get("view_matrix") for it in items if it.get("view_matrix")),
-            None,
-        )
-        elapsed_s = time.perf_counter() - t0
-        white = [label for f in files for label in f.get("nothing_shown", ())]
-        warning = {"warning": nothing_shown_warning(white)} if white else {}
-        return jsonify(
-            ok=True,
-            token=token,
-            items=items,
-            landscape_epoch=le,
-            duration_s=int(round(elapsed_s)),
-            rendered_vol_indices=rendered_vol_indices,
-            batch_mode=mode,
-            view_matrix=view_matrix,
-            **warning,
-        )
-    except ChimeraxUnavailableError as err:
-        return jsonify(error=str(err), need_chimerax=True), 503
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("landscape volpca animation generate failed")
-        return jsonify(error=str(err)), 500
+    t0 = time.perf_counter()
+    token, files, rendered_vol_indices = generate_landscape_volume_animations(
+        landscape_dir,
+        vol_indices,
+        exp=e,
+        mode=mode,
+        gif_frames=gf,
+        chimerax_cpus=cc,
+        cycle_frames_per_vol=cf,
+        color_mode=cm,
+        plot_color_mode=pcm,
+        continuous_palette=palette,
+        reuse_rotate_keyframes_token=reuse_tok,
+        view_rotations=view_rotations,
+        view_matrix=view_matrix,
+        vol_labels=vol_labels,
+    )
+    items = animation_payload_b64(token)
+    view_matrix = next(
+        (it.get("view_matrix") for it in items if it.get("view_matrix")),
+        None,
+    )
+    elapsed_s = time.perf_counter() - t0
+    white = [label for f in files for label in f.get("nothing_shown", ())]
+    warning = {"warning": nothing_shown_warning(white)} if white else {}
+
+    return jsonify(
+        ok=True,
+        token=token,
+        items=items,
+        landscape_epoch=le,
+        duration_s=int(round(elapsed_s)),
+        rendered_vol_indices=rendered_vol_indices,
+        batch_mode=mode,
+        view_matrix=view_matrix,
+        **warning,
+    )
 
 
 def api_landscape_volpca_save_animations():
@@ -1355,16 +1124,11 @@ def api_landscape_volpca_save_animations():
         return jsonify(error="out_dir must be a string or omitted."), 400
 
     out_dir = (out_dir or "").strip()
-    try:
-        paths = save_landscape_animations(
-            token,
-            requested_path(out_dir) if out_dir else None,
-            exp=e,
-            landscape_epoch=le,
-        )
-        return jsonify(ok=True, paths=paths)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("landscape volpca save animations failed")
-        return jsonify(error=str(err)), 500
+    paths = save_landscape_animations(
+        token,
+        requested_path(out_dir) if out_dir else None,
+        exp=e,
+        landscape_epoch=le,
+    )
+
+    return jsonify(ok=True, paths=paths)

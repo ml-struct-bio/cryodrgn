@@ -219,9 +219,8 @@ def attach_landscape_nearest_sketch_vol_column(
     if not vol_pc_cols:
         return base
     centers = load_vol_pca_matrix(landscape_dir, k_sketch)
-    sorted_vols = kmeans_sorted_vol_indices(kmeans_dir)
     n = int(centers.shape[0])
-    vol_ids = sorted_vols[:n] if len(sorted_vols) >= n else sorted_vols
+    vol_ids = kmeans_sorted_vol_indices(kmeans_dir)[:n]
     if len(vol_ids) < n:
         return base
     d_plot = len(vol_pc_cols)

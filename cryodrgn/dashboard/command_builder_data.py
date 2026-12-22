@@ -16,14 +16,19 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 from typing import Any
 
+from jinja2 import Environment
 from markupsafe import Markup
 
 from cryodrgn.dashboard.command_builder_cli_help import (
+    COMMAND_KEYS,
     attach_help_to_groups,
+    jinja_arg_display_name,
     load_cli_defaults_maps,
     load_cli_help_maps,
+    load_command_module_docstrings,
     resolved_help_for_flag,
 )
 
@@ -41,6 +46,10 @@ Arg = dict[str, Any]
 Group = dict[str, Any]
 
 Schema = dict[str, list[Group]]
+
+# The help texts and the defaults of each command's options, read from its source.
+_cli_help = load_cli_help_maps()
+_cli_defaults = load_cli_defaults_maps()
 
 
 def default_outdir_for_command(cmd: str, workdir: str | None = None) -> str:
@@ -819,8 +828,8 @@ def _build_abinit_het_old_groups() -> list[Group]:
             "ahet_domain": {"default": "hartley"},
         },
     )
-    hm = load_cli_help_maps().get("abinit_het_old", {})
-    return _filter_groups_to_help_map(groups, hm)
+
+    return _filter_groups_to_help_map(groups, _cli_help.get("abinit_het_old", {}))
 
 
 def _build_abinit_homo_old_groups() -> list[Group]:
@@ -878,8 +887,8 @@ def _build_abinit_homo_old_groups() -> list[Group]:
             "ahom_domain": {"default": "hartley"},
         },
     )
-    hm = load_cli_help_maps().get("abinit_homo_old", {})
-    return _filter_groups_to_help_map(groups, hm)
+
+    return _filter_groups_to_help_map(groups, _cli_help.get("abinit_homo_old", {}))
 
 
 ABINIT_HET_OLD_GROUPS: list[Group] = _build_abinit_het_old_groups()
@@ -1028,18 +1037,7 @@ COMMAND_BUILDER_MANUSCRIPT_LABELS: dict[str, str] = {
     "train_dec": "cryoDRGN-AI\nmanuscript",
 }
 
-COMMAND_BUILDER_COMMAND_KEYS: tuple[str, ...] = (
-    "abinit",
-    "abinit_het_old",
-    "abinit_homo_old",
-    "train_vae",
-    "train_nn",
-    "train_dec",
-    "backproject_voxel",
-    "analyze",
-    "analyze_landscape",
-    "analyze_landscape_full",
-)
+COMMAND_BUILDER_COMMAND_KEYS: tuple[str, ...] = COMMAND_KEYS
 
 COMMAND_BUILDER_SCHEMA: Schema = {
     "abinit": ABINIT_GROUPS,
@@ -1058,9 +1056,6 @@ COMMAND_BUILDER_BATCH_SIZE_ARG_IDS: dict[str, list[str]] = {
     cmd: batch_size_arg_ids_for_command(cmd) for cmd in COMMAND_BUILDER_COMMAND_KEYS
 }
 
-_cli_help = load_cli_help_maps()
-_cli_defaults = load_cli_defaults_maps()
-
 
 def _attach_help(cmd: str, groups: list[Group]) -> None:
     attach_help_to_groups(
@@ -1070,16 +1065,9 @@ def _attach_help(cmd: str, groups: list[Group]) -> None:
     )
 
 
-_attach_help("abinit", ABINIT_GROUPS)
-_attach_help("abinit_het_old", ABINIT_HET_OLD_GROUPS)
-_attach_help("abinit_homo_old", ABINIT_HOMO_OLD_GROUPS)
-_attach_help("train_vae", TRAIN_VAE_GROUPS)
-_attach_help("train_nn", TRAIN_NN_GROUPS)
-_attach_help("train_dec", TRAIN_DEC_GROUPS)
-_attach_help("backproject_voxel", BACKPROJECT_VOXEL_GROUPS)
-_attach_help("analyze", ANALYZE_GROUPS)
-_attach_help("analyze_landscape", ANALYZE_LANDSCAPE_GROUPS)
-_attach_help("analyze_landscape_full", ANALYZE_LANDSCAPE_FULL_GROUPS)
+for _cmd, _groups in COMMAND_BUILDER_SCHEMA.items():
+    _attach_help(_cmd, _groups)
+
 attach_group_descriptions(COMMAND_BUILDER_SCHEMA)
 
 #: The fields each command reads only in tilt mode (its code ignores them, or refuses
@@ -1184,144 +1172,163 @@ def _required_field_titles(
     return out
 
 
+# The fields that the template draws for each command itself (its required row and
+# its dataset column), titled with the help of an option: the prefix of their ids, and
+# for each id's suffix its option, or the options whose first help is taken. The seven
+# commands that read particles have the same three dataset fields.
+_OUT = ("-o", "--outdir")
+_DATASET = {"ctf": "--ctf", "datadir": "--datadir", "ind": "--ind"}
+_REQUIRED_FIELDS: dict[str, tuple[str, dict[str, str | tuple[str, ...]]]] = {
+    "abinit": (
+        "ab",
+        {"particles": "particles", "out": _OUT, "zdim": "--zdim", **_DATASET},
+    ),
+    "abinit_het_old": (
+        "ahet",
+        {"particles": "particles", "out": _OUT, "zdim": "--zdim", **_DATASET},
+    ),
+    "abinit_homo_old": ("ahom", {"particles": "particles", "out": _OUT, **_DATASET}),
+    "train_vae": (
+        "vae",
+        {
+            "particles": "particles",
+            "out": _OUT,
+            "poses": "--poses",
+            "zdim": "--zdim",
+            **_DATASET,
+        },
+    ),
+    "train_nn": (
+        "nn",
+        {"particles": "particles", "out": _OUT, "poses": "--poses", **_DATASET},
+    ),
+    "train_dec": (
+        "dec",
+        {
+            "particles": "particles",
+            "out": _OUT,
+            "poses": "--poses",
+            "zdim": "--zdim",
+            **_DATASET,
+        },
+    ),
+    "backproject_voxel": (
+        "bpv",
+        {"particles": "particles", "out": _OUT, "poses": "--poses", **_DATASET},
+    ),
+    "analyze": ("ana", {"workdir": "workdir", "epoch": "epoch", "out": _OUT}),
+    "analyze_landscape": (
+        "alsc",
+        {"workdir": "workdir", "epoch": "epoch", "out": _OUT},
+    ),
+    "analyze_landscape_full": (
+        "alfull",
+        {
+            "workdir": "workdir",
+            "epoch": "epoch",
+            "out": _OUT,
+            "landscape_dir": "--landscape-dir",
+        },
+    ),
+}
+
+
 def _build_required_field_titles() -> dict[str, str]:
-    r: dict[str, str] = {}
-    r.update(
-        _required_field_titles(
-            _cli_help.get("abinit", {}),
-            _cli_defaults.get("abinit", {}),
-            {
-                "ab_particles": "particles",
-                "ab_out": ("-o", "--outdir"),
-                "ab_zdim": "--zdim",
-            },
-        ),
-    )
-    r.update(
-        _required_field_titles(
-            _cli_help.get("abinit_het_old", {}),
-            _cli_defaults.get("abinit_het_old", {}),
-            {
-                "ahet_particles": "particles",
-                "ahet_out": ("-o", "--outdir"),
-                "ahet_zdim": "--zdim",
-            },
-        ),
-    )
-    r.update(
-        _required_field_titles(
-            _cli_help.get("abinit_homo_old", {}),
-            _cli_defaults.get("abinit_homo_old", {}),
-            {
-                "ahom_particles": "particles",
-                "ahom_out": ("-o", "--outdir"),
-            },
-        ),
-    )
-    r.update(
-        _required_field_titles(
-            _cli_help.get("train_vae", {}),
-            _cli_defaults.get("train_vae", {}),
-            {
-                "vae_particles": "particles",
-                "vae_out": ("-o", "--outdir"),
-                "vae_poses": "--poses",
-                "vae_zdim": "--zdim",
-            },
-        ),
-    )
-    r.update(
-        _required_field_titles(
-            _cli_help.get("train_nn", {}),
-            _cli_defaults.get("train_nn", {}),
-            {
-                "nn_particles": "particles",
-                "nn_out": ("-o", "--outdir"),
-                "nn_poses": "--poses",
-            },
-        ),
-    )
-    r.update(
-        _required_field_titles(
-            _cli_help.get("train_dec", {}),
-            _cli_defaults.get("train_dec", {}),
-            {
-                "dec_particles": "particles",
-                "dec_out": ("-o", "--outdir"),
-                "dec_poses": "--poses",
-                "dec_zdim": "--zdim",
-            },
-        ),
-    )
-    r.update(
-        _required_field_titles(
-            _cli_help.get("backproject_voxel", {}),
-            _cli_defaults.get("backproject_voxel", {}),
-            {
-                "bpv_particles": "particles",
-                "bpv_out": ("-o", "--outdir"),
-                "bpv_poses": "--poses",
-            },
-        ),
-    )
-    r.update(
-        _required_field_titles(
-            _cli_help.get("analyze", {}),
-            _cli_defaults.get("analyze", {}),
-            {
-                "ana_workdir": "workdir",
-                "ana_epoch": "epoch",
-                "ana_out": ("-o", "--outdir"),
-            },
-        ),
-    )
-    r.update(
-        _required_field_titles(
-            _cli_help.get("analyze_landscape", {}),
-            _cli_defaults.get("analyze_landscape", {}),
-            {
-                "alsc_workdir": "workdir",
-                "alsc_epoch": "epoch",
-                "alsc_out": ("-o", "--outdir"),
-            },
-        ),
-    )
-    r.update(
-        _required_field_titles(
-            _cli_help.get("analyze_landscape_full", {}),
-            _cli_defaults.get("analyze_landscape_full", {}),
-            {
-                "alfull_workdir": "workdir",
-                "alfull_epoch": "epoch",
-                "alfull_out": ("-o", "--outdir"),
-                "alfull_landscape_dir": "--landscape-dir",
-            },
-        ),
-    )
-    for prefix, cmd in (
-        ("ab", "abinit"),
-        ("ahet", "abinit_het_old"),
-        ("ahom", "abinit_homo_old"),
-        ("vae", "train_vae"),
-        ("nn", "train_nn"),
-        ("dec", "train_dec"),
-        ("bpv", "backproject_voxel"),
-    ):
-        hm = _cli_help.get(cmd, {})
-        dm = _cli_defaults.get(cmd, {})
-        if "--ctf" in hm:
-            t = resolved_help_for_flag(hm, dm, "--ctf")
-            if t:
-                r[f"{prefix}_ctf"] = t
-        if "--datadir" in hm:
-            t = resolved_help_for_flag(hm, dm, "--datadir")
-            if t:
-                r[f"{prefix}_datadir"] = t
-        if "--ind" in hm:
-            t = resolved_help_for_flag(hm, dm, "--ind")
-            if t:
-                r[f"{prefix}_ind"] = t
-    return r
+    titles: dict[str, str] = {}
+    for cmd, (prefix, fields) in _REQUIRED_FIELDS.items():
+        titles.update(
+            _required_field_titles(
+                _cli_help.get(cmd, {}),
+                _cli_defaults.get(cmd, {}),
+                {f"{prefix}_{suffix}": flags for suffix, flags in fields.items()},
+            )
+        )
+
+    return titles
 
 
 COMMAND_BUILDER_REQUIRED_FIELD_TITLES: dict[str, str] = _build_required_field_titles()
+
+# The commands whose output folder the command builder fills in (``default_outdir_*``).
+_OUTDIR_COMMANDS = (
+    "abinit",
+    "abinit_het_old",
+    "abinit_homo_old",
+    "train_vae",
+    "train_nn",
+    "train_dec",
+    "backproject_voxel",
+)
+
+
+def command_builder_defaults(workdir: str | None = None) -> dict[str, object]:
+    """What ``command_builder.html`` shows with no run to take its fields from: the
+    fields empty, and the commands' output folders under ``workdir`` when given; with
+    the schema, the titles of the required fields and the commands' descriptions.
+    """
+    return {
+        "default_cmd_type": "abinit",
+        "default_particles": "",
+        "default_ctf": "",
+        "default_workdir": "",
+        "default_epoch": "",
+        "default_zdim": 8,
+        **{
+            f"default_outdir_{cmd}": default_outdir_for_command(cmd, workdir)
+            for cmd in _OUTDIR_COMMANDS
+        },
+        "default_poses": "",
+        "command_builder_schema": COMMAND_BUILDER_SCHEMA,
+        "command_builder_required_field_titles": COMMAND_BUILDER_REQUIRED_FIELD_TITLES,
+        "command_builder_command_docs": load_command_module_docstrings(),
+    }
+
+
+def cryodrgn_version_context(version: str | None = None) -> dict[str, str]:
+    """The cryoDRGN version the nav shows (the full string in its tooltip): ``version``
+    when given (the static page's ``CRYODRGN_VERSION``), else the installed package's.
+    """
+    ver = (version or "").strip()
+    if not ver:
+        try:
+            from cryodrgn import __version__ as ver  # type: ignore[attr-defined]
+        except Exception:
+            ver = "unknown"
+
+    ver = str(ver).strip() or "unknown"
+    short = ver.split("+", 1)[0].strip() if "+" in ver else ver
+
+    return {"cryodrgn_version": ver, "cryodrgn_version_short": short}
+
+
+def nav_interface_title(text: object) -> str:
+    """Format the nav brand’s interface line (``dashboard · <title>``).
+
+    Lowercase the whole label, then normalise word-bounded ``3d`` / ``3-d`` to
+    ``3D`` so dimension wording stays readable while the rest stays quiet.
+    """
+    s = "" if text is None else str(text).strip()
+    if not s:
+        return ""
+
+    out = s.lower()
+    out = re.sub(r"\b3-d\b", "3d", out)
+    out = re.sub(r"\b3d\b", "3D", out)
+
+    return out
+
+
+def register_template_filters(env: Environment) -> None:
+    """Give ``env`` the filters of the dashboard's templates, which the static
+    command-builder page renders too: the nav's page title, and those of the command
+    builder's fields.
+    """
+    env.filters.update(
+        nav_interface_title=nav_interface_title,
+        arg_is_epoch_denominated=arg_is_epoch_denominated,
+        arg_is_batch_size_denominated=arg_is_batch_size_denominated,
+        arg_is_num_epochs=arg_is_num_epochs,
+        arg_is_image_count=arg_is_image_count,
+        arg_display_name=jinja_arg_display_name,
+        arg_show_display_name=arg_show_display_name,
+    )

@@ -16,22 +16,13 @@ from urllib.parse import quote
 from flask import Flask, render_template
 
 from cryodrgn.dashboard.bundled_plotly import bundled_plotly_js
-from cryodrgn.dashboard.command_builder_cli_help import (
-    jinja_arg_display_name,
-    load_command_module_docstrings,
-)
 from cryodrgn.dashboard.command_builder_data import (
     COMMAND_BUILDER_BATCH_SIZE_ARG_IDS,
     COMMAND_BUILDER_MANUSCRIPT_LABELS,
     COMMAND_BUILDER_MANUSCRIPT_URLS,
-    COMMAND_BUILDER_REQUIRED_FIELD_TITLES,
-    COMMAND_BUILDER_SCHEMA,
-    arg_is_batch_size_denominated,
-    arg_is_epoch_denominated,
-    arg_is_image_count,
-    arg_is_num_epochs,
-    arg_show_display_name,
-    default_outdir_for_command,
+    command_builder_defaults,
+    cryodrgn_version_context,
+    register_template_filters,
 )
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -44,32 +35,6 @@ _PLOTLY_SCRIPT_RE = re.compile(
     r'\s*<script src="[^"]*plotly(?:\.min)?\.js[^"]*"[^>]*></script>\s*',
     re.IGNORECASE,
 )
-
-
-def _abbrev_middle(text: object, maxlen: int = 30) -> str:
-    s = str(text or "").strip()
-    if len(s) <= maxlen:
-        return s
-    keep = maxlen - 1
-    left = keep // 2
-    right = keep - left
-    return s[:left] + "…" + s[-right:]
-
-
-def _nav_interface_title(text: object) -> str:
-    return _abbrev_middle(text, maxlen=36)
-
-
-def _cryodrgn_version_context() -> dict[str, str]:
-    ver = os.environ.get("CRYODRGN_VERSION", "").strip()
-    if not ver:
-        try:
-            from cryodrgn import __version__ as ver  # type: ignore[attr-defined]
-        except Exception:
-            ver = "unknown"
-    ver = str(ver).strip() or "unknown"
-    short = ver.split("+", 1)[0].strip() if "+" in ver else ver
-    return {"cryodrgn_version": ver, "cryodrgn_version_short": short}
 
 
 # PEP 440 ``4.3.0a8`` → git tag ``4.3.0-a8`` (hyphen before pre-release letter).
@@ -98,33 +63,6 @@ def _github_repo_release_url(repo_url: str, version: str) -> str:
         return base
     tag = _version_to_github_tree_tag(ver) or ver
     return f"{base}/tree/{quote(tag)}"
-
-
-def _command_builder_template_kwargs() -> dict[str, object]:
-    return {
-        "default_cmd_type": "abinit",
-        "default_particles": "",
-        "default_ctf": "",
-        "default_workdir": "",
-        "default_epoch": "",
-        "default_zdim": 8,
-        "default_outdir_abinit": default_outdir_for_command("abinit"),
-        "default_outdir_abinit_het_old": default_outdir_for_command("abinit_het_old"),
-        "default_outdir_abinit_homo_old": default_outdir_for_command("abinit_homo_old"),
-        "default_outdir_train_vae": default_outdir_for_command("train_vae"),
-        "default_outdir_train_nn": default_outdir_for_command("train_nn"),
-        "default_outdir_train_dec": default_outdir_for_command("train_dec"),
-        "default_outdir_backproject_voxel": default_outdir_for_command(
-            "backproject_voxel"
-        ),
-        "default_poses": "",
-        "command_builder_schema": COMMAND_BUILDER_SCHEMA,
-        "command_builder_batch_size_arg_ids": COMMAND_BUILDER_BATCH_SIZE_ARG_IDS,
-        "command_builder_required_field_titles": COMMAND_BUILDER_REQUIRED_FIELD_TITLES,
-        "command_builder_command_docs": load_command_module_docstrings(),
-        "command_builder_manuscript_urls": COMMAND_BUILDER_MANUSCRIPT_URLS,
-        "command_builder_manuscript_labels": COMMAND_BUILDER_MANUSCRIPT_LABELS,
-    }
 
 
 def _command_builder_page_base_path(repo: str | None = None) -> str:
@@ -195,16 +133,7 @@ def render_command_builder_html(
         static_folder=str(_STATIC_DIR),
         static_url_path="/static",
     )
-    app.jinja_env.filters["abbrev_middle"] = _abbrev_middle
-    app.jinja_env.filters["nav_interface_title"] = _nav_interface_title
-    app.jinja_env.filters["arg_is_epoch_denominated"] = arg_is_epoch_denominated
-    app.jinja_env.filters[
-        "arg_is_batch_size_denominated"
-    ] = arg_is_batch_size_denominated
-    app.jinja_env.filters["arg_is_num_epochs"] = arg_is_num_epochs
-    app.jinja_env.filters["arg_is_image_count"] = arg_is_image_count
-    app.jinja_env.filters["arg_display_name"] = jinja_arg_display_name
-    app.jinja_env.filters["arg_show_display_name"] = arg_show_display_name
+    register_template_filters(app.jinja_env)
     app.config["COMMAND_BUILDER_ONLY"] = True
 
     def _noop_api() -> tuple[str, int]:
@@ -219,9 +148,12 @@ def render_command_builder_html(
         methods = ["GET"] if endpoint == "bundled_plotly_js" else ["POST"]
         app.add_url_rule(rule, endpoint=endpoint, view_func=view, methods=methods)
 
-    ver_ctx = _cryodrgn_version_context()
+    ver_ctx = cryodrgn_version_context(os.environ.get("CRYODRGN_VERSION"))
     ctx = {
-        **_command_builder_template_kwargs(),
+        **command_builder_defaults(),
+        "command_builder_batch_size_arg_ids": COMMAND_BUILDER_BATCH_SIZE_ARG_IDS,
+        "command_builder_manuscript_urls": COMMAND_BUILDER_MANUSCRIPT_URLS,
+        "command_builder_manuscript_labels": COMMAND_BUILDER_MANUSCRIPT_LABELS,
         **ver_ctx,
         "github_repo_url": repo_url,
         "github_repo_release_url": _github_repo_release_url(

@@ -69,6 +69,16 @@ def make_tempdir(prefix: str) -> str:
     return tempfile.mkdtemp(prefix=prefix, dir=session_root())
 
 
+def temporary_folder(prefix: str) -> tempfile.TemporaryDirectory:
+    """A folder inside :func:`session_root` for a ``with`` block, as
+    :class:`tempfile.TemporaryDirectory` gives one: removed as the block ends, and what
+    cannot be removed then is left to the root.
+    """
+    return tempfile.TemporaryDirectory(
+        prefix=prefix, dir=session_root(), ignore_cleanup_errors=True
+    )
+
+
 def remove_session_root() -> None:
     """Delete this process's temporary folders; a new root is made when one is needed
     again."""

@@ -319,6 +319,10 @@ EXPLORER_REFUSALS = {
         {"rows": [0], "mode": "movie"},
         'mode must be "static" or "animate".',
     ),
+    "CPUs not a number": (
+        {"rows": [0], "chimerax_cpus": "many"},
+        "chimerax_cpus must be an integer.",
+    ),
     "row beyond the run": (
         {"rows": [-1, 10**6]},
         "Invalid plot row indices for volume generation.",
@@ -334,6 +338,26 @@ EXPLORER_REFUSALS = {
     "cell not a number": (
         {"rows": [0], "mode": "gif", "volume_cache_id": "x", "cell_index": "a"},
         "cell_index must be an integer.",
+    ),
+    "animate CPUs none": (
+        {
+            "rows": [0],
+            "mode": "gif",
+            "volume_cache_id": "x",
+            "cell_index": 0,
+            "chimerax_cpus": None,
+        },
+        "chimerax_cpus must be an integer.",
+    ),
+    "frames not a number": (
+        {
+            "rows": [0],
+            "mode": "gif",
+            "volume_cache_id": "x",
+            "cell_index": 0,
+            "gif_frames": "many",
+        },
+        "gif_frames must be an integer.",
     ),
     "unknown cache id": (
         {"rows": [0], "mode": "gif", "volume_cache_id": "x", "cell_index": 0},
@@ -411,6 +435,32 @@ class TestExplorerVolumeRequests:
             "no such cell": {"error": "cell_index out of range for cached volumes."},
         }
 
+    def test_a_cell_of_the_grid_turns_as_a_sketch_volume_of_the_landscape_does(
+        self, client, stand_ins, tmp_path
+    ):
+        """A volume of the explorer's grid and a sketch volume of the landscape turn
+        in GIFs drawn alike: ChimeraX is given the same commands for both, but for the
+        files their frames are saved in. (The explorer's GIF had a script of its own,
+        which opened the map before setting the background, and set its colour once
+        rather than before each frame.)
+        """
+        made = ask(client, EXPLORER, rows=[3], mode="static")
+        token = made["volume_cache_id"]
+        (volume,) = particle_explorer._mrc_cache.entries[token]["vol_files"]
+        stand_ins.chimerax.forget()
+        cell = dict(rows=[3], mode="animate", volume_cache_id=token, cell_index=0)
+        ask(client, EXPLORER, gif_frames=4, **cell)
+        sketch = {"vol_key": 0, "mrc_path": volume, "out_gif": f"{tmp_path}/vol.gif"}
+        chimerax_animation.render_landscape_rotate_gifs(
+            [sketch], gif_frames=4, chimerax_cpus=1
+        )
+
+        cell_gif, sketch_gif = (
+            [re.sub(r"^save \S+", "save", command) for command in start["commands"]]
+            for start in stand_ins.chimerax.launches()
+        )
+        assert cell_gif == sketch_gif
+
     def test_the_server_keeps_a_limited_number_of_decodes(
         self, client, monkeypatch: pytest.MonkeyPatch
     ):
@@ -444,6 +494,10 @@ class TestExplorerVolumeRequests:
     def test_a_request_the_panel_cannot_make_is_refused(
         self, client, stand_ins, body, error
     ):
+        """Refused with the reason, before ChimeraX starts. (Counts of CPUs or of frames
+        that were not integers were refused in Python's words, and a null count of CPUs
+        got a 500.)
+        """
         assert post(client, EXPLORER, **body) == (400, {"error": error})
         assert stand_ins.chimerax.launches() == []
 
@@ -513,9 +567,17 @@ REDRAW_REFUSALS = {
         {"volume_cache_id": "x", "view_turns": [{"axis": "w", "degrees": 5}]},
         "Invalid ChimeraX view rotation axis: 'w'.",
     ),
+    "degrees not a number": (
+        {"volume_cache_id": "x", "view_turns": [{"axis": "x", "degrees": [5]}]},
+        "view_turns degrees must be numbers.",
+    ),
     "level not a number": (
         {"volume_cache_id": "x", "iso_level": "high"},
         "iso_level must be a finite number.",
+    ),
+    "CPUs not a number": (
+        {"volume_cache_id": "x", "chimerax_cpus": "many"},
+        "chimerax_cpus must be an integer.",
     ),
 }
 
@@ -781,6 +843,10 @@ class TestDecodedPathRequests:
     def test_a_redraw_the_page_cannot_ask_for_is_refused(
         self, client, stand_ins, body, error
     ):
+        """Refused with the reason, before ChimeraX starts. (Degrees of a turn that were
+        not numbers got a 500, and a count of CPUs that was not an integer was refused
+        in Python's words.)
+        """
         assert self.again(client, body.pop("volume_cache_id", ""), **body) == (
             400,
             {"error": error},
@@ -1543,9 +1609,25 @@ CATALOG_REFUSALS = {
         {"ids": ["kmeans:0"], "view_turns": [{"axis": "0,0,0", "degrees": 5}]},
         "ChimeraX view rotation axis must be non-zero.",
     ),
+    "degrees not a number": (
+        {"ids": ["kmeans:0"], "view_turns": [{"axis": "x", "degrees": [5]}]},
+        "view_turns degrees must be numbers.",
+    ),
     "level not a number": (
         {"ids": ["kmeans:0"], "iso_level": [1]},
         "iso_level must be a finite number.",
+    ),
+    "CPUs not a number": (
+        {"ids": ["kmeans:0"], "chimerax_cpus": "many"},
+        "chimerax_cpus must be an integer.",
+    ),
+    "CPUs none": (
+        {"ids": ["kmeans:0"], "chimerax_cpus": None},
+        "chimerax_cpus must be an integer.",
+    ),
+    "CPUs infinite": (
+        {"ids": ["kmeans:0"], "chimerax_cpus": float("inf")},
+        "chimerax_cpus must be an integer.",
     ),
 }
 
@@ -1654,6 +1736,10 @@ class TestCatalogVolumeRequests:
     def test_a_request_the_page_cannot_make_is_refused(
         self, client, stand_ins, body, error
     ):
+        """Refused with the reason, before ChimeraX starts. (Degrees of a turn that were
+        not numbers, or a count of CPUs that was not an integer, got Flask's HTML error
+        page.)
+        """
         assert post(client, CATALOG, **body) == (400, {"error": error})
         assert stand_ins.chimerax.launches() == []
 
@@ -1702,6 +1788,15 @@ ANIMATION_REFUSALS = {
     "turn not a number": (
         {"view_rotations": {"x": "a lot"}},
         "view_rotations.x must be a number.",
+    ),
+    "frames not a number": (
+        {"gif_frames": "many"},
+        "gif_frames must be an integer.",
+    ),
+    "CPUs none": ({"chimerax_cpus": None}, "chimerax_cpus must be an integer."),
+    "frames of a volume infinite": (
+        {"cycle_frames_per_vol": float("inf")},
+        "cycle_frames_per_vol must be an integer.",
     ),
 }
 
@@ -2055,6 +2150,9 @@ class TestLandscapeAnimationRequests:
     def test_a_request_the_page_cannot_make_is_refused(
         self, client, stand_ins, body, error
     ):
+        """Refused with the reason, before ChimeraX starts. (Counts of frames or of CPUs
+        that were not integers got Flask's HTML error page.)
+        """
         body = {"vol_indices": SKETCH_VOLUMES, **body}
         assert post(client, ANIMATIONS, **body) == (400, {"error": error})
         assert stand_ins.chimerax.launches() == []
@@ -5736,7 +5834,7 @@ class TestSpecksHidden:
 
 class TestFramesSavedAgainOnThreads:
     """Each image ChimeraX saves is saved again with Matplotlib, at one square size:
-    the frames of a rotating grid on up to eight threads at once, the stills of a path
+    the frames of a rotating GIF on up to eight threads at once, the stills of a path
     on the server's threads, and all of them beside the plots other pages ask for.
     """
 

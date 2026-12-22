@@ -88,9 +88,10 @@ from scipy.spatial.transform import Rotation
 
 import cryodrgn
 from cryodrgn.dashboard import app as dash_app
-from cryodrgn.dashboard import experiment_store, tempdirs
+from cryodrgn.dashboard import chimerax_animation, experiment_store, tempdirs
 from cryodrgn.dashboard.analyze_volume_options import analyze_volume_probe
 from cryodrgn.dashboard.context import EXPERIMENT_STORE
+from cryodrgn.mrcfile import write_mrc
 from tests.dashboard.conftest import (
     BROWSER_KEEPS_WEBGL_ARGS,
     PORT_IN_USE,
@@ -110,6 +111,7 @@ from tests.dashboard.conftest import (
 from tests.dashboard.browser_support import WatchedBrowser
 from tests.dashboard.interface_pages import VIEWPORT, DashboardPage
 from tests.dashboard.interface_pages.landing import LandingPage, NavigationBar
+from tests.dashboard.stand_ins import fake_chimerax
 
 pytestmark = pytest.mark.dashboard
 
@@ -1309,6 +1311,7 @@ class TestPagesAndTheirAddresses:
         [
             ("/", 200, None),
             ("/command-builder", 200, None),
+            ("/abinit-builder", 302, "/command-builder"),
             ("/explorer", 302, "/"),
             ("/pairplot", 302, "/"),
             ("/latent-3d", 302, "/"),
@@ -1316,11 +1319,17 @@ class TestPagesAndTheirAddresses:
             ("/landscape-volpca", 302, "/"),
             ("/filter", 302, "/"),
             ("/api/scatter", 302, "/"),
+            ("/vendor/plotly.min.js", 200, None),
+            ("/no/such/page", 404, None),
         ],
     )
     def test_without_a_run_only_the_landing_page_and_the_builder_answer(
         self, tmp_path, monkeypatch, address, status, leads_to
     ) -> None:
+        """The builder needs no run, so its old address opens it, as it does with a run
+        that fails to load; the other pages and their requests need one. (The old
+        address led to the landing page.)
+        """
         monkeypatch.chdir(tmp_path)
         reply = dash_app.create_app(workdir=None).test_client().get(address)
         assert (reply.status_code, reply.headers.get("Location")) == (status, leads_to)
@@ -3642,6 +3651,38 @@ class TestTemporaryFolders:
         shutil.rmtree(again)
         assert os.path.isdir(tempdirs.make_tempdir("cryodrgn_explorer_mrc_"))
         assert tempdirs.session_root() not in (root, again)
+
+    @pytest.mark.parametrize(
+        "draw",
+        [
+            lambda volume, out: chimerax_animation.render_rotating_gif(
+                volume, f"{out}/cell.gif", gif_frames=4
+            ),
+            lambda volume, out: chimerax_animation.render_landscape_rotate_gifs(
+                [{"vol_key": 1, "mrc_path": volume, "out_gif": f"{out}/vol_001.gif"}],
+                gif_frames=4,
+                chimerax_cpus=1,
+            ),
+        ],
+        ids=["a cell of the explorer", "a sketch volume of the landscape"],
+    )
+    def test_the_frames_of_a_rotating_gif_are_drawn_inside_the_root(
+        self, temp_dir_of_its_own, tmp_path, draw
+    ) -> None:
+        """ChimeraX saves the frames of a rotating GIF that the dashboard's own process
+        draws in a folder inside its root: what a killed dashboard leaves of them goes
+        with the root. (They were saved in a folder of the system temp directory.)
+        """
+        volume = str(tmp_path / "vol_001.mrc")
+        noise = np.random.default_rng(0).standard_normal((16, 16, 16))
+        write_mrc(volume, noise.astype(np.float32), Apix=1.0)
+        with fake_chimerax(8) as chimerax:
+            draw(volume, str(tmp_path))
+            saved = [path for start in chimerax.launches() for path in start["saved"]]
+
+        root = tempdirs.session_root()
+        assert len(saved) == 4
+        assert {os.path.commonpath([root, path]) for path in saved} == {root}
 
     def test_a_starting_dashboard_removes_what_dead_ones_left_and_nothing_else(
         self, temp_dir_of_its_own, monkeypatch

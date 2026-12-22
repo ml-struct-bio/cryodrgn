@@ -245,8 +245,8 @@ Within each file: journeys first, then server replies, then tables. What a file 
 - **No test depends on the ports other users hold.** A test that starts `cryodrgn dashboard` or `run_server` without a
   port points `cryodrgn.dashboard.app.DEFAULT_PORT` at a port it holds (`ports_in_a_row`). One that names a port holds
   it, or takes one the system chooses (`--port 0`): 5050 may be another user's dashboard at any time.
-  `StandInDashboard`, the GPU suite's `Dashboard` and `DashboardCommand` still name a port that was free a moment
-  before, a small race with other programs.
+  `StandInDashboard`, the GPU suite's `Dashboard` and `DashboardCommand` take one the system chooses: the dashboard
+  binds it before it prints its link, and they read the port from the link.
 - **A test that was run again is still to be looked at.** CI runs a failed test of this folder again, so that one rare
   failure does not cost a tag its twelve green jobs; it then lists the test at the end of the job and on the summary
   page of the run, and fails the run when the test was run again in two jobs (see

@@ -760,6 +760,19 @@ class TestPathColours:
         assert self.colours(client, **ANCHORS, **colour_by) is None
         assert self.colours(client, **ANCHORS, n_points=1, **colour_by) is None
 
+    def test_on_a_run_of_part_of_a_dataset_each_particle_has_its_own_colour(
+        self, client, serve_run, dashboard_experiment
+    ):
+        """A run trained with ``--ind`` keeps part of a dataset, so a particle's index
+        in the dataset is not its row on the plot. Each particle of a path still takes
+        the colour of its own dot. (A particle whose row was another particle's index
+        in the dataset took that particle's colour.)
+        """
+        on = {**ANCHORS, "anchor_indices": [4, 10, 16], "color": "znorm"}
+        whole = self.colours(client, **on)
+        every_other = 2 * np.arange(len(dashboard_experiment.all_indices))
+        assert self.colours(serve_run(all_indices=every_other), **on) == whole
+
     def test_palette_and_label_colours_are_the_ones_the_page_asked_for(self, client):
         viridis = self.colours(client, **ANCHORS, color="znorm")
         plasma = self.colours(client, **ANCHORS, color="znorm", palette="Plasma")
@@ -1106,10 +1119,7 @@ class TestAnchorsJoinedLikeTypedOnes:
         """ "spline", or "nearest" (the direct tab's mode for a line snapped to particles,
         which the page never sends here), gave a direct path with four points added to
         each leg. The "nearest" cases, like the others, pin the routes' rule
-        (``trajectory_anchor_mode_params``). The helper that builds the path
-        (``trajectory_anchor_payload_from_indices``) refuses such a mode too, but no
-        route reaches that refusal: both routes apply the rule before they call it, so
-        no case here fails without it.
+        (``anchor_path_fields``), which typed anchors share.
         """
         anchors = tmp_path / "anchors.txt"
         anchors.write_text("0 5 10")

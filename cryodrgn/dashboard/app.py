@@ -38,17 +38,8 @@ from cryodrgn.dashboard.chimerax_animation import (
     close_render_workers,
     reopen_render_workers,
 )
-from cryodrgn.dashboard.command_builder_cli_help import jinja_arg_display_name
-from cryodrgn.dashboard.command_builder_data import (
-    arg_is_batch_size_denominated,
-    arg_is_epoch_denominated,
-    arg_is_image_count,
-    arg_is_num_epochs,
-    arg_show_display_name,
-)
+from cryodrgn.dashboard.command_builder_data import register_template_filters
 from cryodrgn.dashboard.context import (
-    abbrev_middle,
-    nav_interface_title,
     api_set_chimerax_path,
     api_set_epoch,
     api_set_workdir,
@@ -62,16 +53,9 @@ from cryodrgn.dashboard.context import (
 from cryodrgn.dashboard import decode_workers
 from cryodrgn.dashboard.data import discover_analyzed_workdirs, list_z_epochs
 from cryodrgn.dashboard.tempdirs import sweep_stale_tempdirs
-
-# Scatter caps: re-exported for tests that
-# use ``from cryodrgn.dashboard import app`` (logic in route_helpers).
 from cryodrgn.dashboard import routes_analysis as ra
 from cryodrgn.dashboard import routes_explorer as re
-from cryodrgn.dashboard.route_helpers import (
-    _filter_ui_scatter_max_points,
-    _particle_explorer_scatter_cap_from_env,
-    _particle_explorer_scatter_max_points,
-)
+from cryodrgn.dashboard.route_helpers import json_errors
 
 __all__ = [
     "create_app",
@@ -80,9 +64,6 @@ __all__ = [
     "DEFAULT_PORT",
     "PORTS_TRIED",
     "_ROUTES",
-    "_filter_ui_scatter_max_points",
-    "_particle_explorer_scatter_cap_from_env",
-    "_particle_explorer_scatter_max_points",
 ]
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -230,16 +211,7 @@ def create_app(
         static_folder=_STATIC_DIR,
         static_url_path="/static",
     )
-    app.jinja_env.filters["abbrev_middle"] = abbrev_middle
-    app.jinja_env.filters["nav_interface_title"] = nav_interface_title
-    app.jinja_env.filters["arg_is_epoch_denominated"] = arg_is_epoch_denominated
-    app.jinja_env.filters[
-        "arg_is_batch_size_denominated"
-    ] = arg_is_batch_size_denominated
-    app.jinja_env.filters["arg_is_num_epochs"] = arg_is_num_epochs
-    app.jinja_env.filters["arg_is_image_count"] = arg_is_image_count
-    app.jinja_env.filters["arg_display_name"] = jinja_arg_display_name
-    app.jinja_env.filters["arg_show_display_name"] = arg_show_display_name
+    register_template_filters(app.jinja_env)
     app.config["PRELOAD_CPUS"] = max(1, cpus)
     # Signs the session cookie. It used to default to a constant, with which anyone
     # could forge a session (and so point the dashboard at another run folder).
@@ -329,6 +301,9 @@ def create_app(
 
     for rule, view_func, methods in _ROUTES:
         method_list = [methods] if isinstance(methods, str) else list(methods)
+        # A page's script is told what went wrong in JSON; a page itself, by Flask.
+        if rule.startswith("/api/"):
+            view_func = json_errors(view_func)
         app.add_url_rule(rule, view_func=view_func, methods=method_list)
 
     return app

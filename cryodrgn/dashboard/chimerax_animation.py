@@ -5,8 +5,7 @@ and trajectory creator volume strips.
 
 - One ChimeraX session per volume for rotation GIFs (not one process per frame).
 - Multi-volume sessions pack several landscape volumes per ChimeraX process.
-- Parallel landscape retrim via a thread pool after each session.
-- Hybrid parallel across volumes when ``n_vols * gif_frames`` is large enough.
+- Parallel retrim of rotation frames via a thread pool after each session.
 - Parallel worker cap of :data:`PARALLEL_VOLUME_JOB_CAP` (8) on shared nodes.
 - Global ChimeraX concurrency limit via semaphore.
 """
@@ -42,7 +41,8 @@ from typing import Any
 
 import numpy as np
 
-from cryodrgn.dashboard.tempdirs import make_tempdir, session_root
+from cryodrgn.dashboard.decode_workers import _THREAD_VARIABLES
+from cryodrgn.dashboard.tempdirs import make_tempdir, session_root, temporary_folder
 
 logger = logging.getLogger(__name__)
 
@@ -59,11 +59,8 @@ def explorer_rotation_gif_frames(chimerax_cpus: int) -> int:
     return max(4, min(cpus * 2, 120))
 
 
-# Parallelize across volumes when total frame work is large enough.
-LANDSCAPE_ROTATE_BATCH_MIN_TASKS = 48
 # Cap parallel volume workers — ChimeraX oversubscribes above ~8 on shared nodes.
 PARALLEL_VOLUME_JOB_CAP = 8
-LANDSCAPE_ROTATE_MAX_VOL_PARALLEL = PARALLEL_VOLUME_JOB_CAP
 # Global ChimeraX process slots on shared nodes.
 CHIMERAX_MAX_CONCURRENT_SLOTS = max(
     1, int(os.environ.get("CRYODRGN_CHIMERAX_MAX_CONCURRENT", "4") or "4")
@@ -755,8 +752,8 @@ def run_chimerax_cmds(
 
     last_out, last_err, last_code = "", "", 0
     said: list[str] = []
-    with _CHIMERAX_SLOT_SEM, _unless_stopped(stop), tempfile.TemporaryDirectory(
-        prefix="cryodrgn_chimerax_log_"
+    with _CHIMERAX_SLOT_SEM, _unless_stopped(stop), temporary_folder(
+        "cryodrgn_chimerax_log_"
     ) as log_dir:
         for attempt_idx, xvfb in enumerate(attempts):
             if attempt_idx and stop is not None and stop.is_set():
@@ -1073,7 +1070,6 @@ def _mpl_retrim_png(
     out_png: str,
     dpi: int,
     *,
-    corner_label: str | None = None,
     crop_content: bool = False,
     nothing_shown: bool = False,
 ) -> None:
@@ -1130,26 +1126,6 @@ def _mpl_retrim_png(
         spine.set_visible(False)
     ax.set_xlim(-0.5, side - 0.5)
     ax.set_ylim(side - 0.5, -0.5)
-    if corner_label:
-        fs = max(11, int(dpi * 0.14))
-        ax.text(
-            0.02,
-            0.98,
-            corner_label,
-            transform=ax.transAxes,
-            fontsize=fs,
-            fontweight="bold",
-            color="#1a1a1a",
-            ha="left",
-            va="top",
-            bbox=dict(
-                boxstyle="round,pad=0.28",
-                facecolor="white",
-                edgecolor="#374151",
-                linewidth=0.8,
-                alpha=0.92,
-            ),
-        )
 
     metadata = {"Comment": _NOTHING_SHOWN} if nothing_shown else None
     fig.savefig(out_png, dpi=dpi, bbox_inches=None, pad_inches=0, metadata=metadata)
@@ -1555,7 +1531,6 @@ def render_static_png(
     *,
     volume_color: str | None = None,
     volume_level: float | None = None,
-    corner_label: str | None = None,
     view_turns: Sequence[tuple[str, float]] | None = None,
     view_matrix_camera: str | None = None,
     report_view_matrix: bool = False,
@@ -1565,13 +1540,13 @@ def render_static_png(
     stop: threading.Event | None = None,
 ) -> str | None:
     """Single ChimeraX view, with optional base-view turns; ``stop`` as for
-    ``run_chimerax_cmds``. ``fit_grid`` as for ``_chimerax_render_cmds``.
+    ``run_chimerax_cmds``. ``fit_grid`` as for ``chimerax_render_cmds``.
     ``crop_content`` trims the background around this one image's density; frames
     that are to share a scale (a trajectory's) are left whole, at ChimeraX's square
     size, and cropped together by the page.
     """
     matrix_log = os.path.splitext(out_png)[0] + "_view_matrix.html"
-    cmds = _chimerax_render_cmds(
+    cmds = chimerax_render_cmds(
         mrc_path,
         out_png,
         dpi,
@@ -1590,7 +1565,6 @@ def render_static_png(
     _mpl_retrim_png(
         out_png,
         dpi,
-        corner_label=corner_label,
         crop_content=crop_content,
         nothing_shown=_frame_of_one_colour(out_png),
     )
@@ -1606,11 +1580,7 @@ def render_static_png(
     return None
 
 
-ChimeraxPngTask = (
-    tuple[int, str, str, int]
-    | tuple[int, str, str, int, str | None]
-    | tuple[int, str, str, int, str | None, str | None]
-)
+ChimeraxPngTask = tuple[int, str, str, int]
 
 
 def render_static_pngs_parallel(
@@ -1620,9 +1590,8 @@ def render_static_pngs_parallel(
 ) -> list[str]:
     """Run :func:`render_static_png` for each task in parallel.
 
-    Each task is ``(sort_index, mrc_path, out_png_path, dpi)`` or with optional
-    ``volume_color`` and/or ``corner_label`` (hex or ChimeraX color name).
-    Returns ``out_png`` paths sorted by ``sort_index``.
+    Each task is ``(sort_index, mrc_path, out_png_path, dpi)``. Returns ``out_png``
+    paths sorted by ``sort_index``.
 
     The first task establishes a shared ChimeraX camera matrix so later cells
     keep the same centering instead of each volume auto-fitting independently.
@@ -1638,36 +1607,15 @@ def render_static_pngs_parallel(
         view_matrix_camera: str | None = None,
         report_view_matrix: bool = False,
     ) -> tuple[int, str, str | None]:
-        if len(task) == 6:
-            idx, mrc_path, out_png, dpi, vcol, clab = task
-            vm = render_static_png(
-                mrc_path,
-                out_png,
-                dpi=dpi,
-                volume_color=vcol,
-                corner_label=clab,
-                view_matrix_camera=view_matrix_camera,
-                report_view_matrix=report_view_matrix,
-            )
-        elif len(task) == 5:
-            idx, mrc_path, out_png, dpi, vcol = task
-            vm = render_static_png(
-                mrc_path,
-                out_png,
-                dpi=dpi,
-                volume_color=vcol,
-                view_matrix_camera=view_matrix_camera,
-                report_view_matrix=report_view_matrix,
-            )
-        else:
-            idx, mrc_path, out_png, dpi = task
-            vm = render_static_png(
-                mrc_path,
-                out_png,
-                dpi=dpi,
-                view_matrix_camera=view_matrix_camera,
-                report_view_matrix=report_view_matrix,
-            )
+        idx, mrc_path, out_png, dpi = task
+        vm = render_static_png(
+            mrc_path,
+            out_png,
+            dpi=dpi,
+            view_matrix_camera=view_matrix_camera,
+            report_view_matrix=report_view_matrix,
+        )
+
         return int(idx), out_png, vm
 
     seed_idx, seed_png, seed_vm = _render_task(ordered[0], report_view_matrix=True)
@@ -1723,47 +1671,6 @@ def _assemble_rotation_pngs_to_gif(
     )
     for im in images:
         im.close()
-
-
-def chimerax_rotation_session_cmds(
-    mrc_path: str,
-    frame_pngs: Sequence[tuple[str, float, str | None]],
-    dpi: int,
-    *,
-    volume_color: str | None = None,
-    volume_level: float | None = None,
-    view_turns: Sequence[ChimeraxViewTurn] | None = None,
-    view_matrix_camera: str | None = None,
-    report_view_matrix: bool = False,
-    vol_name: str = "vol000",
-) -> tuple[list[str], str | None]:
-    """Build one ChimeraX script: open once, save each rotation, single exit. The
-    volume is drawn at the level of the stills (``_chimerax_level_cmd``).
-    """
-    qvol = shlex.quote(mrc_path)
-    vc = chimerax_volume_color_spec(volume_color)
-    cmds: list[str] = [
-        f"open {qvol} name {vol_name} ",
-        "set bgColor white ",
-        f"volume color {vc} ",
-        _chimerax_level_cmd(volume_level),
-        *_chimerax_volume_display_polish(mrc_path),
-    ]
-    matrix_log: str | None = None
-    cmds += _chimerax_view_cmds(view_matrix_camera, view_turns)
-    for i, (png, rot, frame_color) in enumerate(frame_pngs):
-        if frame_color:
-            cmds.append(f"volume color {chimerax_volume_color_spec(frame_color)} ")
-        if report_view_matrix and i == 0:
-            matrix_log = os.path.splitext(png)[0] + "_view_matrix.html"
-            cmds.append("view matrix ")
-            if matrix_log:
-                cmds.append(f"log save {shlex.quote(matrix_log)} ")
-        cmds.append(f"turn y {float(rot)} ")
-        qpng = shlex.quote(png)
-        cmds.append(f"save {qpng} width {dpi * 5} height {dpi * 5} ")
-    cmds.append("exit")
-    return cmds, matrix_log
 
 
 @dataclass(frozen=True)
@@ -1824,27 +1731,12 @@ def _pipeline_worker_count(n_pngs: int) -> int:
     return max(1, min(_RETRIM_PIPELINE_WORKERS, max(1, n_pngs)))
 
 
-def _retrim_rotation_pngs(
-    pngs: Sequence[str],
-    dpi: int,
-    *,
-    corner_label: str | None = None,
-    landscape: bool = False,
-) -> None:
-    """Retrim rotation frames (thread pool for large landscape batches)."""
-    if corner_label is not None:
-        for png in pngs:
-            _mpl_retrim_png(png, dpi, corner_label=corner_label)
-        return
-    if landscape and len(pngs) > 2:
-        from concurrent.futures import ThreadPoolExecutor
+def _retrim_rotation_pngs(pngs: Sequence[str], dpi: int) -> None:
+    """Retrim rotation frames, on up to ``_RETRIM_PIPELINE_WORKERS`` threads."""
+    from concurrent.futures import ThreadPoolExecutor
 
-        workers = _pipeline_worker_count(len(pngs))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            list(ex.map(lambda p: _mpl_retrim_png(p, dpi), pngs))
-        return
-    for png in pngs:
-        _mpl_retrim_png(png, dpi)
+    with ThreadPoolExecutor(max_workers=_pipeline_worker_count(len(pngs))) as ex:
+        list(ex.map(lambda p: _mpl_retrim_png(p, dpi), pngs))
 
 
 def landscape_rotate_session_groups(
@@ -1856,140 +1748,11 @@ def landscape_rotate_session_groups(
     n_vol = len(specs)
     if n_vol <= 1:
         return [specs]
-    n_jobs = landscape_rotate_parallel_jobs(chimerax_cpus, n_vol)
+    n_jobs = parallel_jobs(chimerax_cpus, n_vol)
     if n_jobs <= 1:
         return [specs]
     per = (n_vol + n_jobs - 1) // n_jobs
     return [specs[i : i + per] for i in range(0, n_vol, per)]
-
-
-def render_rotating_gif_single_session(
-    mrc_path: str,
-    out_gif: str,
-    *,
-    gif_frames: int = DEFAULT_GIF_FRAMES,
-    dpi: int = 100,
-    volume_color: str | None = None,
-    volume_colors: Sequence[str] | None = None,
-    volume_level: float | None = None,
-    corner_label: str | None = None,
-    view_turns: Sequence[ChimeraxViewTurn] | None = None,
-    view_matrix_camera: str | None = None,
-    report_view_matrix: bool = False,
-    landscape_rotate: bool = False,
-    gif_duration_s: float | None = None,
-) -> str | None:
-    """One ChimeraX subprocess per volume (all rotation frames in one session), at
-    ``volume_level`` (else 2 SDs, as the stills).
-    """
-
-    gif_frames = max(4, int(gif_frames))
-    frame_rots = rotation_turn_y_increments(gif_frames)
-    loop_duration_s = (
-        GIF_DURATION_S if gif_duration_s is None else float(gif_duration_s)
-    )
-    per_frame_colors: list[str | None] | None = None
-    if volume_colors is not None:
-        per_frame_colors = [
-            str(c).strip() if c is not None and str(c).strip() else None
-            for c in volume_colors
-        ]
-        if len(per_frame_colors) < gif_frames:
-            per_frame_colors.extend([None] * (gif_frames - len(per_frame_colors)))
-        else:
-            per_frame_colors = per_frame_colors[:gif_frames]
-
-    tmpdir = tempfile.mkdtemp(prefix="cryodrgn_rot_session_")
-    try:
-        frame_pngs: list[tuple[str, float, str | None]] = []
-        for fi, rot in enumerate(frame_rots):
-            png = os.path.join(tmpdir, f"f{fi:03d}.png")
-            fc = None
-            if per_frame_colors is not None and fi < len(per_frame_colors):
-                fc = per_frame_colors[fi]
-            frame_pngs.append((png, float(rot), fc))
-        cmds, matrix_log = chimerax_rotation_session_cmds(
-            mrc_path,
-            frame_pngs,
-            dpi,
-            volume_color=volume_color,
-            volume_level=volume_level,
-            view_turns=view_turns,
-            view_matrix_camera=view_matrix_camera,
-            report_view_matrix=report_view_matrix,
-        )
-        paths = [p for p, _, _ in frame_pngs]
-        out, err = run_chimerax_cmds(cmds, images=paths)
-        nothing_shown = _frame_of_one_colour(paths[0])
-        _retrim_rotation_pngs(
-            paths,
-            dpi,
-            corner_label=corner_label,
-            landscape=landscape_rotate,
-        )
-        view_matrix = (
-            _extract_chimerax_view_matrix_text(out, err, matrix_log)
-            if report_view_matrix and matrix_log
-            else None
-        )
-        _assemble_rotation_pngs_to_gif(
-            paths,
-            out_gif,
-            gif_frames,
-            gif_duration_s=loop_duration_s,
-            nothing_shown=nothing_shown,
-        )
-        return view_matrix
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-def landscape_rotate_render_strategy(
-    n_volumes: int, gif_frames: int, chimerax_cpus: int
-) -> str:
-    """Choose serial or parallel one-session-per-volume rendering."""
-    n_volumes = max(0, int(n_volumes))
-    gif_frames = max(1, int(gif_frames))
-    cpus = max(1, int(chimerax_cpus))
-    total = n_volumes * gif_frames
-    min_tasks = max(LANDSCAPE_ROTATE_BATCH_MIN_TASKS, cpus * 4)
-
-    if n_volumes <= 1 or total < min_tasks:
-        return "serial_session"
-
-    return "parallel_session"
-
-
-def landscape_rotate_parallel_jobs(chimerax_cpus: int, n_volumes: int) -> int:
-    """Worker count for parallel one-session-per-volume rendering."""
-    cpus = max(1, min(int(chimerax_cpus), 32))
-    n_volumes = max(0, int(n_volumes))
-    return max(1, min(cpus, n_volumes, LANDSCAPE_ROTATE_MAX_VOL_PARALLEL))
-
-
-def _render_landscape_rotate_spec(
-    spec: LandscapeRotateSpec,
-    *,
-    gif_frames: int,
-    dpi: int,
-) -> tuple[int, str | None]:
-    """Render one landscape rotate GIF via a single ChimeraX session."""
-    vol_key = int(spec["vol_key"])
-    per_frame = spec.get("frame_volume_colors")
-    vm = render_rotating_gif_single_session(
-        str(spec["mrc_path"]),
-        str(spec["out_gif"]),
-        gif_frames=gif_frames,
-        dpi=dpi,
-        volume_color=spec.get("volume_color"),
-        volume_colors=per_frame,
-        volume_level=spec.get("volume_level"),
-        view_turns=spec.get("view_turns"),
-        view_matrix_camera=spec.get("view_matrix_camera"),
-        report_view_matrix=bool(spec.get("report_view_matrix")),
-        landscape_rotate=True,
-    )
-    return vol_key, vm
 
 
 def _rotation_frame_plan(
@@ -1997,7 +1760,7 @@ def _rotation_frame_plan(
     *,
     gif_frames: int,
     tmpdir: str,
-) -> tuple[int, str, list[tuple[str, float, str | None]], list[str | None] | None]:
+) -> tuple[int, str, list[tuple[str, float, str | None]]]:
     """PNG paths and per-frame colours for one landscape rotate volume."""
     vol_key = int(spec["vol_key"])
     frame_rots = rotation_turn_y_increments(gif_frames)
@@ -2021,7 +1784,8 @@ def _rotation_frame_plan(
                 fc = chimerax_volume_color_spec(raw)
         png = os.path.join(tmpdir, f"v{vol_key:03d}_f{fi:03d}.png")
         frame_pngs.append((png, float(rot), fc))
-    return vol_key, str(spec["out_gif"]), frame_pngs, per_frame_colors
+
+    return vol_key, str(spec["out_gif"]), frame_pngs
 
 
 def render_multi_volume_rotate_session(
@@ -2029,18 +1793,20 @@ def render_multi_volume_rotate_session(
     *,
     gif_frames: int,
     dpi: int,
+    gif_duration_s: float = GIF_DURATION_S,
 ) -> list[tuple[int, str | None]]:
-    """Render a group of landscape rotate GIFs in one ChimeraX subprocess."""
+    """Render a group of landscape rotate GIFs in one ChimeraX subprocess, each of
+    whose loops takes ``gif_duration_s``.
+    """
     if not group_specs:
         return []
     gif_frames = max(4, int(gif_frames))
-    tmpdir = tempfile.mkdtemp(prefix="cryodrgn_landscape_multivol_")
     view_matrix: str | None = None
-    try:
+    with temporary_folder("cryodrgn_landscape_multivol_") as tmpdir:
         volumes: list[RotationVolumeInSession] = []
         plans: list[tuple[int, str, list[tuple[str, float, str | None]]]] = []
         for si, spec in enumerate(group_specs):
-            vol_key, out_gif, frame_pngs, _ = _rotation_frame_plan(
+            vol_key, out_gif, frame_pngs = _rotation_frame_plan(
                 spec, gif_frames=gif_frames, tmpdir=tmpdir
             )
             plans.append((vol_key, out_gif, frame_pngs))
@@ -2063,20 +1829,22 @@ def render_multi_volume_rotate_session(
             view_matrix = _extract_chimerax_view_matrix_text(out, err, matrix_log)
 
         nothing_shown = [_frame_of_one_colour(fps[0][0]) for _, _, fps in plans]
-        _retrim_rotation_pngs(all_pngs, dpi, landscape=True)
+        _retrim_rotation_pngs(all_pngs, dpi)
         results: list[tuple[int, str | None]] = []
         for i, (vol_key, out_gif, frame_pngs) in enumerate(plans):
             paths = [p for p, _, _ in frame_pngs]
             _assemble_rotation_pngs_to_gif(
-                paths, out_gif, gif_frames, nothing_shown=nothing_shown[i]
+                paths,
+                out_gif,
+                gif_frames,
+                gif_duration_s=gif_duration_s,
+                nothing_shown=nothing_shown[i],
             )
             vm_out: str | None = None
             if volumes[i].report_view_matrix and view_matrix:
                 vm_out = view_matrix
             results.append((vol_key, vm_out))
         return results
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def render_landscape_rotate_gifs(
@@ -2086,47 +1854,33 @@ def render_landscape_rotate_gifs(
     chimerax_cpus: int,
     dpi: int = 100,
 ) -> list[tuple[int, str | None]]:
-    """Hybrid scheduler with multi-volume ChimeraX sessions."""
+    """The rotating GIFs of ``vol_specs`` in multi-volume ChimeraX sessions: one
+    session in this process, or one for each group of volumes in the render processes
+    (``landscape_rotate_session_groups``). Their ``(vol_key, view matrix)`` pairs, in
+    ``vol_key`` order.
+    """
     vol_specs = list(vol_specs)
     gif_frames = max(4, int(gif_frames))
-    ncpus = max(1, min(int(chimerax_cpus), 32))
-    n_vol = len(vol_specs)
-    if n_vol == 0:
+    if not vol_specs:
         return []
-    strategy = landscape_rotate_render_strategy(n_vol, gif_frames, ncpus)
-    if strategy in ("serial_session", "parallel_session"):
-        specs = list(vol_specs)
-        use_multivol = n_vol >= 1
 
-        def _one(s: LandscapeRotateSpec) -> tuple[int, str | None]:
-            return _render_landscape_rotate_spec(s, gif_frames=gif_frames, dpi=dpi)
+    def _render_group(
+        group: list[LandscapeRotateSpec],
+    ) -> list[tuple[int, str | None]]:
+        return render_multi_volume_rotate_session(group, gif_frames=gif_frames, dpi=dpi)
 
-        def _render_group(
-            group: list[LandscapeRotateSpec],
-        ) -> list[tuple[int, str | None]]:
-            return render_multi_volume_rotate_session(
-                group, gif_frames=gif_frames, dpi=dpi
-            )
+    groups = landscape_rotate_session_groups(vol_specs, chimerax_cpus)
+    if len(groups) == 1:
+        pairs = _render_group(groups[0])
+    else:
+        batch_results = render_in_pool(
+            _render_group, [(g,) for g in groups], n_jobs=len(groups)
+        )
+        pairs = [p for batch in batch_results for p in batch]
 
-        if use_multivol:
-            groups = landscape_rotate_session_groups(specs, ncpus)
-            if len(groups) == 1:
-                pairs = _render_group(groups[0])
-            else:
-                batch_results = render_in_pool(
-                    _render_group, [(g,) for g in groups], n_jobs=len(groups)
-                )
-                pairs = [p for batch in batch_results for p in batch]
-            pairs.sort(key=lambda x: x[0])
-            return pairs
+    pairs.sort(key=lambda x: x[0])
 
-        n_jobs = landscape_rotate_parallel_jobs(ncpus, n_vol)
-        if strategy == "serial_session" or n_jobs <= 1:
-            return [_one(s) for s in specs]
-
-        return render_in_pool(_one, [(s,) for s in specs], n_jobs=n_jobs)
-
-    return []
+    return pairs
 
 
 # ---------------------------------------------------------------------------
@@ -2179,18 +1933,6 @@ class _RenderStopped(Exception):
     """The failure of a render ended with its process as the render processes were
     stopped (``_STOPPED_UNDER_WAY``).
     """
-
-
-# The thread counts that the render processes, and the ChimeraX they start, are given.
-_THREAD_VARIABLES = (
-    "OMP_NUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "BLIS_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
-    "NUMBA_NUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-)
 
 
 @dataclass(frozen=True)
@@ -2825,7 +2567,8 @@ class _RenderPool:
         process that never starts, ``_send``), they are killed with what they started
         (a request under way fails), else they are let go, and those sent meanwhile are
         waited for ``RENDER_POOL_STOP_S`` at most (``stop``). The server's virtual
-        display, which they drew on, ends as the server exits.
+        display, which they drew on, ends as the server exits. ``close`` runs as this
+        process exits, too (``_close_at_exit``).
         """
         with self._lock:
             executor, self._executor = self._executor, None
@@ -2838,42 +2581,20 @@ class _RenderPool:
         if executor is not None:
             self._shut_down(executor, kill=busy or failed, wait_s=RENDER_POOL_STOP_S)
 
+    def reopen(self) -> None:
+        """Take renders again once closed (``close``): a dashboard serves again in this
+        process. The next render starts new render processes.
+        """
+        with self._lock:
+            self._closed = False
+
 
 _RENDER_POOL = _RenderPool()
-
-
-def render_in_pool(func, arg_tuples: Sequence[tuple], *, n_jobs: int) -> list:
-    """``func(*args)`` for each of ``arg_tuples``, at most ``n_jobs`` at once, in the
-    dashboard's render processes; their values, in order (``_RenderPool.run``).
-    """
-    return _RENDER_POOL.run(func, arg_tuples, n_jobs=n_jobs)
-
-
-def render_worker_pids() -> list:
-    """The process ids of the render processes, for tests and diagnostics."""
-    return _RENDER_POOL.pids()
-
-
-def stop_render_workers() -> None:
-    """End the render processes once their renders are done: new ones start with the
-    next render, in the environment of that moment (``_RenderPool.stop``).
-    """
-    _RENDER_POOL.stop()
-
-
-def close_render_workers() -> None:
-    """End the render processes now, and refuse later renders: the dashboard is
-    stopping (``_RenderPool.close``). It runs as this process exits, too.
-    """
-    _RENDER_POOL.close()
-
-
-def reopen_render_workers() -> None:
-    """Take renders again once closed (``close_render_workers``): a dashboard serves
-    again in this process. The next render starts new render processes.
-    """
-    with _RENDER_POOL._lock:
-        _RENDER_POOL._closed = False
+render_in_pool = _RENDER_POOL.run
+render_worker_pids = _RENDER_POOL.pids
+stop_render_workers = _RENDER_POOL.stop
+close_render_workers = _RENDER_POOL.close
+reopen_render_workers = _RENDER_POOL.reopen
 
 
 def parallel_jobs(chimerax_cpus: int, n_tasks: int) -> int:
@@ -2982,38 +2703,23 @@ def render_rotating_gif(
     out_gif: str,
     *,
     gif_frames: int = DEFAULT_GIF_FRAMES,
-    ncpus: int = DEFAULT_CHIMERAX_PARALLEL,
     dpi: int = 100,
-    volume_color: str | None = None,
-    volume_colors: Sequence[str] | None = None,
-    volume_level: float | None = None,
-    corner_label: str | None = None,
-    view_turns: Sequence[ChimeraxViewTurn] | None = None,
-    view_matrix_camera: str | None = None,
-    report_view_matrix: bool = False,
-    gif_duration_s: float | None = None,
-) -> str | None:
-    """Rotating GIF via one ChimeraX session per volume (preferred over per-frame processes)."""
-    _ = ncpus  # kept for API compatibility; session path does not fan out frames
-    return render_rotating_gif_single_session(
-        mrc_path,
-        out_gif,
+    gif_duration_s: float = GIF_DURATION_S,
+    ncpus: int | None = None,
+) -> None:
+    """The rotating GIF of the volume ``mrc_path``, whose loop takes
+    ``gif_duration_s``: drawn as a landscape's sketch volume is, in a ChimeraX session
+    of its own (``render_multi_volume_rotate_session``). ``ncpus`` is not read: the
+    session draws one frame after the other.
+    """
+    render_multi_volume_rotate_session(
+        [{"vol_key": 0, "mrc_path": mrc_path, "out_gif": out_gif}],
         gif_frames=gif_frames,
         dpi=dpi,
-        volume_color=volume_color,
-        volume_colors=volume_colors,
-        volume_level=volume_level,
-        corner_label=corner_label,
-        view_turns=view_turns,
-        view_matrix_camera=view_matrix_camera,
-        report_view_matrix=report_view_matrix,
         gif_duration_s=gif_duration_s,
     )
 
 
-# Backward-compatible aliases used across the dashboard codebase.
-mrc_to_rotating_gif_single_session = render_rotating_gif_single_session
-mrc_to_rotating_gif = render_rotating_gif
+# The name landscape_volpca imports the landscape's rotating GIFs by (tests patch it
+# there).
 batch_landscape_rotate_gifs = render_landscape_rotate_gifs
-_chimerax_render_cmds = chimerax_render_cmds
-_chimerax_rotation_session_cmds = chimerax_rotation_session_cmds

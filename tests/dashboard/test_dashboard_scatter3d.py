@@ -709,6 +709,13 @@ _ROUTES = {
     ),
 }
 
+# An animation of a category with a colour that is no hex colour.
+_RED_CATEGORY = {
+    "color": "labels",
+    "discrete_keys": ["1"],
+    "discrete_label_colors": {"1": "red"},
+}
+
 # Who is asked, what for, and the reason the reply gives for refusing.
 _REFUSED = [
     ("points", {"color": "nope"}, "bad color"),
@@ -749,10 +756,12 @@ _REFUSED = [
         "bad axis",
     ),
     ("categories", {"color": "labels", "discrete_keys": ["no"]}, "No particles match"),
+    ("categories", _RED_CATEGORY, "Bad hex"),
     ("landscape categories", {"color": "labels"}, "discrete_keys"),
     ("landscape categories", {"color": "labels", "discrete_keys": ["1"] * 121}, "Too"),
     ("landscape categories", {"color": "znorm", "discrete_keys": ["1"]}, "be discrete"),
     ("landscape categories", {"discrete_keys": ["1"]}, "colour covariate is required"),
+    ("landscape categories", _RED_CATEGORY, "Bad hex"),
     ("landscape categories, no outputs", {"discrete_keys": ["1"]}, "landscape_full"),
 ]
 
@@ -871,10 +880,16 @@ class TestScatter3dReplies:
             ("landscape points by link", "landscape points"),
         ],
     )
+    @pytest.mark.parametrize(
+        "axes", [{}, {"x": ""}], ids=["the plot's axes", "an axis left empty"]
+    )
     def test_a_plot_asked_for_by_link_is_the_plot_the_page_gets(
-        self, by_link, by_page, request
+        self, by_link, by_page, axes, request
     ):
-        asked = {"color": "znorm", "palette": "Magma"}
+        """An axis left empty is the plot's own, in a link as in a page's request. (A
+        link that left an axis empty was refused.)
+        """
+        asked = {"color": "znorm", "palette": "Magma", **axes}
         linked = _ask(request, by_link, asked)
         assert linked.status_code == 200
         assert linked.get_json() == _ask(request, by_page, asked).get_json()
@@ -911,6 +926,9 @@ class TestScatter3dReplies:
     def test_a_request_the_pages_do_not_make_is_refused_with_its_reason(
         self, who, sent, refusal, request
     ):
+        """A page's script reads the reason. (An animation of categories with a colour
+        that was no hex colour got Flask's HTML error page.)
+        """
         reply = _ask(request, who, sent)
         assert reply.status_code == 400, reply.get_data(as_text=True)[:300]
         assert refusal in reply.get_json()["error"]

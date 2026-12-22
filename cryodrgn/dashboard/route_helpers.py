@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import functools
+import logging
 import os
 import re
-from typing import Any
+from typing import Any, Callable
 
-import numpy as np
 from flask import jsonify, redirect, url_for
+from werkzeug.exceptions import HTTPException
 
+from cryodrgn.dashboard.chimerax_animation import ChimeraxUnavailableError
 from cryodrgn.dashboard.covariate_labels import (
     covariate_display_map as _covariate_display_map,
 )
@@ -17,11 +20,7 @@ from cryodrgn.dashboard.particle_explorer import explorer_volumes_eligible
 from cryodrgn.dashboard.plots_color_covariate import _lower_color_series_is_discrete
 from cryodrgn.dashboard.palette_config import normalize_continuous_palette
 from cryodrgn.dashboard.preload import DEFAULT_PRELOAD_IMAGE_LIMIT
-from cryodrgn.dashboard.trajectory import (
-    direct_anchor_particle_indices_payload,
-    has_pc_columns,
-    has_umap_columns,
-)
+from cryodrgn.dashboard.trajectory import has_pc_columns, has_umap_columns
 
 __all__ = ["_covariate_display_map", "discrete_color_columns_for_exp"]
 
@@ -46,6 +45,10 @@ _EXPLORER_VOLUMES_INELIGIBLE_MSG = (
     "and weights for the current epoch."
 )
 
+# The points of a scatter drawn when a request asks for no number, and at most.
+SCATTER_POINTS_DEFAULT = 200_000
+SCATTER_POINTS_MAX = 2_000_000
+
 
 def _scatter_cap(default: int) -> tuple[int, bool]:
     """Return clamped scatter cap and whether a valid env override was present.
@@ -59,7 +62,7 @@ def _scatter_cap(default: int) -> tuple[int, bool]:
         value = int(raw)
     except ValueError:
         return default, False
-    return max(50_000, min(value, 2_000_000)), True
+    return max(50_000, min(value, SCATTER_POINTS_MAX)), True
 
 
 def _filter_ui_scatter_max_points() -> int:
@@ -74,12 +77,12 @@ def _particle_explorer_scatter_max_points() -> int:
     … --filter-max N``), use that clamped cap. Otherwise keep the historical
     200k default for ``/api/scatter`` without ``filter_ui``.
     """
-    return _scatter_cap(200_000)[0]
+    return _scatter_cap(SCATTER_POINTS_DEFAULT)[0]
 
 
 def _particle_explorer_scatter_cap_from_env() -> bool:
     """True when the explorer scatter cap comes from FILTER_MAX_POINTS (CLI or env)."""
-    return _scatter_cap(200_000)[1]
+    return _scatter_cap(SCATTER_POINTS_DEFAULT)[1]
 
 
 def default_embedding_xy_cols(
@@ -114,6 +117,33 @@ def _parse_preselect_rows_param(raw: str | None) -> tuple[list[int] | None, str 
         return None, f"invalid preselect_rows: {exc}"
 
 
+def int_field(data: dict, key: str, default: int | None = None) -> int:
+    """The integer a request sends as ``key``, or ``default`` when it has no ``key``.
+
+    Anything else it sends (text, null, a list, NaN, Infinity), and no ``key`` without
+    a default, is refused by name.
+    """
+    try:
+        return int(data.get(key, default))
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError(f"{key} must be an integer.") from err
+
+
+def int_list_field(data: dict, key: str) -> list[int] | None:
+    """The integers a request lists as ``key``, or None when it sends none."""
+    raw = data.get(key)
+    if raw is None:
+        return None
+
+    if not isinstance(raw, list):
+        raise ValueError(f"{key} must be a list of integers.")
+
+    try:
+        return [int(i) for i in raw]
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"{key} must be a list of integers.") from err
+
+
 def _parse_preload_image_limit(raw: object) -> int:
     """Positive thumbnail cache size from a request value, defaulting to 5000."""
     if raw is None or raw == "":
@@ -136,11 +166,35 @@ def _redirect(endpoint: str):
     return redirect(url_for(endpoint), code=302)
 
 
-def _trajectory_eligibility_error(e: DashboardExperiment):
-    """JSON 400 when the trajectory creator is not available, else ``None``."""
-    if explorer_volumes_eligible(e):
-        return None
-    return jsonify(error=_TRAJECTORY_INELIGIBLE_MSG), 400
+def json_errors(view: Callable) -> Callable:
+    """``view`` answering what it raises in JSON, as each ``/api/...`` route does
+    (:func:`cryodrgn.dashboard.app.create_app`): a missing ChimeraX with a 503 and
+    ``need_chimerax``, a ValueError with a 400 and its message, any other error with a
+    500 and its message, logged. HTTP errors raised by Flask are left to Flask.
+    """
+
+    @functools.wraps(view)
+    def answered(*args, **kwargs):
+        try:
+            return view(*args, **kwargs)
+        except HTTPException:
+            raise
+        except ChimeraxUnavailableError as err:
+            return jsonify(error=str(err), need_chimerax=True), 503
+        except ValueError as err:
+            return jsonify(error=str(err)), 400
+        except Exception as err:
+            logging.getLogger(view.__module__).exception("%s failed", view.__name__)
+
+            return jsonify(error=str(err)), 500
+
+    return answered
+
+
+def require_trajectory(e: DashboardExperiment) -> None:
+    """Refuse a request of the trajectory creator where it is not available."""
+    if not explorer_volumes_eligible(e):
+        raise ValueError(_TRAJECTORY_INELIGIBLE_MSG)
 
 
 def _parse_pairplot_request(
@@ -249,27 +303,3 @@ def _parse_optional_discrete_label_colors(
             )
         out[ks] = cand.lower()
     return out if out else None
-
-
-def _add_direct_anchor_pidx(
-    payload: dict,
-    p: dict,
-    z_traj: np.ndarray,
-    e: DashboardExperiment,
-) -> None:
-    """Merge anchor indices and direct-anchor particle IDs into ``payload``."""
-    if not p.get("use_anchors"):
-        return
-    payload["anchor_indices"] = p["anchor_indices"]
-    if p["mode"] != "direct":
-        payload["anchor_path_order"] = p.get("anchor_path_order", "preserve")
-        return
-    pidx = direct_anchor_particle_indices_payload(
-        anchor_indices=p["anchor_indices"],
-        interpolation_points=p["n_points"],
-        n_total=int(np.asarray(z_traj).shape[0]),
-    )
-    # A path of particles (points snapped to particles) is already named in full.
-    if pidx is not None and "traj_particle_indices" not in payload:
-        payload["traj_particle_indices"] = pidx
-    payload["anchor_path_order"] = p.get("anchor_path_order", "preserve")

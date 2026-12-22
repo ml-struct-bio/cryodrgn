@@ -45,12 +45,7 @@ from cryodrgn.dashboard.plots_color_covariate import (
     _lower_color_series_is_discrete,
     _lower_legend_entry_label,
 )
-from cryodrgn.dashboard.plots_figure_utils import (
-    _DASHBOARD_CREAM,
-    _PLOTLY_FONT,
-    DASHBOARD_SCATTER_HOVERLABEL_FONT_SIZE,
-    _plotly_to_json,
-)
+from cryodrgn.dashboard.plots_figure_utils import _plotly_to_json, scatter2d_layout
 
 _LANDSCAPE_ANIM_LOCK = threading.Lock()
 _LANDSCAPE_ANIM_ROOT: str | None = None
@@ -166,6 +161,20 @@ def kmeans_sorted_vol_indices(kmeans_dir: str) -> list[int]:
     return sorted(idx)
 
 
+def sketch_volume_ids(kmeans_dir: str, n: int) -> list[int]:
+    """The numbers of the sketch volumes of the ``n`` rows of the landscape's PCA
+    table: the first ``n`` of ``kmeans_sorted_vol_indices``. A folder with fewer is
+    refused.
+    """
+    vol_ids = kmeans_sorted_vol_indices(kmeans_dir)[:n]
+    if len(vol_ids) < n:
+        raise ValueError(
+            f"Found {len(vol_ids)} vol_*.mrc files but vol_pca has {n} rows."
+        )
+
+    return vol_ids
+
+
 def load_vol_pca_matrix(landscape_dir: str, k_sketch: int) -> np.ndarray:
     """2-D PCA coordinates matrix from ``vol_pca_{k_sketch}.pkl``."""
     pkl = os.path.join(landscape_dir, f"vol_pca_{k_sketch}.pkl")
@@ -240,8 +249,7 @@ def landscape_vol_state_hex_by_vol_index(
     n = int(pc.shape[0])
     if len(states) != n:
         return None
-    sorted_vols = kmeans_sorted_vol_indices(kmeans_dir)
-    vol_ids = sorted_vols[:n] if len(sorted_vols) >= n else sorted_vols
+    vol_ids = kmeans_sorted_vol_indices(kmeans_dir)[:n]
     if len(vol_ids) < n:
         return None
     ser = pd.Series(states)
@@ -380,12 +388,7 @@ def _sketch_continuous_covariate_per_volume_values(
     k_sketch, kmeans_dir = resolve_kmeans_sketch_bundle(landscape_dir)
     pc = load_vol_pca_matrix(landscape_dir, k_sketch)
     n = int(pc.shape[0])
-    sorted_vols = kmeans_sorted_vol_indices(kmeans_dir)
-    all_vol_ids = sorted_vols[:n] if len(sorted_vols) >= n else sorted_vols
-    if len(all_vol_ids) < n:
-        raise ValueError(
-            f"Found {len(all_vol_ids)} vol_*.mrc files but vol_pca has {n} rows."
-        )
+    all_vol_ids = sketch_volume_ids(kmeans_dir, n)
     centers_plot_rows = load_sketch_centroid_plot_df_rows(kmeans_dir, n)
 
     m_pc = _LANDSCAPE_VOL_PC_COL_RE.match(pcm)
@@ -492,12 +495,7 @@ def sketch_vol_marker_hex_by_vol_index(
     k_sketch, kmeans_dir = resolve_kmeans_sketch_bundle(landscape_dir)
     pc = load_vol_pca_matrix(landscape_dir, k_sketch)
     n = int(pc.shape[0])
-    sorted_vols = kmeans_sorted_vol_indices(kmeans_dir)
-    vol_ids = sorted_vols[:n] if len(sorted_vols) >= n else sorted_vols
-    if len(vol_ids) < n:
-        raise ValueError(
-            f"Found {len(vol_ids)} vol_*.mrc files but vol_pca has {n} rows."
-        )
+    vol_ids = sketch_volume_ids(kmeans_dir, n)
     centers_plot_rows = load_sketch_centroid_plot_df_rows(kmeans_dir, n)
     states = load_sketch_state_labels(landscape_dir)
     if states is not None and len(states) != n:
@@ -559,8 +557,7 @@ def sketch_vol_color_covariate_overlay_text(
         return None
 
     n = int(load_vol_pca_matrix(landscape_dir, k_sketch).shape[0])
-    sorted_vols = kmeans_sorted_vol_indices(kmeans_dir)
-    vol_ids = sorted_vols[:n] if len(sorted_vols) >= n else sorted_vols
+    vol_ids = kmeans_sorted_vol_indices(kmeans_dir)[:n]
     if len(vol_ids) < n:
         return None
 
@@ -611,8 +608,7 @@ def _plot_color_mode_is_continuous_numeric(
         try:
             k_sketch, kmeans_dir = resolve_kmeans_sketch_bundle(landscape_dir)
             n = int(load_vol_pca_matrix(landscape_dir, k_sketch).shape[0])
-            sorted_vols = kmeans_sorted_vol_indices(kmeans_dir)
-            vol_ids = sorted_vols[:n] if len(sorted_vols) >= n else sorted_vols
+            vol_ids = sketch_volume_ids(kmeans_dir, n)
             if (
                 _sketch_continuous_covariate_per_volume_values(
                     landscape_dir, exp, pcm, [int(vol_ids[0])]
@@ -748,16 +744,7 @@ def landscape_volpca_scatter_figure(
     if (kx, ix) == (ky, iy):
         raise ValueError("Choose two distinct axes.")
 
-    sorted_vols = kmeans_sorted_vol_indices(kmeans_dir)
-    if len(sorted_vols) < n:
-        # Still plot first n rows aligned with analyze_landscape ordering
-        pass
-    vol_ids = sorted_vols[:n] if len(sorted_vols) >= n else sorted_vols
-    if len(vol_ids) < n:
-        raise ValueError(
-            f"Found {len(vol_ids)} vol_*.mrc files but vol_pca has {n} rows."
-        )
-
+    vol_ids = sketch_volume_ids(kmeans_dir, n)
     centers_plot_rows = load_sketch_centroid_plot_df_rows(kmeans_dir, n)
     _ai = exp.all_indices
     train_image_idx_str: list[str] = []
@@ -924,21 +911,12 @@ def landscape_volpca_scatter_figure(
         marker=marker,
     )
     fig = go.Figure(sc)
-    hov_font = dict(_PLOTLY_FONT)
-    hov_font["size"] = DASHBOARD_SCATTER_HOVERLABEL_FONT_SIZE
     fig.update_layout(
-        template="plotly_white",
-        paper_bgcolor=_DASHBOARD_CREAM,
-        margin=dict(l=50, r=20, t=16, b=50),
-        title=None,
-        xaxis=dict(title=xtitle),
-        yaxis=dict(title=ytitle),
-        dragmode="lasso",
-        uirevision="vol_sketch_landscape",
-        font=_PLOTLY_FONT,
-        showlegend=False,
-        hoverlabel=dict(font=hov_font, align="left"),
+        **scatter2d_layout(
+            dict(title=xtitle), dict(title=ytitle), "vol_sketch_landscape"
+        )
     )
+
     return fig
 
 

@@ -33,45 +33,21 @@ from cryodrgn.dashboard.analyze_volume_options import (
     options_from_analyze_volume,
 )
 from cryodrgn.dashboard.data import DashboardExperiment
-from cryodrgn.dashboard.tempdirs import make_tempdir, session_root
+from cryodrgn.dashboard.tempdirs import make_tempdir, session_root, temporary_folder
 from cryodrgn.dashboard.volume_caches import VolumeJobStore, VolumeMrcCache
 
-# Re-export unified ChimeraX animation API (backward compatible).
-DEFAULT_GIF_FRAMES = cx.DEFAULT_GIF_FRAMES
+# Names of chimerax_animation's that are read from this module: by the routes, by
+# tests (which patch the renders here) and by scripts.
 DEFAULT_CHIMERAX_PARALLEL = cx.DEFAULT_CHIMERAX_PARALLEL
-GIF_DURATION_S = cx.GIF_DURATION_S
 EXPLORER_GIF_DURATION_S = cx.EXPLORER_GIF_DURATION_S
 explorer_rotation_gif_frames = cx.explorer_rotation_gif_frames
-rotation_turn_y_increments = cx.rotation_turn_y_increments
-LANDSCAPE_ROTATE_BATCH_MIN_TASKS = cx.LANDSCAPE_ROTATE_BATCH_MIN_TASKS
-LANDSCAPE_ROTATE_MAX_VOL_PARALLEL = cx.LANDSCAPE_ROTATE_MAX_VOL_PARALLEL
-PARALLEL_VOLUME_JOB_CAP = cx.PARALLEL_VOLUME_JOB_CAP
-CHIMERAX_MAX_CONCURRENT_SLOTS = cx.CHIMERAX_MAX_CONCURRENT_SLOTS
-ChimeraxViewTurn = cx.ChimeraxViewTurn
-ChimeraxPngTask = cx.ChimeraxPngTask
-LandscapeRotateSpec = cx.LandscapeRotateSpec
 LandscapeStaticView = cx.LandscapeStaticView
 chimerax_view_matrix_camera_arg = cx.chimerax_view_matrix_camera_arg
-format_chimerax_view_matrix_display = cx.format_chimerax_view_matrix_display
-chimerax_volume_color_spec = cx.chimerax_volume_color_spec
-normalize_chimerax_view_turns = cx.normalize_chimerax_view_turns
 chimerax_path = cx.chimerax_path
-run_chimerax_cmds = cx.run_chimerax_cmds
 parallel_jobs = cx.parallel_jobs
-chimerax_animation_meta = cx.chimerax_animation_meta
-mrc_to_rotating_gif = cx.mrc_to_rotating_gif
-mrc_to_rotating_gif_single_session = cx.mrc_to_rotating_gif_single_session
-batch_landscape_rotate_gifs = cx.batch_landscape_rotate_gifs
-render_landscape_rotate_gifs = cx.render_landscape_rotate_gifs
 render_landscape_cycle_static_views = cx.render_landscape_cycle_static_views
 render_static_png = cx.render_static_png
 render_static_pngs_parallel = cx.render_static_pngs_parallel
-render_rotating_gif = cx.render_rotating_gif
-landscape_rotate_render_strategy = cx.landscape_rotate_render_strategy
-landscape_rotate_parallel_jobs = cx.landscape_rotate_parallel_jobs
-_chimerax_render_cmds = cx._chimerax_render_cmds
-_chimerax_rotation_session_cmds = cx._chimerax_rotation_session_cmds
-_mpl_retrim_png = cx._mpl_retrim_png
 
 logger = logging.getLogger(__name__)
 
@@ -101,16 +77,16 @@ def montage_cell_label(idx: int) -> str:
 _mrc_cache = VolumeMrcCache()
 _job_store = VolumeJobStore()
 
-# Test / diagnostic aliases (backward compatible).
-_VOL_MRC_CACHE = _mrc_cache.entries
+# The lock of the volume cache, which tests take.
 _VOL_CACHE_LOCK = _mrc_cache.lock
-_VOL_CACHE_MAX_ENTRIES = _mrc_cache._max_entries
 
 # The name of the thread that decodes a path drawn as it decodes, as tests see it.
 PIPELINE_DECODE_THREAD = "cryodrgn-decode-while-drawing"
 
 # The name of a volume of analyze's, and its number.
 _VOLUME_NUMBER = re.compile(r"vol_(\d+)\.mrc")
+# The number in the name of a volume of a decode's folder, looked for anywhere in it.
+_VOL_INDEX = re.compile(r"vol_(\d+)")
 
 
 def _vol_cache_evict_unlocked(token: str) -> None:
@@ -218,15 +194,12 @@ def volume_cell_gif_from_cache(
     if cell_index < 0 or cell_index >= len(vfs):
         raise ValueError("cell_index out of range for cached volumes.")
     mrc_path = vfs[cell_index]
-    with tempfile.TemporaryDirectory(
-        prefix="cryodrgn_explorer_gif_", dir=session_root()
-    ) as gif_dir:
+    with temporary_folder("cryodrgn_explorer_gif_") as gif_dir:
         out_gif = os.path.join(gif_dir, "cell.gif")
         cx.render_rotating_gif(
             mrc_path,
             out_gif,
             gif_frames=gif_frames,
-            ncpus=chimerax_cpus,
             gif_duration_s=EXPLORER_GIF_DURATION_S,
         )
         with open(out_gif, "rb") as fh:
@@ -467,13 +440,6 @@ def volume_job_partial_unregister(token: str) -> None:
     _job_store.partial_unregister(token)
 
 
-def _vol_mrc_index_from_name(name: str) -> int | None:
-    m = re.search(r"vol_(\d+)", name)
-    if not m:
-        return None
-    return int(m.group(1)) - 1
-
-
 def _scan_decoded_mrc_paths(mrc_dir: str) -> dict[int, str]:
     """The decoded volumes in ``mrc_dir`` by their index, in the order of the indices
     (not the folder's, which is the file system's): those found together are drawn in
@@ -482,13 +448,12 @@ def _scan_decoded_mrc_paths(mrc_dir: str) -> dict[int, str]:
     out: dict[int, str] = {}
     if not os.path.isdir(mrc_dir):
         return out
+
     with os.scandir(mrc_dir) as it:
         for entry in it:
-            if not entry.is_file():
-                continue
-            idx = _vol_mrc_index_from_name(entry.name)
-            if idx is not None:
-                out[idx] = entry.path
+            m = _VOL_INDEX.search(entry.name)
+            if m and entry.is_file():
+                out[int(m.group(1)) - 1] = entry.path
 
     return dict(sorted(out.items()))
 
@@ -514,15 +479,42 @@ def _ready_decoded_mrc_paths(
     return ready, next_sizes
 
 
-def _count_vol_mrc_in_dir(mrc_dir: str) -> int:
-    if not os.path.isdir(mrc_dir):
+def _count_files(folder: str, keep) -> int:
+    """How many files of ``folder`` have a name that ``keep`` takes: none once it is
+    gone.
+    """
+    if not os.path.isdir(folder):
         return 0
-    n = 0
-    with os.scandir(mrc_dir) as it:
-        for entry in it:
-            if entry.is_file() and re.search(r"vol_\d+", entry.name):
-                n += 1
-    return n
+
+    with os.scandir(folder) as it:
+        return sum(1 for entry in it if entry.is_file() and keep(entry.name))
+
+
+def _with_progress(progress_token: str, n_total: int, count, work) -> None:
+    """``work()``, with the progress of the job ``progress_token`` set to ``count()``
+    every 0.15 s until it reaches ``n_total``, and to ``n_total`` once ``work`` ends.
+    """
+    stop = threading.Event()
+
+    def _watch() -> None:
+        while not stop.is_set():
+            volume_job_progress_set_done(progress_token, count())
+
+            if count() >= n_total:
+                break
+
+            time.sleep(0.15)
+
+        volume_job_progress_set_done(progress_token, n_total)
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        work()
+    finally:
+        stop.set()
+        watcher.join(timeout=2.0)
+        volume_job_progress_set_done(progress_token, n_total)
 
 
 def _run_decode_with_mrc_progress(
@@ -533,37 +525,13 @@ def _run_decode_with_mrc_progress(
 ) -> None:
     if not progress_token:
         decode_fn()
+
         return
 
-    stop = threading.Event()
+    def decoded() -> int:
+        return _count_files(mrc_dir, _VOL_INDEX.search)
 
-    def _watch() -> None:
-        while not stop.is_set():
-            volume_job_progress_set_done(progress_token, _count_vol_mrc_in_dir(mrc_dir))
-            if _count_vol_mrc_in_dir(mrc_dir) >= n_total:
-                break
-            time.sleep(0.15)
-        volume_job_progress_set_done(progress_token, n_total)
-
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
-        decode_fn()
-    finally:
-        stop.set()
-        watcher.join(timeout=2.0)
-        volume_job_progress_set_done(progress_token, n_total)
-
-
-def _count_png_in_dir(png_dir: str) -> int:
-    if not os.path.isdir(png_dir):
-        return 0
-    n = 0
-    with os.scandir(png_dir) as it:
-        for entry in it:
-            if entry.is_file() and entry.name.lower().endswith(".png"):
-                n += 1
-    return n
+    _with_progress(progress_token, n_total, decoded, decode_fn)
 
 
 def _run_chimerax_render_with_png_progress(
@@ -577,29 +545,16 @@ def _run_chimerax_render_with_png_progress(
 ) -> None:
     if not progress_token:
         render_fn()
+
         return
+
+    def drawn() -> int:
+        return _count_files(png_dir, lambda name: name.lower().endswith(".png"))
 
     volume_job_progress_register(
         progress_token, n_total, n_cpus, "chimerax", rerender=rerender
     )
-    stop = threading.Event()
-
-    def _watch() -> None:
-        while not stop.is_set():
-            volume_job_progress_set_done(progress_token, _count_png_in_dir(png_dir))
-            if _count_png_in_dir(png_dir) >= n_total:
-                break
-            time.sleep(0.15)
-        volume_job_progress_set_done(progress_token, n_total)
-
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
-        render_fn()
-    finally:
-        stop.set()
-        watcher.join(timeout=2.0)
-        volume_job_progress_set_done(progress_token, n_total)
+    _with_progress(progress_token, n_total, drawn, render_fn)
 
 
 def _coerce_z_decode_matrix(z_values: np.ndarray, zdim: int) -> np.ndarray:
@@ -796,17 +751,17 @@ def _work_out_options(
         return options
 
     path, z = probe
-    work_dir = make_tempdir(prefix="cryodrgn_decode_probe_")
-    try:
-        probe_args = (_decode_raw_volume, run, path, z, _full_box(run), work_dir)
-        options, reproduced = decode_workers.call(0, _options_in_a_worker, *probe_args)
-    except Exception as err:  # not kept: the next decode tries again
-        raise RuntimeError(
-            f"Could not work out the options analyze made {path} with, which "
-            f"decodes follow: {err}"
-        ) from err
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+    with temporary_folder("cryodrgn_decode_probe_") as work_dir:
+        try:
+            probe_args = (_decode_raw_volume, run, path, z, _full_box(run), work_dir)
+            options, reproduced = decode_workers.call(
+                0, _options_in_a_worker, *probe_args
+            )
+        except Exception as err:  # not kept: the next decode tries again
+            raise RuntimeError(
+                f"Could not work out the options analyze made {path} with, which "
+                f"decodes follow: {err}"
+            ) from err
 
     if reproduced:
         logger.info(
@@ -1132,20 +1087,12 @@ def _decode_z_values_parallel_impl(
 
 
 def _sorted_vol_mrc_paths(mrc_dir: str, n_take: int) -> list[str]:
-    indexed: list[tuple[int, str]] = []
-    with os.scandir(mrc_dir) as it:
-        for entry in it:
-            if not entry.is_file():
-                continue
-            m = re.search(r"vol_(\d+)", entry.name)
-            if m:
-                indexed.append((int(m.group(1)), entry.path))
-    indexed.sort(key=lambda t: t[0])
-    paths = [p for _, p in indexed]
+    paths = list(_scan_decoded_mrc_paths(mrc_dir).values())
     if len(paths) < n_take:
         raise RuntimeError(
             f"Expected {n_take} volumes, found {len(paths)} under {mrc_dir}."
         )
+
     return paths[:n_take]
 
 
@@ -1261,6 +1208,11 @@ def generate_trajectory_volume_b64_list(
         raise
 
 
+def volume_color_list(raw: Sequence[object]) -> list[str | None]:
+    """Each of a request's per-volume colours as text, or None for ChimeraX's own."""
+    return [None if c is None else (str(c).strip() or None) for c in raw]
+
+
 def _normalize_volume_color_list(
     volume_colors: Sequence[str | None] | None,
     n: int,
@@ -1268,16 +1220,11 @@ def _normalize_volume_color_list(
     """Pad / trim optional per-volume colours to length ``n`` (``None`` = ChimeraX default)."""
     if volume_colors is None or n < 1:
         return None
-    out: list[str | None] = []
-    for i in range(n):
-        if i >= len(volume_colors) or volume_colors[i] is None:
-            out.append(None)
-            continue
-        s = str(volume_colors[i]).strip()
-        out.append(s or None)
-    if not any(c is not None for c in out):
-        return None
-    return out
+
+    out = volume_color_list(volume_colors[:n])
+    out += [None] * (n - len(out))
+
+    return out if any(c is not None for c in out) else None
 
 
 def _chimerax_png_bytes_from_mrc_paths(
@@ -1334,9 +1281,7 @@ def _chimerax_png_bytes_from_mrc_paths(
             views, chimerax_cpus=cc, shared_framing=True
         )
 
-    with tempfile.TemporaryDirectory(
-        prefix="cryodrgn_trajectory_png_", dir=session_root()
-    ) as png_dir:
+    with temporary_folder("cryodrgn_trajectory_png_") as png_dir:
         paths: list[str] = []
         view_matrix: str | None = None
 
@@ -1834,9 +1779,7 @@ def generate_trajectory_volume_pngs(
     )
     try:
         if use_pipeline:
-            with tempfile.TemporaryDirectory(
-                prefix="cryodrgn_trajectory_png_", dir=session_root()
-            ) as png_dir:
+            with temporary_folder("cryodrgn_trajectory_png_") as png_dir:
                 (
                     png_bytes_list,
                     _view_matrix,
@@ -1916,9 +1859,7 @@ def generate_montage_volume_pngs(
         zsel = exp.z[np.asarray(rows, dtype=int)]
         vol_files = _decode_z_values_to_vol_paths(exp, zsel, mrc_dir)
         cc = max(1, min(int(chimerax_cpus), 32))
-        with tempfile.TemporaryDirectory(
-            prefix="cryodrgn_explorer_png_", dir=session_root()
-        ) as png_dir:
+        with temporary_folder("cryodrgn_explorer_png_") as png_dir:
             tasks = [
                 (i, vf, os.path.join(png_dir, f"cell_{i}.png"), 100)
                 for i, vf in enumerate(vol_files)

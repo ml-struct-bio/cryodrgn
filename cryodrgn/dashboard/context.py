@@ -17,12 +17,11 @@ from pathlib import Path
 import yaml
 from flask import Flask, current_app, g, jsonify, redirect, request, session, url_for
 
-from cryodrgn.dashboard.command_builder_cli_help import load_command_module_docstrings
+from cryodrgn.dashboard.access import STATIC_ASSET_ENDPOINTS
 from cryodrgn.dashboard.command_builder_data import (
     COMMAND_BUILDER_COMMAND_KEYS,
-    COMMAND_BUILDER_REQUIRED_FIELD_TITLES,
-    COMMAND_BUILDER_SCHEMA,
-    default_outdir_for_command,
+    command_builder_defaults,
+    cryodrgn_version_context,
 )
 from cryodrgn.dashboard.data import DashboardExperiment, list_z_epochs
 from cryodrgn.dashboard.experiment_store import EXPERIMENT_STORE, has_k_means_labels
@@ -30,17 +29,6 @@ from cryodrgn.dashboard.experiment_store import EXPERIMENT_STORE, has_k_means_la
 # ---------------------------------------------------------------------------
 # Template helpers (version / epoch stamp)
 # ---------------------------------------------------------------------------
-
-
-def _cryodrgn_version_context() -> dict[str, str]:
-    """Installed package version for nav (full string in tooltips)."""
-    try:
-        from cryodrgn import __version__ as ver  # type: ignore[attr-defined]
-    except Exception:
-        ver = "unknown"
-    ver = str(ver).strip() or "unknown"
-    short = ver.split("+", 1)[0].strip() if "+" in ver else ver
-    return {"cryodrgn_version": ver, "cryodrgn_version_short": short}
 
 
 def _epoch_output_stamp(workdir: str, epoch: int) -> tuple[str | None, str | None]:
@@ -164,63 +152,6 @@ def clear_preload_cache_for_experiment(e: object) -> int:
 def clear_experiment_caches() -> None:
     """Drop cached experiments / preloads / graph neighbors across the process."""
     EXPERIMENT_STORE.clear_all()
-
-
-# Endpoints that require a loaded experiment; every other endpoint is reachable
-# in command-builder-only mode too. Names must match Flask endpoint strings from
-# :func:`~flask.Flask.add_url_rule` (plain function name, no blueprint prefix).
-EXP_REQUIRED_ENDPOINTS = frozenset(
-    {
-        "abinit_builder_redirect",
-        "filter_page_redirect",
-        "api_save_selection",
-        "api_load_covariate_pkl",
-        "api_covariate_threshold_rows",
-        "api_covariate_legend_context",
-        "explorer",
-        "volume_viewer_page",
-        "api_explorer_volume_media",
-        "api_volume_viewer_analyze_volumes",
-        "api_volume_viewer_analyze_markers",
-        "api_volume_viewer_analyze_volume",
-        "api_volume_viewer_analyze_volumes_batch",
-        "api_volume_viewer_analyze_volumes_chimerax_batch",
-        "api_volume_viewer_decode",
-        "api_scatter",
-        "latent_3d_page",
-        "landscape_full_3d_page",
-        "api_scatter3d_z",
-        "api_scatter3d_z_landscape_full",
-        "api_latent3d_preview_png",
-        "api_latent3d_plot_gif_from_png_frames",
-        "api_latent3d_landscape_full_discrete_gif",
-        "api_latent3d_discrete_gif",
-        "api_preview_montage",
-        "api_particle_tilt_image",
-        "api_preload_images",
-        "pairplot_page",
-        "api_pairplot",
-        "api_save_pairplot_png",
-        "trajectory_creator_page",
-        "api_trajectory_volumes",
-        "api_trajectory_volumes_decode_progress",
-        "api_trajectory_volumes_partial",
-        "api_trajectory_coords",
-        "api_trajectory_save_gif",
-        "api_trajectory_save_volumes",
-        "api_trajectory_save_zpath",
-        "api_trajectory_import_anchors",
-        "api_list_server_files",
-        "api_trajectory_kmeans_centers",
-        "api_trajectory_random_indices",
-        "api_default_trajectory_endpoints",
-        "landscape_volpca_page",
-        "api_landscape_volpca_meta",
-        "api_landscape_volpca_scatter",
-        "api_landscape_volpca_generate_animations",
-        "api_landscape_volpca_save_animations",
-    }
-)
 
 
 # ---------------------------------------------------------------------------
@@ -497,8 +428,6 @@ def get_dashboard_exp(app: Flask) -> DashboardExperiment:
     return EXPERIMENT_STORE.get_experiment(wd, ep, km, start_folder=start)
 
 
-# Endpoints that serve files only: they read neither the experiment nor the session.
-STATIC_ASSET_ENDPOINTS = frozenset({"static", "bundled_plotly_js"})
 # Endpoints that switch the run or the epoch: they read neither the experiment in use
 # nor ``flask.g``, and a browser whose run fails to load must be able to switch away.
 SWITCH_ENDPOINTS = frozenset({"api_set_epoch", "api_set_workdir"})
@@ -508,6 +437,9 @@ SWITCH_ENDPOINTS = frozenset({"api_set_epoch", "api_set_workdir"})
 PAGES_WITHOUT_THE_RUN = frozenset(
     {"index", "command_builder_page", "abinit_builder_redirect"}
 )
+# Endpoints that answer before a run is chosen: those pages and the switches of run,
+# epoch and ChimeraX. Every other page and request then leads to the landing page.
+RUNLESS_ENDPOINTS = PAGES_WITHOUT_THE_RUN | SWITCH_ENDPOINTS | {"api_set_chimerax_path"}
 
 
 def bind_dashboard_exp() -> None:
@@ -515,8 +447,9 @@ def bind_dashboard_exp() -> None:
 
     Static assets are skipped, so stylesheets and scripts neither wait for the
     experiment to load nor trigger a load themselves; so are the switches of run and
-    epoch, which work whether or not the run in use loads (``SWITCH_ENDPOINTS``). A run
-    that fails to load is answered by ``_answer_without_the_run``.
+    epoch, which work whether or not the run in use loads (``SWITCH_ENDPOINTS``). With
+    no run chosen, an endpoint not in ``RUNLESS_ENDPOINTS`` leads to the landing page. A
+    run that fails to load is answered by ``_answer_without_the_run``.
     """
     if request.endpoint in STATIC_ASSET_ENDPOINTS:
         return
@@ -524,8 +457,10 @@ def bind_dashboard_exp() -> None:
     _sync_session_chimerax_to_environ(current_app)
     wd = active_workdir(current_app)
     if not wd:
-        if request.endpoint in EXP_REQUIRED_ENDPOINTS:
+        # An address that names no endpoint stays a 404 (or a 405).
+        if request.endpoint is not None and request.endpoint not in RUNLESS_ENDPOINTS:
             return redirect(url_for("index"), code=302)
+
         return
 
     if request.endpoint in SWITCH_ENDPOINTS:
@@ -807,21 +742,6 @@ def abbrev_middle(text: object, maxlen: int = 30) -> str:
     return s[:left] + ell + s[-(inner - left) :]
 
 
-def nav_interface_title(text: object) -> str:
-    """Format the nav brand’s interface line (``dashboard · <title>``).
-
-    Lowercase the whole label, then normalise word-bounded ``3d`` / ``3-d`` to
-    ``3D`` so dimension wording stays readable while the rest stays quiet.
-    """
-    s = "" if text is None else str(text).strip()
-    if not s:
-        return ""
-    out = s.lower()
-    out = re.sub(r"\b3-d\b", "3d", out)
-    out = re.sub(r"\b3d\b", "3D", out)
-    return out
-
-
 def _command_from_config(cfg: dict | None) -> str | None:
     """The cryodrgn command that wrote this training config, where its sections name it.
 
@@ -958,33 +878,7 @@ def command_builder_template_kwargs(
 ) -> dict[str, object]:
     """Template variables for ``command_builder.html`` from experiment config."""
     if exp is None:
-        return {
-            "default_cmd_type": "abinit",
-            "default_particles": "",
-            "default_ctf": "",
-            "default_workdir": "",
-            "default_epoch": "",
-            "default_zdim": 8,
-            "default_outdir_abinit": default_outdir_for_command("abinit"),
-            "default_outdir_abinit_het_old": default_outdir_for_command(
-                "abinit_het_old"
-            ),
-            "default_outdir_abinit_homo_old": default_outdir_for_command(
-                "abinit_homo_old"
-            ),
-            "default_outdir_train_vae": default_outdir_for_command("train_vae"),
-            "default_outdir_train_nn": default_outdir_for_command("train_nn"),
-            "default_outdir_train_dec": default_outdir_for_command("train_dec"),
-            "default_outdir_backproject_voxel": default_outdir_for_command(
-                "backproject_voxel"
-            ),
-            "default_poses": "",
-            "command_builder_schema": COMMAND_BUILDER_SCHEMA,
-            "command_builder_required_field_titles": (
-                COMMAND_BUILDER_REQUIRED_FIELD_TITLES
-            ),
-            "command_builder_command_docs": load_command_module_docstrings(),
-        }
+        return command_builder_defaults()
 
     cfg = exp.train_configs
     da = cfg.get("dataset_args", {}) or {}
@@ -1002,34 +896,16 @@ def command_builder_template_kwargs(
         default_poses = raw_poses.strip()
     else:
         default_poses = os.path.join(exp.workdir, f"pose.{exp.epoch}.pkl")
+
     return {
+        **command_builder_defaults(exp.workdir),
         "default_cmd_type": default_cmd_type_from_train_configs(cfg),
         "default_particles": default_particles,
         "default_ctf": default_ctf,
         "default_workdir": exp.workdir,
         "default_epoch": str(exp.epoch),
         "default_zdim": default_zdim,
-        "default_outdir_abinit": default_outdir_for_command("abinit", exp.workdir),
-        "default_outdir_abinit_het_old": default_outdir_for_command(
-            "abinit_het_old", exp.workdir
-        ),
-        "default_outdir_abinit_homo_old": default_outdir_for_command(
-            "abinit_homo_old", exp.workdir
-        ),
-        "default_outdir_train_vae": default_outdir_for_command(
-            "train_vae", exp.workdir
-        ),
-        "default_outdir_train_nn": default_outdir_for_command("train_nn", exp.workdir),
-        "default_outdir_train_dec": default_outdir_for_command(
-            "train_dec", exp.workdir
-        ),
-        "default_outdir_backproject_voxel": default_outdir_for_command(
-            "backproject_voxel", exp.workdir
-        ),
         "default_poses": default_poses,
-        "command_builder_schema": COMMAND_BUILDER_SCHEMA,
-        "command_builder_required_field_titles": COMMAND_BUILDER_REQUIRED_FIELD_TITLES,
-        "command_builder_command_docs": load_command_module_docstrings(),
     }
 
 
@@ -1090,7 +966,7 @@ def inject_meta() -> dict:
         "exp_run_log_cryodrgn_version": runlog_ver,
         "exp_run_log_cryodrgn_version_short": runlog_ver_short,
         "exp_run_log_cryodrgn_version_title": runlog_ver_title,
-        **_cryodrgn_version_context(),
+        **cryodrgn_version_context(),
         **_chimerax_nav_template_context(current_app),
     }
 
@@ -1162,6 +1038,6 @@ def _meta_without_run() -> dict:
         "exp_run_log_cryodrgn_version": runlog_ver,
         "exp_run_log_cryodrgn_version_short": runlog_ver_short,
         "exp_run_log_cryodrgn_version_title": runlog_ver_title,
-        **_cryodrgn_version_context(),
+        **cryodrgn_version_context(),
         **_chimerax_nav_template_context(current_app),
     }

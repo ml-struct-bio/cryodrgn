@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from typing import Any, cast
 
 import io
@@ -49,13 +49,14 @@ from cryodrgn.dashboard.plots_color_covariate import (
 from cryodrgn.dashboard.plots_figure_utils import (
     _DASHBOARD_CREAM,
     _PLOTLY_FONT,
-    DASHBOARD_SCATTER_HOVERLABEL_FONT_SIZE,
+    HOVERLABEL,
     _pair_grid_axis_lim_padded,
     _scatter3d_marker_size_opacity,
     _subsample,
     _UMAP_RE,
     ezlab_matplotlib_rc,
     _plotly_to_json,
+    scatter2d_layout,
 )
 
 
@@ -211,17 +212,28 @@ def _dashboard_scatter3d_glyph_visual_scale(
     )
 
 
+def _covariate_title(
+    color_col: str,
+    vol_pc_explained_variance_ratio: np.ndarray | None = None,
+) -> str:
+    """The name of colour covariate ``color_col`` in the 3-D scatters' legends and
+    hover lines: a volume PC's label (``landscape_vol_pc_column_pretty_label``), else
+    its display name.
+    """
+    title = landscape_vol_pc_column_pretty_label(
+        color_col, vol_pc_explained_variance_ratio
+    )
+
+    return covariate_display_name(color_col) if title == color_col else title
+
+
 def _continuous_hover_prefix_missing(
     color_col: str,
     vol_pc_explained_variance_ratio: np.ndarray | None = None,
 ) -> tuple[str, str]:
     """``(prefix, missing)`` strings of the continuous covariate hover line."""
-    cov_label = landscape_vol_pc_column_pretty_label(
-        color_col,
-        vol_pc_explained_variance_ratio,
-    )
-    if cov_label == color_col:
-        cov_label = covariate_display_name(color_col)
+    cov_label = _covariate_title(color_col, vol_pc_explained_variance_ratio)
+
     return f"{cov_label}: ", f"{cov_label}: —"
 
 
@@ -256,6 +268,72 @@ def _scatter_color_hover_texts(
         dtype=np.float64, copy=False
     )
     return G5Text(prefix, missing, color_vals).to_list()
+
+
+def _covariate_customdata(
+    sub: pd.DataFrame,
+    color_col: str,
+    fk_list: list[str] | None,
+    *,
+    columns: bool,
+    vol_pc_explained_variance_ratio: np.ndarray | None = None,
+) -> tuple[list[Any], list[str]]:
+    """The ``customdata`` columns of colour covariate ``color_col`` that follow a
+    particle's index and row, and their names: its filter key (``fk_list``, of a
+    discrete covariate) or its value, then its hover line. In the compact wire format
+    (``columns``) a continuous covariate's values are sent once, and its hover lines
+    as those values with their prefix (``G5Text``).
+    """
+    evr = vol_pc_explained_variance_ratio
+    if fk_list is not None:
+        keys = np.asarray(fk_list, dtype=object)
+        hover = _scatter_color_hover_texts(
+            sub, color_col, discrete_trace=True, vol_pc_explained_variance_ratio=evr
+        )
+
+        return [keys, np.asarray(hover, dtype=object)], ["fk", "hover"]
+
+    values = pd.to_numeric(sub[color_col], errors="coerce").to_numpy(
+        dtype=np.float64, copy=False
+    )
+    if columns:
+        hover_line = G5Text(*_continuous_hover_prefix_missing(color_col, evr), values)
+
+        return [NullableFloats(values), hover_line], ["value", "hover"]
+
+    shown = values.astype(object)
+    shown[~np.isfinite(values)] = None
+    hover = _scatter_color_hover_texts(
+        sub, color_col, discrete_trace=False, vol_pc_explained_variance_ratio=evr
+    )
+
+    return [shown, np.asarray(hover, dtype=object)], ["value", "hover"]
+
+
+def _discrete_legend(
+    df_all: pd.DataFrame,
+    color_col: str,
+    discrete_label_colors: dict[str, str] | None,
+    title: str,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """The colour legend of discrete covariate ``color_col`` (``cdrgn_color_legend``),
+    titled ``title``: each category's colour and its count in ``df_all``, in legend
+    order; and those counts by filter key (``cdrgn_discrete_category_counts``).
+    """
+    lookup = _stable_discrete_covariate_hex_map(
+        df_all, color_col, discrete_label_colors
+    )
+    counts = discrete_category_counts_by_filter_key(df_all, color_col)
+    legend = {
+        "type": "discrete",
+        "title": title,
+        "items": [
+            {"label": k, "color": lookup[k], "count": counts.get(k, 0)}
+            for k in sorted(lookup.keys(), key=_discrete_legend_sort_tuple)
+        ],
+    }
+
+    return legend, counts
 
 
 def scatter_json(
@@ -296,12 +374,7 @@ def scatter_json(
         and _lower_color_series_is_discrete(exp.plot_df[color_col])
     )
 
-    # ``customdata`` columns: dataset index, table row, then covariate key / value and
-    # the hover line. Kept as separate columns so the compact wire format can send
-    # each once; stacked into rows for plain figure JSON.
-    cd_cols: list[Any] = [idx_arr, row_arr]
-    cd_names: list[str] = ["index", "row"]
-    color_vals: np.ndarray | None = None
+    fk_list: list[str] | None = None
     if discrete_trace:
         hex_colors, fk_list = _scatter_discrete_marker_arrays(
             exp.plot_df,
@@ -314,8 +387,6 @@ def scatter_json(
             opacity=marker_opacity,
             color=hex_colors,
         )
-        cd_cols.append(np.asarray(fk_list, dtype=object))
-        cd_names.append("fk")
     elif color_col and color_col != "none" and color_col in sub.columns:
         marker = dict(
             size=marker_size,
@@ -330,37 +401,22 @@ def scatter_json(
                 list(stop)
                 for stop in go.scattergl.Marker(colorscale=plotly_cs).colorscale
             ]
-        color_vals = pd.to_numeric(sub[color_col], errors="coerce").to_numpy(
-            dtype=np.float64, copy=False
-        )
-        if columns:
-            cd_cols.append(NullableFloats(color_vals))
-        else:
-            finite_mask = np.isfinite(color_vals)
-            disp = color_vals.astype(object)
-            disp[~finite_mask] = None
-            cd_cols.append(disp)
-        cd_names.append("value")
     else:
         marker = dict(size=marker_size, opacity=marker_opacity, color="#4a5568")
 
+    # ``customdata`` columns: dataset index, table row, then covariate key / value and
+    # the hover line. Kept as separate columns so the compact wire format can send
+    # each once; stacked into rows for plain figure JSON.
+    cd_cols: list[Any] = [idx_arr, row_arr]
+    cd_names: list[str] = ["index", "row"]
     has_cov_color = bool(color_col and color_col != "none" and color_col in sub.columns)
     # Scattergl does not reliably show ``hovertext`` in ``hovertemplate``;
     # put the covariate line in ``customdata`` so the second line renders in WebGL too.
     if has_cov_color:
         cc = cast(str, color_col)
-        if columns and not discrete_trace and color_vals is not None:
-            cd_cols.append(G5Text(*_continuous_hover_prefix_missing(cc), color_vals))
-        else:
-            cd_cols.append(
-                np.asarray(
-                    _scatter_color_hover_texts(
-                        sub, cc, discrete_trace=bool(discrete_trace)
-                    ),
-                    dtype=object,
-                )
-            )
-        cd_names.append("hover")
+        cov_cols, cov_names = _covariate_customdata(sub, cc, fk_list, columns=columns)
+        cd_cols += cov_cols
+        cd_names += cov_names
         hover_kwargs: dict[str, Any] = dict(
             hovertemplate=(
                 "particle: %{customdata[0]}<br>" "%{customdata[3]}<extra></extra>"
@@ -389,45 +445,16 @@ def scatter_json(
         yaxis_kw["showticklabels"] = False
         yaxis_kw["showgrid"] = False
 
-    hoverlabel_font = dict(_PLOTLY_FONT)
-    hoverlabel_font["size"] = DASHBOARD_SCATTER_HOVERLABEL_FONT_SIZE
-    layout_kw: dict[str, Any] = dict(
-        template="plotly_white",
-        paper_bgcolor=_DASHBOARD_CREAM,
-        margin=dict(l=50, r=20, t=16, b=50),
-        title=None,
-        xaxis=xaxis_kw,
-        yaxis=yaxis_kw,
-        dragmode="lasso",
-        # Plotly keeps the axes' range (zoom, and the range the pages pin) while this
-        # stays the same: over a change of colour, not of axes.
-        uirevision=f"scatter {xcol} {ycol}",
-        font=_PLOTLY_FONT,
-        showlegend=False,
-        hoverlabel=dict(font=hoverlabel_font, align="left"),
-    )
+    # The range of the axes is kept over a change of colour, not of axes.
+    layout_kw = scatter2d_layout(xaxis_kw, yaxis_kw, f"scatter {xcol} {ycol}")
     legend_meta: dict[str, Any] | None = None
+    category_counts: dict[str, int] | None = None
     if has_cov_color and color_col:
         cc = cast(str, color_col)
         if discrete_trace:
-            lookup_preview = _stable_discrete_covariate_hex_map(
-                exp.plot_df, color_col, discrete_label_colors
+            legend_meta, category_counts = _discrete_legend(
+                exp.plot_df, cc, discrete_label_colors, covariate_display_name(cc)
             )
-            counts_map = discrete_category_counts_by_filter_key(exp.plot_df, color_col)
-            sort_keys = sorted(lookup_preview.keys(), key=_discrete_legend_sort_tuple)
-            color_legend_title = covariate_display_name(cc)
-            legend_meta = {
-                "type": "discrete",
-                "title": color_legend_title,
-                "items": [
-                    {
-                        "label": k,
-                        "color": lookup_preview[k],
-                        "count": counts_map.get(k, 0),
-                    }
-                    for k in sort_keys
-                ],
-            }
         else:
             _cvals, cmin, cmax = _continuous_series_stats(sub[color_col])
             color_legend_title = covariate_display_name(cc)
@@ -447,9 +474,7 @@ def scatter_json(
     if color_col and color_col != "none" and color_col in sub.columns:
         layout_meta["cdrgn_color_mode"] = "discrete" if discrete_trace else "continuous"
         if discrete_trace and color_col:
-            layout_meta[
-                "cdrgn_discrete_category_counts"
-            ] = discrete_category_counts_by_filter_key(exp.plot_df, color_col)
+            layout_meta["cdrgn_discrete_category_counts"] = category_counts
     if legend_meta is not None:
         layout_meta["cdrgn_color_legend"] = legend_meta
     if layout_meta:
@@ -609,6 +634,8 @@ def scatter3d_z_json(
     )
 
     legend_meta: dict[str, Any] | None = None
+    category_counts: dict[str, int] | None = None
+    fk_list: list[str] | None = None
     if color_col and color_col != "none" and color_col in sub.columns:
         if discrete_trace:
             hex_colors, fk_list = _scatter_discrete_marker_arrays(
@@ -622,29 +649,12 @@ def scatter3d_z_json(
                 opacity=mopacity,
                 color=hex_colors,
             )
-            lookup_preview = _stable_discrete_covariate_hex_map(
-                df_all, color_col, discrete_label_colors
-            )
-            counts_map = discrete_category_counts_by_filter_key(df_all, color_col)
-            sort_keys = sorted(lookup_preview.keys(), key=_discrete_legend_sort_tuple)
-            color_legend_title = landscape_vol_pc_column_pretty_label(
+            legend_meta, category_counts = _discrete_legend(
+                df_all,
                 color_col,
-                vol_pc_explained_variance_ratio,
+                discrete_label_colors,
+                _covariate_title(color_col, vol_pc_explained_variance_ratio),
             )
-            if color_legend_title == color_col:
-                color_legend_title = covariate_display_name(color_col)
-            legend_meta = {
-                "type": "discrete",
-                "title": color_legend_title,
-                "items": [
-                    {
-                        "label": k,
-                        "color": lookup_preview[k],
-                        "count": counts_map.get(k, 0),
-                    }
-                    for k in sort_keys
-                ],
-            }
         else:
             _cvals, cmin, cmax = _continuous_series_stats(sub[color_col])
             if pinned_color_range is not None:
@@ -659,15 +669,9 @@ def scatter3d_z_json(
                 opacity=mopacity,
                 color=hex_colors,
             )
-            color_legend_title = landscape_vol_pc_column_pretty_label(
-                color_col,
-                vol_pc_explained_variance_ratio,
-            )
-            if color_legend_title == color_col:
-                color_legend_title = covariate_display_name(color_col)
             legend_meta = {
                 "type": "continuous",
-                "title": color_legend_title,
+                "title": _covariate_title(color_col, vol_pc_explained_variance_ratio),
                 "min": cmin,
                 "max": cmax,
             }
@@ -726,59 +730,25 @@ def scatter3d_z_json(
             if discrete_trace:
                 hov += f"<br>%{{customdata[{cov_cd_idx}]}}"
             else:
-                cov_label = landscape_vol_pc_column_pretty_label(
-                    cc, vol_pc_explained_variance_ratio
-                )
-                if cov_label == cc:
-                    cov_label = covariate_display_name(cc)
+                cov_label = _covariate_title(cc, vol_pc_explained_variance_ratio)
                 hov += f"<br>{cov_label}: %{{customdata[{cov_cd_idx}]:.5g}}"
         if nv_cd_idx is not None:
             hov += f"<br>k_means_vol=%{{customdata[{nv_cd_idx}]}}"
         hover_kwargs_3d = dict(hovertemplate=hov + "<extra></extra>")
     else:
-        idx_cd = sub["index"].to_numpy()
-        cd_cols = [idx_cd, row_cd]
+        cd_cols = [sub["index"].to_numpy(), row_cd]
         cd_names = ["index", "row"]
-        color_vals_3d: np.ndarray | None = None
-        if discrete_trace:
-            cd_cols.append(np.asarray(fk_list, dtype=object))
-            cd_names.append("fk")
-        elif has_cov_color:
-            color_vals_3d = pd.to_numeric(sub[color_col], errors="coerce").to_numpy(
-                dtype=np.float64, copy=False
-            )
-            if columns:
-                cd_cols.append(NullableFloats(color_vals_3d))
-            else:
-                finite_mask = np.isfinite(color_vals_3d)
-                disp_cd = color_vals_3d.astype(object)
-                disp_cd[~finite_mask] = None
-                cd_cols.append(disp_cd)
-            cd_names.append("value")
         if has_cov_color:
             cc = cast(str, color_col)
-            if columns and color_vals_3d is not None:
-                cd_cols.append(
-                    G5Text(
-                        *_continuous_hover_prefix_missing(
-                            cc, vol_pc_explained_variance_ratio
-                        ),
-                        color_vals_3d,
-                    )
-                )
-            else:
-                cd_cols.append(
-                    np.asarray(
-                        _scatter_color_hover_texts(
-                            sub,
-                            cc,
-                            discrete_trace=bool(discrete_trace),
-                            vol_pc_explained_variance_ratio=vol_pc_explained_variance_ratio,
-                        ),
-                        dtype=object,
-                    )
-                )
-            cd_names.append("hover")
+            cov_cols, cov_names = _covariate_customdata(
+                sub,
+                cc,
+                fk_list,
+                columns=columns,
+                vol_pc_explained_variance_ratio=vol_pc_explained_variance_ratio,
+            )
+            cd_cols += cov_cols
+            cd_names += cov_names
             hover_kwargs_3d = dict(
                 hovertemplate=(
                     "particle: %{customdata[0]}<br>" "%{customdata[3]}<extra></extra>"
@@ -844,9 +814,7 @@ def scatter3d_z_json(
     if legend_meta is not None:
         plot_meta["cdrgn_color_legend"] = legend_meta
     if discrete_trace and color_col and color_col != "none":
-        plot_meta[
-            "cdrgn_discrete_category_counts"
-        ] = discrete_category_counts_by_filter_key(df_all, color_col)
+        plot_meta["cdrgn_discrete_category_counts"] = category_counts
     if color_col and color_col != "none" and color_col in sub.columns:
         plot_meta["cdrgn_color_mode"] = "discrete" if discrete_trace else "continuous"
         if not discrete_trace:
@@ -856,8 +824,6 @@ def scatter3d_z_json(
         if VOL_LANDSCAPE_IS_SKETCH_CENTROID in sub.columns:
             plot_meta["cdrgn_landscape_sketch_centroid_cd"] = True
 
-    hoverlabel_font_3d = dict(_PLOTLY_FONT)
-    hoverlabel_font_3d["size"] = DASHBOARD_SCATTER_HOVERLABEL_FONT_SIZE
     x_title, y_title, z_title = (
         scene_axis_titles if scene_axis_titles is not None else (xcol, ycol, zcol)
     )
@@ -916,7 +882,7 @@ def scatter3d_z_json(
         uirevision=uirevision,
         font=_PLOTLY_FONT,
         meta=plot_meta,
-        hoverlabel=dict(font=hoverlabel_font_3d, align="left"),
+        hoverlabel=HOVERLABEL,
     )
     if columns:
         return encode_figure_columns(
@@ -949,6 +915,55 @@ def scatter3d_z_json(
     return _plotly_to_json(fig)
 
 
+def _mpl_scatter3d_png(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    zs: np.ndarray,
+    labels: tuple[str, str, str],
+    *,
+    elev: float,
+    azim: float,
+    dpi: int,
+    lims: Sequence[list[float]] | None = None,
+    colorbar_label: str | None = None,
+    **scatter_kw: Any,
+) -> bytes:
+    """A PNG of a Matplotlib 3-D scatter of ``xs, ys, zs``, its points drawn with
+    ``scatter_kw``: with a colour bar named ``colorbar_label`` when given, the axes'
+    limits ``lims`` when given, and their titles ``labels``, seen from ``elev`` and
+    ``azim``.
+    """
+    with ezlab_matplotlib_rc():
+        fig = plt.figure(figsize=(5.2, 4.6), facecolor=_DASHBOARD_CREAM)
+        ax = fig.add_subplot(111, projection="3d", facecolor=_DASHBOARD_CREAM)
+        points = ax.scatter(xs, ys, zs, linewidths=0, depthshade=True, **scatter_kw)
+        if colorbar_label is not None:
+            fig.colorbar(points, ax=ax, shrink=0.5, pad=0.12, label=colorbar_label)
+
+        if lims is not None:
+            ax.set_xlim(lims[0])
+            ax.set_ylim(lims[1])
+            ax.set_zlim(lims[2])
+
+        ax.set_xlabel(labels[0], fontsize=10)
+        ax.set_ylabel(labels[1], fontsize=10)
+        ax.set_zlabel(labels[2], fontsize=10)
+        ax.tick_params(axis="both", labelsize=7)
+        ax.view_init(elev=float(elev), azim=float(azim))
+        fig.tight_layout(pad=0.6)
+        buf = io.BytesIO()
+        fig.savefig(
+            buf,
+            format="png",
+            dpi=dpi,
+            facecolor=_DASHBOARD_CREAM,
+            bbox_inches="tight",
+        )
+        plt.close(fig)
+
+    return buf.getvalue()
+
+
 def scatter3d_z_preview_png(
     exp: DashboardExperiment,
     xcol: str,
@@ -977,71 +992,34 @@ def scatter3d_z_preview_png(
     xs = sub[xcol].to_numpy(dtype=np.float64)
     ys = sub[ycol].to_numpy(dtype=np.float64)
     zs = sub[zcol].to_numpy(dtype=np.float64)
-
-    with ezlab_matplotlib_rc():
-        fig = plt.figure(figsize=(5.2, 4.6), facecolor=_DASHBOARD_CREAM)
-        ax = fig.add_subplot(111, projection="3d", facecolor=_DASHBOARD_CREAM)
-
-        if color_col and color_col != "none" and color_col in sub.columns:
-            if color_col == "labels":
-                colors, _legend_items = _labels_colors_and_legend_items(sub[color_col])
-                ax.scatter(
-                    xs,
-                    ys,
-                    zs,
-                    c=colors,
-                    s=0.8,
-                    alpha=0.1,
-                    linewidths=0,
-                    depthshade=True,
-                )
-            else:
-                cvals, cmin, cmax = _continuous_series_stats(sub[color_col])
-                norm = mcolors.Normalize(vmin=cmin, vmax=cmax)
-                cmap = colormaps.get_cmap(mpl_cmap_name)
-                cplot = np.where(np.isfinite(cvals), cvals, 0.5 * (cmin + cmax))
-                m = ax.scatter(
-                    xs,
-                    ys,
-                    zs,
-                    c=cplot,
-                    s=0.8,
-                    cmap=cmap,
-                    norm=norm,
-                    alpha=0.1,
-                    linewidths=0,
-                    depthshade=True,
-                )
-                fig.colorbar(m, ax=ax, shrink=0.5, pad=0.12, label=color_col)
+    colour_kw: dict[str, Any]
+    if color_col and color_col != "none" and color_col in sub.columns:
+        if color_col == "labels":
+            colors, _legend_items = _labels_colors_and_legend_items(sub[color_col])
+            colour_kw = dict(c=colors)
         else:
-            ax.scatter(
-                xs,
-                ys,
-                zs,
-                c="#4a5568",
-                s=0.8,
-                alpha=0.1,
-                linewidths=0,
-                depthshade=True,
+            cvals, cmin, cmax = _continuous_series_stats(sub[color_col])
+            colour_kw = dict(
+                c=np.where(np.isfinite(cvals), cvals, 0.5 * (cmin + cmax)),
+                cmap=colormaps.get_cmap(mpl_cmap_name),
+                norm=mcolors.Normalize(vmin=cmin, vmax=cmax),
+                colorbar_label=color_col,
             )
+    else:
+        colour_kw = dict(c="#4a5568")
 
-        ax.set_xlabel(xcol, fontsize=10)
-        ax.set_ylabel(ycol, fontsize=10)
-        ax.set_zlabel(zcol, fontsize=10)
-        ax.tick_params(axis="both", labelsize=7)
-        ax.view_init(elev=float(elev), azim=float(azim))
-        fig.tight_layout(pad=0.6)
-        buf = io.BytesIO()
-        fig.savefig(
-            buf,
-            format="png",
-            dpi=dpi,
-            facecolor=_DASHBOARD_CREAM,
-            bbox_inches="tight",
-        )
-        plt.close(fig)
-
-    return buf.getvalue()
+    return _mpl_scatter3d_png(
+        xs,
+        ys,
+        zs,
+        (xcol, ycol, zcol),
+        elev=elev,
+        azim=azim,
+        dpi=dpi,
+        s=0.8,
+        alpha=0.1,
+        **colour_kw,
+    )
 
 
 def scatter3d_discrete_level_png_bytes(
@@ -1115,79 +1093,18 @@ def scatter3d_discrete_level_png_bytes(
     ys = sub[ycol].to_numpy(dtype=np.float64)
     zs = sub[zcol].to_numpy(dtype=np.float64)
 
-    xr = list(_pair_grid_axis_lim_padded(df_all[xcol]))
-    yr = list(_pair_grid_axis_lim_padded(df_all[ycol]))
-    zr = list(_pair_grid_axis_lim_padded(df_all[zcol]))
+    lims = [list(_pair_grid_axis_lim_padded(df_all[c])) for c in (xcol, ycol, zcol)]
 
-    x_title, y_title, z_title = scene_axis_titles
-
-    with ezlab_matplotlib_rc():
-        fig = plt.figure(figsize=(5.2, 4.6), facecolor=_DASHBOARD_CREAM)
-        ax = fig.add_subplot(111, projection="3d", facecolor=_DASHBOARD_CREAM)
-        ax.scatter(
-            xs,
-            ys,
-            zs,
-            c=hex_c,
-            s=mpl_marker_area,
-            alpha=float(mopacity),
-            linewidths=0,
-            depthshade=True,
-        )
-        ax.set_xlim(xr)
-        ax.set_ylim(yr)
-        ax.set_zlim(zr)
-        ax.set_xlabel(x_title, fontsize=10)
-        ax.set_ylabel(y_title, fontsize=10)
-        ax.set_zlabel(z_title, fontsize=10)
-        ax.tick_params(axis="both", labelsize=7)
-        ax.view_init(elev=float(elev), azim=float(azim))
-        fig.tight_layout(pad=0.6)
-        buf = io.BytesIO()
-        fig.savefig(
-            buf,
-            format="png",
-            dpi=dpi,
-            facecolor=_DASHBOARD_CREAM,
-            bbox_inches="tight",
-        )
-        plt.close(fig)
-
-    return buf.getvalue()
-
-
-def scatter3d_landscape_full_discrete_level_png_bytes(
-    plot_df: pd.DataFrame,
-    xcol: str,
-    ycol: str,
-    zcol: str,
-    color_col: str,
-    filter_key: str,
-    *,
-    discrete_label_colors: dict[str, str] | None,
-    xyz_axes_allowed: frozenset[str],
-    scene_axis_titles: tuple[str, str, str],
-    elev: float = 22.0,
-    azim: float = -65.0,
-    dpi: int = 100,
-) -> bytes:
-    """Volume-landscape discrete frame (smaller markers).
-
-    Prefer :func:`scatter3d_discrete_level_png_bytes`.
-    """
-    return scatter3d_discrete_level_png_bytes(
-        plot_df,
-        xcol,
-        ycol,
-        zcol,
-        color_col,
-        filter_key,
-        discrete_label_colors=discrete_label_colors,
-        scene_axis_titles=scene_axis_titles,
-        exp=None,
-        xyz_axes_allowed=xyz_axes_allowed,
-        volume_landscape_marker_shrink=True,
+    return _mpl_scatter3d_png(
+        xs,
+        ys,
+        zs,
+        scene_axis_titles,
         elev=elev,
         azim=azim,
         dpi=dpi,
+        lims=lims,
+        c=hex_c,
+        s=mpl_marker_area,
+        alpha=float(mopacity),
     )

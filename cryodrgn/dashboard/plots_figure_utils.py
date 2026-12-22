@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from typing import Any
 
 import math
 import re
@@ -25,6 +26,35 @@ _PLOTLY_FONT = dict(
 
 # Plotly ``layout.hoverlabel.font.size`` (px) for particle / volume sketch scatters.
 DASHBOARD_SCATTER_HOVERLABEL_FONT_SIZE = 10
+
+# Plotly ``layout.hoverlabel`` of the particle and volume sketch scatters.
+HOVERLABEL = dict(
+    font=dict(_PLOTLY_FONT, size=DASHBOARD_SCATTER_HOVERLABEL_FONT_SIZE), align="left"
+)
+
+
+def scatter2d_layout(
+    xaxis: dict[str, Any], yaxis: dict[str, Any], uirevision: str
+) -> dict[str, Any]:
+    """The Plotly layout of the dashboard's 2-D scatters, of particles and of sketch
+    volumes, with the axes ``xaxis`` and ``yaxis``: no title and no legend, and a drag
+    selects with a lasso. Plotly keeps the axes' range (zoom, and the range the pages
+    pin) while ``uirevision`` stays the same.
+    """
+    return dict(
+        template="plotly_white",
+        paper_bgcolor=_DASHBOARD_CREAM,
+        margin=dict(l=50, r=20, t=16, b=50),
+        title=None,
+        xaxis=xaxis,
+        yaxis=yaxis,
+        dragmode="lasso",
+        uirevision=uirevision,
+        font=_PLOTLY_FONT,
+        showlegend=False,
+        hoverlabel=HOVERLABEL,
+    )
+
 
 # Dashboard-only discrete palette for labels/k-means (kept out of non-dashboard tools).
 _DASHBOARD_CHIMERAX_COLORS: tuple[str, ...] = (

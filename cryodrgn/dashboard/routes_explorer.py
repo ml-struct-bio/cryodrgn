@@ -1,6 +1,7 @@
 """HTTP routes: landing, explorer, latent 3-D, pair-grid-adjacent APIs.
 
-Through preload.
+Through preload. What an ``/api/...`` route raises is answered in JSON
+(:func:`route_helpers.json_errors`).
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import os
 import pickle
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import cast
+from typing import Callable, cast
 
 import numpy as np
 import pandas as pd
@@ -60,18 +61,22 @@ from cryodrgn.dashboard.particle_explorer import (
     montage_cell_label,
     start_decode_workers,
     volume_cell_gif_from_cache,
+    volume_color_list,
 )
-from cryodrgn.dashboard.plots import (
+from cryodrgn.dashboard.plots_color_covariate import (
+    _lower_color_series_is_discrete,
     covariate_legend_context_payload,
     plot_df_color_filter_mask,
+)
+from cryodrgn.dashboard.plots_figure_utils import (
     plot_df_row_indices_for_explorer_scatter,
+)
+from cryodrgn.dashboard.plots_scatter import (
     scatter3d_discrete_level_png_bytes,
-    scatter3d_landscape_full_discrete_level_png_bytes,
     scatter3d_z_json,
     scatter3d_z_preview_png,
     scatter_json,
 )
-from cryodrgn.dashboard.plots_color_covariate import _lower_color_series_is_discrete
 from cryodrgn.dashboard.preload import (
     MAX_PRELOAD_IMAGES_PER_HTTP_RESPONSE,
     encode_particle_batch,
@@ -83,8 +88,6 @@ from cryodrgn.dashboard.preload import (
     sample_plot_df_rows_for_preload,
 )
 from cryodrgn.dashboard.chimerax_animation import (
-    ChimeraxUnavailableError,
-    chimerax_view_matrix_camera_arg,
     nothing_shown_warning,
     shows_nothing,
 )
@@ -94,9 +97,12 @@ from cryodrgn.dashboard.volume_slice_viewer import (
     analyze_volumes_batch_payload,
     analyze_volumes_catalog_payload,
     analyze_volumes_chimerax_batch_payload,
+    chimerax_view_of_request,
     decode_volume_payload,
 )
 from cryodrgn.dashboard.route_helpers import (
+    SCATTER_POINTS_DEFAULT,
+    SCATTER_POINTS_MAX,
     _EXPLORER_VOLUMES_INELIGIBLE_MSG,
     _covariate_display_map,
     _filter_ui_scatter_max_points,
@@ -109,9 +115,12 @@ from cryodrgn.dashboard.route_helpers import (
     _redirect,
     default_embedding_xy_cols,
     discrete_color_columns_for_exp,
+    int_field,
+    int_list_field,
 )
 from cryodrgn.dashboard.trajectory import (
     analyze_volume_covariate_colors,
+    parse_int_from_dict,
     request_wants_volume_covariate_colors,
 )
 
@@ -151,14 +160,130 @@ def _figure_response(payload: str | bytes) -> Response:
     return Response(payload, mimetype="application/json")
 
 
-def _landscape_full_vol_pc_explained_variance(
-    exp: DashboardExperiment,
-) -> np.ndarray | None:
-    """Explained variance ratios from ``landscape.{epoch}/vol_pca_obj.pkl``.
-
-    Returns None when missing.
+def _scatter3d_request(
+    columns: pd.Index, defaults: tuple[str, str, str]
+) -> tuple[str, str, str, str | None, dict]:
+    """The axes, colour column and options of a request for a 3-D scatter, from its
+    JSON body (POST) or its query (GET); an axis it leaves empty is the default one.
+    A colour filter, the colours of categories and every point drawn come in a body.
     """
-    return load_pca_explained_variance(exp.landscape_dir)
+    post = request.method == "POST"
+    source = _request_json_dict() if post else request.args
+    xcol, ycol, zcol = (str(source.get(k) or d) for k, d in zip("xyz", defaults))
+    color = str(source.get("color") or "none")
+    if color != "none" and color not in columns:
+        raise ValueError("bad color column")
+
+    color_col = None if color == "none" else color
+    options = {"continuous_palette": source.get("palette")}
+    if post:
+        color_filter = (
+            None
+            if color_col is None
+            else _parse_color_filter_for_column(color_col, source)
+        )
+        options["color_filter"] = color_filter
+        options["discrete_label_colors"] = _parse_optional_discrete_label_colors(
+            source.get("discrete_label_colors")
+        )
+        options["no_subsample"] = _scatter3d_no_subsample_for_discrete_gif_frame(
+            source, color_filter
+        )
+
+    return xcol, ycol, zcol, color_col, {**options, **_figure_wire_kwargs(source)}
+
+
+def _landscape_full_axes(
+    e: DashboardExperiment,
+) -> tuple[pd.DataFrame, list[str], np.ndarray | None]:
+    """The particles ``analyze_landscape_full`` sampled, its volume-PC axes (three at
+    least) and their explained variance ratios; a ValueError says what is missing.
+    """
+    if not landscape_full_3d_ready(e.workdir, e.epoch):
+        raise ValueError(
+            f"Need landscape.{int(e.epoch)}/landscape_full/ with "
+            "z.sampled.pkl, ind.sampled.pkl, and vol_pca_all.pkl "
+            "(at least three PCA columns)."
+        )
+
+    try:
+        sampled = landscape_full_sampled_plot_df(e)
+    except OSError as err:  # a table that cannot be read is refused
+        raise ValueError(str(err)) from err
+
+    vol_axes = landscape_full_vol_pca_axis_columns(sampled)
+    if len(vol_axes) < 3:
+        raise ValueError(
+            "vol_pca_all.pkl must yield at least three "
+            "landscape_vol_PC* columns in the sampled table."
+        )
+
+    return sampled, vol_axes, load_pca_explained_variance(e.landscape_dir)
+
+
+def _vol_pc_axis_titles(
+    evr: np.ndarray | None, xcol: str, ycol: str, zcol: str
+) -> tuple[str, str, str]:
+    """The titles of three volume-PC axes of a scene, with their explained variance."""
+    return (
+        landscape_vol_pc_column_pretty_label(xcol, evr),
+        landscape_vol_pc_column_pretty_label(ycol, evr),
+        landscape_vol_pc_column_pretty_label(zcol, evr),
+    )
+
+
+def _discrete_level_gif(
+    data: dict,
+    table: pd.DataFrame,
+    defaults: tuple[str, str, str],
+    frame: Callable[[str, str, str, str, str, dict[str, str] | None], bytes],
+    *,
+    check_axes: bool = False,
+):
+    """The GIF a request asks for of a discrete colour covariate of ``table``, with a
+    frame for each category it lists, drawn in threads by ``frame(x, y, z, colour,
+    category, discrete_label_colors)``. ``check_axes``: refuse axes not in ``table``.
+    """
+    keys_raw = data.get("discrete_keys")
+    if not isinstance(keys_raw, list) or len(keys_raw) == 0:
+        return jsonify(error="discrete_keys must be a non-empty list."), 400
+
+    keys = [str(x) for x in keys_raw]
+    if len(keys) > 120:
+        return jsonify(error="Too many discrete levels (max 120)."), 400
+
+    xcol, ycol, zcol = (str(data.get(k) or d) for k, d in zip("xyz", defaults))
+    ccol = str(data.get("color") or "none")
+    for col, name in ((xcol, "x"), (ycol, "y"), (zcol, "z")):
+        if check_axes and col not in table.columns:
+            return jsonify(error=f"bad axis column {name!r}"), 400
+
+    if ccol == "none" or ccol not in table.columns:
+        return jsonify(error="A discrete colour covariate is required."), 400
+
+    if not _lower_color_series_is_discrete(cast(pd.Series, table[ccol])):
+        return jsonify(error="Colour column must be discrete for this export."), 400
+
+    discrete_label_colors = _parse_optional_discrete_label_colors(
+        data.get("discrete_label_colors")
+    )
+    dur_raw = data.get("frame_duration_ms", data.get("durations_ms", 960))
+
+    def png_b64(key: str) -> str:
+        png = frame(xcol, ycol, zcol, ccol, key, discrete_label_colors)
+
+        return base64.standard_b64encode(png).decode("ascii")
+
+    n_workers = min(max(1, os.cpu_count() or 4), len(keys), 16)
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        png_b64_list = list(pool.map(png_b64, keys))
+
+    if len(png_b64_list) < 2:
+        png_b64_list = png_b64_list + [png_b64_list[-1]]
+
+    gif_bytes = png_base64_frames_to_gif_bytes(png_b64_list, durations_ms=dur_raw)
+
+    return jsonify(gif_b64=base64.standard_b64encode(gif_bytes).decode("ascii"))
 
 
 _LEAD_LATENT_3D = (
@@ -274,10 +399,7 @@ def api_save_selection():
         out_base = os.path.join(e.workdir, "indices")
     else:
         sel_dir = (data.get("sel_dir") or "").strip()
-        try:
-            dir_abs = requested_path(sel_dir) if sel_dir else os.path.abspath(e.workdir)
-        except ValueError as err:
-            return jsonify(error=str(err)), 400
+        dir_abs = requested_path(sel_dir) if sel_dir else os.path.abspath(e.workdir)
 
         if not os.path.isdir(dir_abs):
             return jsonify(error=f"Directory does not exist: {dir_abs}"), 400
@@ -288,15 +410,13 @@ def api_save_selection():
     if parent:
         os.makedirs(parent, exist_ok=True)
     inverse_ds = np.setdiff1d(np.asarray(e.all_indices, dtype=int), selected_ds)
-    try:
-        with open(path_main, "wb") as fh:
-            pickle.dump(selected_ds, fh)
-        if save_inverse:
-            with open(path_inv, "wb") as fh:
-                pickle.dump(inverse_ds, fh)
-    except OSError as err:
-        logger.exception("save selection failed")
-        return jsonify(error=str(err)), 500
+    with open(path_main, "wb") as fh:
+        pickle.dump(selected_ds, fh)
+
+    if save_inverse:
+        with open(path_inv, "wb") as fh:
+            pickle.dump(inverse_ds, fh)
+
     payload = {"ok": True, "path": path_main, "n_selected": int(selected_ds.size)}
     if save_inverse:
         payload["inverse_path"] = path_inv
@@ -318,10 +438,7 @@ def api_load_covariate_pkl():
     if not server_path.lower().endswith(".pkl"):
         return jsonify(error="Select a .pkl file."), 400
 
-    try:
-        abs_path = requested_path(server_path)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
+    abs_path = requested_path(server_path)
 
     if not os.path.isfile(abs_path):
         return jsonify(error="File not found on server."), 400
@@ -440,10 +557,7 @@ def api_covariate_legend_context():
     elif col not in e.plot_df.columns:
         return jsonify(error="Invalid column."), 400
 
-    try:
-        payload = covariate_legend_context_payload(e, col, plot_df=plot_df_override)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
+    payload = covariate_legend_context_payload(e, col, plot_df=plot_df_override)
 
     return jsonify(payload)
 
@@ -547,74 +661,74 @@ def api_explorer_volume_media():
     if len(rows) > 64:
         return jsonify(error="At most 64 montage cells are supported."), 400
     mode = str(data.get("mode") or "static").strip().lower()
-    try:
-        if mode == "static":
-            cc = int(data.get("chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL))
-            blobs, cache_token = generate_montage_volume_pngs(e, rows, chimerax_cpus=cc)
-            b64s = [base64.standard_b64encode(b).decode("ascii") for b in blobs]
-            names = _cell_names(data, len(rows))
-            white = [names[i] for i, png in enumerate(blobs) if shows_nothing(png)]
-            warning = {"warning": nothing_shown_warning(white)} if white else {}
-            return jsonify(
-                ok=True,
-                format="png",
-                images=b64s,
-                rows=rows,
-                volume_cache_id=cache_token,
-                **warning,
+    if mode == "static":
+        cc = int_field(data, "chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL)
+        blobs, cache_token = generate_montage_volume_pngs(e, rows, chimerax_cpus=cc)
+        b64s = [base64.standard_b64encode(b).decode("ascii") for b in blobs]
+        names = _cell_names(data, len(rows))
+        white = [names[i] for i, png in enumerate(blobs) if shows_nothing(png)]
+        warning = {"warning": nothing_shown_warning(white)} if white else {}
+
+        return jsonify(
+            ok=True,
+            format="png",
+            images=b64s,
+            rows=rows,
+            volume_cache_id=cache_token,
+            **warning,
+        )
+
+    if mode in ("animate", "gif"):
+        cache_id = data.get("volume_cache_id")
+        if not cache_id or not isinstance(cache_id, str):
+            return (
+                jsonify(
+                    error="Animate requires volume_cache_id from Generate volumes.",
+                ),
+                400,
             )
-        if mode in ("animate", "gif"):
-            cache_id = data.get("volume_cache_id")
-            if not cache_id or not isinstance(cache_id, str):
-                return (
-                    jsonify(
-                        error="Animate requires volume_cache_id from Generate volumes.",
-                    ),
-                    400,
-                )
-            raw_ci = data.get("cell_index")
-            if raw_ci is None:
-                return jsonify(error="cell_index is required for animate."), 400
-            try:
-                cell_index = int(raw_ci)
-            except (TypeError, ValueError):
-                return jsonify(error="cell_index must be an integer."), 400
-            cc = max(
-                1, min(int(data.get("chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL)), 32)
-            )
-            raw_gf = data.get("gif_frames")
-            if raw_gf is None:
-                gf = explorer_rotation_gif_frames(cc)
-            else:
-                gf = max(4, min(int(raw_gf), 120))
-            gif_bytes = volume_cell_gif_from_cache(
-                cache_id,
-                cell_index,
-                rows_expected=tuple(rows),
-                gif_frames=gf,
-                chimerax_cpus=cc,
-            )
-            b64_one = base64.standard_b64encode(gif_bytes).decode("ascii")
-            names = _cell_names(data, len(rows))
-            name = names[cell_index] if 0 <= cell_index < len(names) else None
-            white = [name] if name and shows_nothing(gif_bytes) else []
-            warning = {"warning": nothing_shown_warning(white)} if white else {}
-            return jsonify(
-                ok=True,
-                format="gif",
-                image=b64_one,
-                cell_index=cell_index,
-                rows=rows,
-                **warning,
-            )
-        return jsonify(error='mode must be "static" or "animate".'), 400
-    except ChimeraxUnavailableError as err:
-        return jsonify(error=str(err), need_chimerax=True), 503
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("explorer volume media failed")
-        return jsonify(error=str(err)), 500
+
+        raw_ci = data.get("cell_index")
+        if raw_ci is None:
+            return jsonify(error="cell_index is required for animate."), 400
+
+        try:
+            cell_index = int(raw_ci)
+        except (TypeError, ValueError):
+            return jsonify(error="cell_index must be an integer."), 400
+
+        cc = max(
+            1, min(int_field(data, "chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL), 32)
+        )
+        raw_gf = data.get("gif_frames")
+        if raw_gf is None:
+            gf = explorer_rotation_gif_frames(cc)
+        else:
+            gf = max(4, min(int_field(data, "gif_frames"), 120))
+
+        gif_bytes = volume_cell_gif_from_cache(
+            cache_id,
+            cell_index,
+            rows_expected=tuple(rows),
+            gif_frames=gf,
+            chimerax_cpus=cc,
+        )
+        b64_one = base64.standard_b64encode(gif_bytes).decode("ascii")
+        names = _cell_names(data, len(rows))
+        name = names[cell_index] if 0 <= cell_index < len(names) else None
+        white = [name] if name and shows_nothing(gif_bytes) else []
+        warning = {"warning": nothing_shown_warning(white)} if white else {}
+
+        return jsonify(
+            ok=True,
+            format="gif",
+            image=b64_one,
+            cell_index=cell_index,
+            rows=rows,
+            **warning,
+        )
+
+    return jsonify(error='mode must be "static" or "animate".'), 400
 
 
 def api_volume_viewer_analyze_volumes():
@@ -625,14 +739,9 @@ def api_volume_viewer_analyze_volumes():
         "false",
         "no",
     )
-    try:
-        payload = analyze_volumes_catalog_payload(e, include_markers=include_markers)
-        return jsonify(payload)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("analyze volume catalog failed")
-        return jsonify(error=str(err)), 500
+    payload = analyze_volumes_catalog_payload(e, include_markers=include_markers)
+
+    return jsonify(payload)
 
 
 def api_volume_viewer_analyze_markers():
@@ -640,14 +749,9 @@ def api_volume_viewer_analyze_markers():
     e: DashboardExperiment = g.dashboard_exp
     xcol = (request.args.get("x") or request.args.get("xcol") or "").strip() or None
     ycol = (request.args.get("y") or request.args.get("ycol") or "").strip() or None
-    try:
-        payload = analyze_volume_markers_payload(e, xcol=xcol, ycol=ycol)
-        return jsonify(payload)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("analyze volume markers failed")
-        return jsonify(error=str(err)), 500
+    payload = analyze_volume_markers_payload(e, xcol=xcol, ycol=ycol)
+
+    return jsonify(payload)
 
 
 def api_volume_viewer_analyze_volume():
@@ -656,14 +760,10 @@ def api_volume_viewer_analyze_volume():
     vol_id = request.args.get("id", "").strip()
     if not vol_id:
         return jsonify(error="Query parameter id is required."), 400
-    try:
-        payload = analyze_volume_by_id_payload(e, vol_id)
-        return jsonify(payload)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("analyze volume load failed")
-        return jsonify(error=str(err)), 500
+
+    payload = analyze_volume_by_id_payload(e, vol_id)
+
+    return jsonify(payload)
 
 
 def api_volume_viewer_analyze_volumes_batch():
@@ -683,16 +783,10 @@ def api_volume_viewer_analyze_volumes_batch():
             return jsonify(error="target_d must be an integer."), 400
         if target_d < 1:
             return jsonify(error="target_d must be positive."), 400
-    try:
-        payload = analyze_volumes_batch_payload(
-            e, vol_ids, n_cpus=cpus, target_d=target_d
-        )
-        return jsonify(payload)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("analyze volume batch load failed")
-        return jsonify(error=str(err)), 500
+
+    payload = analyze_volumes_batch_payload(e, vol_ids, n_cpus=cpus, target_d=target_d)
+
+    return jsonify(payload)
 
 
 def api_volume_viewer_analyze_volumes_chimerax_batch():
@@ -703,44 +797,16 @@ def api_volume_viewer_analyze_volumes_chimerax_batch():
     if not isinstance(raw_ids, list) or not raw_ids:
         return jsonify(error="ids must be a non-empty list of volume ids."), 400
     vol_ids = [str(v) for v in raw_ids]
-    cc = max(1, min(int(data.get("chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL)), 32))
-    view_matrix_camera = None
-    raw_vm = data.get("view_matrix")
-    if raw_vm is not None:
-        if not isinstance(raw_vm, str):
-            return jsonify(error="view_matrix must be a string."), 400
-        raw_vm = raw_vm.strip()
-        if raw_vm:
-            try:
-                view_matrix_camera = chimerax_view_matrix_camera_arg(raw_vm)
-            except ValueError as err:
-                return jsonify(error=str(err)), 400
-    view_turns = None
-    iso_level = None
-    try:
-        from cryodrgn.dashboard.volume_slice_viewer import (
-            parse_chimerax_view_turns_from_request,
-            parse_iso_level_from_request,
-        )
-
-        if data.get("view_turns") is not None:
-            view_turns = parse_chimerax_view_turns_from_request(data.get("view_turns"))
-        iso_level = parse_iso_level_from_request(data)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
+    cc = max(1, min(int_field(data, "chimerax_cpus", DEFAULT_CHIMERAX_PARALLEL), 32))
+    view_matrix_camera, view_turns, iso_level = chimerax_view_of_request(data)
     volume_colors = None
     if request_wants_volume_covariate_colors(data):
-        try:
-            discrete_label_colors = _parse_optional_discrete_label_colors(
-                data.get("discrete_label_colors")
-            )
-        except ValueError as err:
-            return jsonify(error=str(err)), 400
+        discrete_label_colors = _parse_optional_discrete_label_colors(
+            data.get("discrete_label_colors")
+        )
         raw_explicit = data.get("volume_colors")
         if isinstance(raw_explicit, list) and raw_explicit:
-            volume_colors = [
-                (None if c is None else (str(c).strip() or None)) for c in raw_explicit
-            ]
+            volume_colors = volume_color_list(raw_explicit)
         else:
             volume_colors = analyze_volume_covariate_colors(
                 e,
@@ -749,24 +815,18 @@ def api_volume_viewer_analyze_volumes_chimerax_batch():
                 continuous_palette=data.get("palette"),
                 discrete_label_colors=discrete_label_colors,
             )
-    try:
-        payload = analyze_volumes_chimerax_batch_payload(
-            e,
-            vol_ids,
-            chimerax_cpus=cc,
-            view_matrix_camera=view_matrix_camera,
-            view_turns=view_turns,
-            volume_level=iso_level,
-            volume_colors=volume_colors,
-        )
-        return jsonify(payload)
-    except ChimeraxUnavailableError as err:
-        return jsonify(error=str(err), need_chimerax=True), 503
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("analyze volume chimeraX batch failed")
-        return jsonify(error=str(err)), 500
+
+    payload = analyze_volumes_chimerax_batch_payload(
+        e,
+        vol_ids,
+        chimerax_cpus=cc,
+        view_matrix_camera=view_matrix_camera,
+        view_turns=view_turns,
+        volume_level=iso_level,
+        volume_colors=volume_colors,
+    )
+
+    return jsonify(payload)
 
 
 def api_volume_viewer_decode():
@@ -780,14 +840,9 @@ def api_volume_viewer_decode():
         row = int(raw_row)
     except (TypeError, ValueError):
         return jsonify(error="row must be an integer plot_df index."), 400
-    try:
-        payload = decode_volume_payload(e, row)
-        return jsonify(payload)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("volume decode failed")
-        return jsonify(error=str(err)), 500
+    payload = decode_volume_payload(e, row)
+
+    return jsonify(payload)
 
 
 def api_scatter():
@@ -813,14 +868,14 @@ def api_scatter():
     elif explorer_scatter:
         max_pts = _particle_explorer_scatter_max_points()
     else:
-        max_pts = 200_000
-        raw_max_pts = request.args.get("max_points")
-        if raw_max_pts:
-            try:
-                max_pts = max(1, min(int(raw_max_pts), 200_000))
-            except ValueError:
-                # Invalid max_points query param; keep the default cap.
-                pass
+        # A max_points that is no number keeps the default cap.
+        max_pts = parse_int_from_dict(
+            request.args,
+            "max_points",
+            default=SCATTER_POINTS_DEFAULT,
+            lo=1,
+            hi=SCATTER_POINTS_DEFAULT,
+        )
     preselect_rows, pre_err = _parse_preselect_rows_param(
         request.args.get("preselect_rows"),
     )
@@ -846,35 +901,30 @@ def api_scatter():
     discrete_label_colors = None
     raw_dlc = request.args.get("discrete_label_colors")
     if raw_dlc:
-        try:
-            discrete_label_colors = _parse_optional_discrete_label_colors(
-                json.loads(raw_dlc)
-            )
-        except (ValueError, json.JSONDecodeError) as err:
-            return jsonify(error=str(err)), 400
-    try:
-        # WebGL trace (Scattergl) is required at explorer / filter caps: SVG Scatter
-        # cannot paint O(10^5) markers in reasonable time, so the plot stays blank and
-        # ``plotly_afterplot`` may never run before the UI looks hung. Hover text for
-        # coloured points is carried in ``customdata`` so Scattergl hovers still work
-        # (see ``scatter_json``). The dashboard JS also tolerates slow Scattergl.react.
-        js = scatter_json(
-            e,
-            xcol,
-            ycol,
-            None if ccol == "none" else ccol,
-            max_points=max_pts,
-            preselect_plot_df_rows=preselect_rows,
-            use_webgl=not use_svg,
-            marker_size=marker_size,
-            marker_opacity=marker_opacity,
-            continuous_palette=request.args.get("palette"),
-            discrete_label_colors=discrete_label_colors,
-            **_figure_wire_kwargs(request.args),
+        discrete_label_colors = _parse_optional_discrete_label_colors(
+            json.loads(raw_dlc)
         )
-    except Exception as err:
-        logger.exception("scatter plot failed")
-        return jsonify(error=str(err)), 500
+
+    # WebGL trace (Scattergl) is required at explorer / filter caps: SVG Scatter
+    # cannot paint O(10^5) markers in reasonable time, so the plot stays blank and
+    # ``plotly_afterplot`` may never run before the UI looks hung. Hover text for
+    # coloured points is carried in ``customdata`` so Scattergl hovers still work
+    # (see ``scatter_json``). The dashboard JS also tolerates slow Scattergl.react.
+    js = scatter_json(
+        e,
+        xcol,
+        ycol,
+        None if ccol == "none" else ccol,
+        max_points=max_pts,
+        preselect_plot_df_rows=preselect_rows,
+        use_webgl=not use_svg,
+        marker_size=marker_size,
+        marker_opacity=marker_opacity,
+        continuous_palette=request.args.get("palette"),
+        discrete_label_colors=discrete_label_colors,
+        **_figure_wire_kwargs(request.args),
+    )
+
     return _figure_response(js)
 
 
@@ -941,7 +991,7 @@ def landscape_full_3d_page():
         )
     dx, dy, dz = vol_axes[0], vol_axes[1], vol_axes[2]
     cols = landscape_full_sampled_numeric_covariates(sampled)
-    vol_evr = _landscape_full_vol_pc_explained_variance(e)
+    vol_evr = load_pca_explained_variance(e.landscape_dir)
     vol_anim = landscape_analysis_ready(e.workdir, e.epoch)
     return render_template(
         "latent_3d.html",
@@ -968,65 +1018,11 @@ def landscape_full_3d_page():
 def api_scatter3d_z():
     """Plotly JSON for the 3-D latent scatter."""
     e: DashboardExperiment = g.dashboard_exp
-    color_filter = None
-    if request.method == "POST":
-        payload = _request_json_dict()
-        xcol = str(payload.get("x") or "z0")
-        ycol = str(payload.get("y") or "z1")
-        zcol = str(payload.get("z") or "z2")
-        ccol = str(payload.get("color") or "none")
-        raw_palette = payload.get("palette")
-        if ccol != "none" and ccol not in e.plot_df.columns:
-            return jsonify(error="bad color column"), 400
-        try:
-            if ccol != "none":
-                color_filter = _parse_color_filter_for_column(ccol, payload)
-            discrete_label_colors = _parse_optional_discrete_label_colors(
-                payload.get("discrete_label_colors")
-            )
-            no_sub = _scatter3d_no_subsample_for_discrete_gif_frame(
-                payload, color_filter
-            )
-            js = scatter3d_z_json(
-                e,
-                xcol,
-                ycol,
-                zcol,
-                None if ccol == "none" else ccol,
-                continuous_palette=raw_palette,
-                color_filter=color_filter,
-                discrete_label_colors=discrete_label_colors,
-                no_subsample=no_sub,
-                **_figure_wire_kwargs(payload),
-            )
-        except ValueError as err:
-            return jsonify(error=str(err)), 400
-        except Exception as err:
-            logger.exception("3D latent space visualizer failed")
-            return jsonify(error=str(err)), 500
-        return _figure_response(js)
+    xcol, ycol, zcol, color_col, options = _scatter3d_request(
+        e.plot_df.columns, ("z0", "z1", "z2")
+    )
+    js = scatter3d_z_json(e, xcol, ycol, zcol, color_col, **options)
 
-    xcol = request.args.get("x", "z0")
-    ycol = request.args.get("y", "z1")
-    zcol = request.args.get("z", "z2")
-    ccol = request.args.get("color") or "none"
-    if ccol != "none" and ccol not in e.plot_df.columns:
-        return jsonify(error="bad color column"), 400
-    try:
-        js = scatter3d_z_json(
-            e,
-            xcol,
-            ycol,
-            zcol,
-            None if ccol == "none" else ccol,
-            continuous_palette=request.args.get("palette"),
-            **_figure_wire_kwargs(request.args),
-        )
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("3D latent space visualizer failed")
-        return jsonify(error=str(err)), 500
     return _figure_response(js)
 
 
@@ -1036,115 +1032,25 @@ def api_scatter3d_z_landscape_full():
     Axes are ``landscape_vol_PC*``.
     """
     e: DashboardExperiment = g.dashboard_exp
-    if not landscape_full_3d_ready(e.workdir, e.epoch):
-        return (
-            jsonify(
-                error=(
-                    f"Need landscape.{int(e.epoch)}/landscape_full/ with "
-                    "z.sampled.pkl, ind.sampled.pkl, and vol_pca_all.pkl "
-                    "(at least three PCA columns)."
-                )
-            ),
-            400,
-        )
-    try:
-        sampled = landscape_full_sampled_plot_df(e)
-    except (FileNotFoundError, ValueError, OSError) as err:
-        return jsonify(error=str(err)), 400
+    sampled, vol_axes, evr = _landscape_full_axes(e)
+    xcol, ycol, zcol, color_col, options = _scatter3d_request(
+        sampled.columns, (vol_axes[0], vol_axes[1], vol_axes[2])
+    )
+    js = scatter3d_z_json(
+        e,
+        xcol,
+        ycol,
+        zcol,
+        color_col,
+        plot_df=sampled,
+        uirevision="scatter3d_z_landscape_full",
+        xyz_axes_allowed=frozenset(vol_axes),
+        scene_axis_titles=_vol_pc_axis_titles(evr, xcol, ycol, zcol),
+        vol_pc_explained_variance_ratio=evr,
+        volume_landscape_3d_style=True,
+        **options,
+    )
 
-    vol_axes = landscape_full_vol_pca_axis_columns(sampled)
-    if len(vol_axes) < 3:
-        return (
-            jsonify(
-                error=(
-                    "vol_pca_all.pkl must yield at least three "
-                    "landscape_vol_PC* columns in the sampled table."
-                )
-            ),
-            400,
-        )
-    ax_allow = frozenset(vol_axes)
-    d0, d1, d2 = vol_axes[0], vol_axes[1], vol_axes[2]
-    evr = _landscape_full_vol_pc_explained_variance(e)
-
-    def _vol_landscape_scene_titles(xc: str, yc: str, zc: str) -> tuple[str, str, str]:
-        return (
-            landscape_vol_pc_column_pretty_label(xc, evr),
-            landscape_vol_pc_column_pretty_label(yc, evr),
-            landscape_vol_pc_column_pretty_label(zc, evr),
-        )
-
-    color_filter = None
-    if request.method == "POST":
-        payload = _request_json_dict()
-        xcol = str(payload.get("x") or d0)
-        ycol = str(payload.get("y") or d1)
-        zcol = str(payload.get("z") or d2)
-        ccol = str(payload.get("color") or "none")
-        raw_palette = payload.get("palette")
-        if ccol != "none" and ccol not in sampled.columns:
-            return jsonify(error="bad color column"), 400
-        try:
-            if ccol != "none":
-                color_filter = _parse_color_filter_for_column(ccol, payload)
-            discrete_label_colors = _parse_optional_discrete_label_colors(
-                payload.get("discrete_label_colors")
-            )
-            no_sub = _scatter3d_no_subsample_for_discrete_gif_frame(
-                payload, color_filter
-            )
-            js = scatter3d_z_json(
-                e,
-                xcol,
-                ycol,
-                zcol,
-                None if ccol == "none" else ccol,
-                continuous_palette=raw_palette,
-                color_filter=color_filter,
-                discrete_label_colors=discrete_label_colors,
-                plot_df=sampled,
-                uirevision="scatter3d_z_landscape_full",
-                xyz_axes_allowed=ax_allow,
-                scene_axis_titles=_vol_landscape_scene_titles(xcol, ycol, zcol),
-                vol_pc_explained_variance_ratio=evr,
-                volume_landscape_3d_style=True,
-                no_subsample=no_sub,
-                **_figure_wire_kwargs(payload),
-            )
-        except ValueError as err:
-            return jsonify(error=str(err)), 400
-        except Exception as err:
-            logger.exception("3D volume landscapes scatter failed")
-            return jsonify(error=str(err)), 500
-        return _figure_response(js)
-
-    xcol = request.args.get("x", d0)
-    ycol = request.args.get("y", d1)
-    zcol = request.args.get("z", d2)
-    ccol = request.args.get("color") or "none"
-    if ccol != "none" and ccol not in sampled.columns:
-        return jsonify(error="bad color column"), 400
-    try:
-        js = scatter3d_z_json(
-            e,
-            xcol,
-            ycol,
-            zcol,
-            None if ccol == "none" else ccol,
-            continuous_palette=request.args.get("palette"),
-            plot_df=sampled,
-            uirevision="scatter3d_z_landscape_full",
-            xyz_axes_allowed=ax_allow,
-            scene_axis_titles=_vol_landscape_scene_titles(xcol, ycol, zcol),
-            vol_pc_explained_variance_ratio=evr,
-            volume_landscape_3d_style=True,
-            **_figure_wire_kwargs(request.args),
-        )
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("3D volume landscapes scatter failed")
-        return jsonify(error=str(err)), 500
     return _figure_response(js)
 
 
@@ -1162,22 +1068,18 @@ def api_latent3d_preview_png():
         return jsonify(error="elev/azim must be numeric"), 400
     if ccol != "none" and ccol not in e.plot_df.columns:
         return jsonify(error="bad color column"), 400
-    try:
-        png = scatter3d_z_preview_png(
-            e,
-            xcol,
-            ycol,
-            zcol,
-            None if ccol == "none" else ccol,
-            continuous_palette=request.args.get("palette"),
-            elev=elev,
-            azim=azim,
-        )
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("3D latent preview PNG failed")
-        return jsonify(error=str(err)), 500
+
+    png = scatter3d_z_preview_png(
+        e,
+        xcol,
+        ycol,
+        zcol,
+        None if ccol == "none" else ccol,
+        continuous_palette=request.args.get("palette"),
+        elev=elev,
+        azim=azim,
+    )
+
     return Response(png, mimetype="image/png")
 
 
@@ -1195,15 +1097,8 @@ def api_latent3d_plot_gif_from_png_frames():
     if len(str_frames) != len(frames):
         return jsonify(error="each frame must be a string."), 400
     dur_raw = data.get("durations_ms", data.get("duration_ms", 100))
-    try:
-        gif_bytes = png_base64_frames_to_gif_bytes(str_frames, durations_ms=dur_raw)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except RuntimeError as err:
-        return jsonify(error=str(err)), 500
-    except Exception as err:
-        logger.exception("latent3d GIF assembly failed")
-        return jsonify(error=str(err)), 500
+    gif_bytes = png_base64_frames_to_gif_bytes(str_frames, durations_ms=dur_raw)
+
     return jsonify(
         gif_b64=base64.standard_b64encode(gif_bytes).decode("ascii"),
     )
@@ -1215,108 +1110,25 @@ def api_latent3d_landscape_full_discrete_gif():
     Avoids browser WebGL capture.
     """
     e: DashboardExperiment = g.dashboard_exp
-    if not landscape_full_3d_ready(e.workdir, e.epoch):
-        return (
-            jsonify(
-                error=(
-                    f"Need landscape.{int(e.epoch)}/landscape_full/ with "
-                    "z.sampled.pkl, ind.sampled.pkl, and vol_pca_all.pkl "
-                    "(at least three PCA columns)."
-                )
-            ),
-            400,
-        )
-    try:
-        sampled = landscape_full_sampled_plot_df(e)
-    except (FileNotFoundError, ValueError, OSError) as err:
-        return jsonify(error=str(err)), 400
+    sampled, vol_axes, evr = _landscape_full_axes(e)
 
-    vol_axes = landscape_full_vol_pca_axis_columns(sampled)
-    if len(vol_axes) < 3:
-        return (
-            jsonify(
-                error=(
-                    "vol_pca_all.pkl must yield at least three "
-                    "landscape_vol_PC* columns in the sampled table."
-                )
-            ),
-            400,
-        )
-    ax_allow = frozenset(vol_axes)
-    d0, d1, d2 = vol_axes[0], vol_axes[1], vol_axes[2]
-    evr = _landscape_full_vol_pc_explained_variance(e)
-
-    def _scene_titles(xc: str, yc: str, zc: str) -> tuple[str, str, str]:
-        return (
-            landscape_vol_pc_column_pretty_label(xc, evr),
-            landscape_vol_pc_column_pretty_label(yc, evr),
-            landscape_vol_pc_column_pretty_label(zc, evr),
-        )
-
-    data = _request_json_dict()
-    keys_raw = data.get("discrete_keys")
-    if not isinstance(keys_raw, list) or len(keys_raw) == 0:
-        return jsonify(error="discrete_keys must be a non-empty list."), 400
-    keys = [str(x) for x in keys_raw]
-    if len(keys) > 120:
-        return jsonify(error="Too many discrete levels (max 120)."), 400
-
-    xcol = str(data.get("x") or d0)
-    ycol = str(data.get("y") or d1)
-    zcol = str(data.get("z") or d2)
-    ccol = str(data.get("color") or "none")
-    if ccol == "none" or ccol not in sampled.columns:
-        return jsonify(error="A discrete colour covariate is required."), 400
-    if not _lower_color_series_is_discrete(cast(pd.Series, sampled[ccol])):
-        return jsonify(error="Colour column must be discrete for this export."), 400
-
-    discrete_label_colors = _parse_optional_discrete_label_colors(
-        data.get("discrete_label_colors")
-    )
-
-    dur_raw = data.get("frame_duration_ms", data.get("durations_ms", 960))
-
-    titles = _scene_titles(xcol, ycol, zcol)
-
-    def _png_b64_for_key(k: str) -> str:
-        png = scatter3d_landscape_full_discrete_level_png_bytes(
+    def frame(xcol, ycol, zcol, ccol, key, discrete_label_colors):
+        return scatter3d_discrete_level_png_bytes(
             sampled,
             xcol,
             ycol,
             zcol,
             ccol,
-            k,
+            key,
             discrete_label_colors=discrete_label_colors,
-            xyz_axes_allowed=ax_allow,
-            scene_axis_titles=titles,
+            scene_axis_titles=_vol_pc_axis_titles(evr, xcol, ycol, zcol),
+            exp=None,
+            xyz_axes_allowed=frozenset(vol_axes),
+            volume_landscape_marker_shrink=True,
         )
-        return base64.standard_b64encode(png).decode("ascii")
 
-    n_workers = min(max(1, os.cpu_count() or 4), len(keys), 16)
-    try:
-        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            png_b64_list = list(pool.map(_png_b64_for_key, keys))
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("discrete-level landscape GIF frame render failed")
-        return jsonify(error=str(err)), 500
-
-    if len(png_b64_list) < 2:
-        png_b64_list = png_b64_list + [png_b64_list[-1]]
-
-    try:
-        gif_bytes = png_base64_frames_to_gif_bytes(png_b64_list, durations_ms=dur_raw)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except RuntimeError as err:
-        return jsonify(error=str(err)), 500
-    except Exception as err:
-        logger.exception("discrete-level landscape GIF assembly failed")
-        return jsonify(error=str(err)), 500
-
-    return jsonify(
-        gif_b64=base64.standard_b64encode(gif_bytes).decode("ascii"),
+    return _discrete_level_gif(
+        _request_json_dict(), sampled, (vol_axes[0], vol_axes[1], vol_axes[2]), frame
     )
 
 
@@ -1327,77 +1139,23 @@ def api_latent3d_discrete_gif():
     if zdim < 3:
         return jsonify(error="Need at least three latent dimensions (z0, z1, z2)."), 400
 
-    data = _request_json_dict()
-    keys_raw = data.get("discrete_keys")
-    if not isinstance(keys_raw, list) or len(keys_raw) == 0:
-        return jsonify(error="discrete_keys must be a non-empty list."), 400
-    keys = [str(x) for x in keys_raw]
-    if len(keys) > 120:
-        return jsonify(error="Too many discrete levels (max 120)."), 400
-
-    d0, d1, d2 = "z0", "z1", "z2"
-    xcol = str(data.get("x") or d0)
-    ycol = str(data.get("y") or d1)
-    zcol = str(data.get("z") or d2)
-    ccol = str(data.get("color") or "none")
-    plot_df = e.plot_df
-    for col, name in ((xcol, "x"), (ycol, "y"), (zcol, "z")):
-        if col not in plot_df.columns:
-            return jsonify(error=f"bad axis column {name!r}"), 400
-    if ccol == "none" or ccol not in plot_df.columns:
-        return jsonify(error="A discrete colour covariate is required."), 400
-    if not _lower_color_series_is_discrete(cast(pd.Series, plot_df[ccol])):
-        return jsonify(error="Colour column must be discrete for this export."), 400
-
-    discrete_label_colors = _parse_optional_discrete_label_colors(
-        data.get("discrete_label_colors")
-    )
-
-    dur_raw = data.get("frame_duration_ms", data.get("durations_ms", 960))
-
-    titles = (xcol, ycol, zcol)
-
-    def _png_b64_for_key(k: str) -> str:
-        png = scatter3d_discrete_level_png_bytes(
-            plot_df,
+    def frame(xcol, ycol, zcol, ccol, key, discrete_label_colors):
+        return scatter3d_discrete_level_png_bytes(
+            e.plot_df,
             xcol,
             ycol,
             zcol,
             ccol,
-            k,
+            key,
             discrete_label_colors=discrete_label_colors,
-            scene_axis_titles=titles,
+            scene_axis_titles=(xcol, ycol, zcol),
             exp=e,
             xyz_axes_allowed=None,
             volume_landscape_marker_shrink=False,
         )
-        return base64.standard_b64encode(png).decode("ascii")
 
-    n_workers = min(max(1, os.cpu_count() or 4), len(keys), 16)
-    try:
-        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            png_b64_list = list(pool.map(_png_b64_for_key, keys))
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except Exception as err:
-        logger.exception("discrete-level latent 3D GIF frame render failed")
-        return jsonify(error=str(err)), 500
-
-    if len(png_b64_list) < 2:
-        png_b64_list = png_b64_list + [png_b64_list[-1]]
-
-    try:
-        gif_bytes = png_base64_frames_to_gif_bytes(png_b64_list, durations_ms=dur_raw)
-    except ValueError as err:
-        return jsonify(error=str(err)), 400
-    except RuntimeError as err:
-        return jsonify(error=str(err)), 500
-    except Exception as err:
-        logger.exception("discrete-level latent 3D GIF assembly failed")
-        return jsonify(error=str(err)), 500
-
-    return jsonify(
-        gif_b64=base64.standard_b64encode(gif_bytes).decode("ascii"),
+    return _discrete_level_gif(
+        _request_json_dict(), e.plot_df, ("z0", "z1", "z2"), frame, check_axes=True
     )
 
 
@@ -1492,81 +1250,27 @@ def api_preload_images():
     cols = e.plot_df.columns
     restrict_list: list[int] | None = None
     initial_list: list[int] | None = None
-    restrict_to_scatter = False
-    scatter_max_points = 200_000
 
     if request.method == "POST":
         data = _request_json_dict()
+        source = data
         xcol = str(data.get("x") or "")
         ycol = str(data.get("y") or "")
         response_mode = str(data.get("response_mode") or "full")
         restrict_to_scatter = bool(data.get("restrict_to_scatter_plot"))
-        smp = data.get("scatter_max_points")
-        if smp is not None and smp != "":
-            try:
-                scatter_max_points = max(1, min(int(smp), 2_000_000))
-            except (TypeError, ValueError):
-                scatter_max_points = 200_000
-        try:
-            max_images = _parse_preload_image_limit(data.get("cache_size"))
-        except ValueError as err:
-            return jsonify(error=str(err)), 400
-        raw_list = data.get("selected_rows")
-        if raw_list is None:
-            restrict_list = None
-        elif not isinstance(raw_list, list):
-            return jsonify(error="selected_rows must be a JSON array of integers."), 400
-        else:
-            try:
-                restrict_list = [int(r) for r in raw_list]
-            except (TypeError, ValueError):
-                return (
-                    jsonify(error="selected_rows must be a JSON array of integers."),
-                    400,
-                )
-            if not restrict_list:
-                restrict_list = None
-        raw_initial_list = data.get("initial_rows")
-        if raw_initial_list is None:
-            initial_list = None
-        elif not isinstance(raw_initial_list, list):
-            return jsonify(error="initial_rows must be a JSON array of integers."), 400
-        else:
-            try:
-                initial_list = [int(r) for r in raw_initial_list]
-            except (TypeError, ValueError):
-                return (
-                    jsonify(error="initial_rows must be a JSON array of integers."),
-                    400,
-                )
-            if not initial_list:
-                initial_list = None
-        raw_have = data.get("have_rows")
-        if raw_have is None:
-            have_rows = None
-        elif not isinstance(raw_have, list):
-            return jsonify(error="have_rows must be a JSON array of integers."), 400
-        else:
-            try:
-                have_rows = {int(r) for r in raw_have}
-            except (TypeError, ValueError):
-                return jsonify(error="have_rows must be a JSON array of integers."), 400
+        max_images = _parse_preload_image_limit(data.get("cache_size"))
+        restrict_list = int_list_field(data, "selected_rows") or None
+        initial_list = int_list_field(data, "initial_rows") or None
+        have = int_list_field(data, "have_rows")
+        have_rows = None if have is None else set(have)
     else:
+        source = request.args
         have_rows = None
         xcol = request.args.get("x", "")
         ycol = request.args.get("y", "")
         response_mode = str(request.args.get("response_mode") or "full")
         restrict_to_scatter = request.args.get("restrict_to_scatter_plot") == "1"
-        sms = (request.args.get("scatter_max_points") or "").strip()
-        if sms:
-            try:
-                scatter_max_points = max(1, min(int(sms), 2_000_000))
-            except ValueError:
-                scatter_max_points = 200_000
-        try:
-            max_images = _parse_preload_image_limit(request.args.get("cache_size"))
-        except ValueError as err:
-            return jsonify(error=str(err)), 400
+        max_images = _parse_preload_image_limit(request.args.get("cache_size"))
         raw_sel = (request.args.get("selected_rows") or "").strip()
         if raw_sel:
             try:
@@ -1581,6 +1285,14 @@ def api_preload_images():
             if not restrict_list:
                 restrict_list = None
 
+    # A scatter_max_points that is no number keeps the default.
+    scatter_max_points = parse_int_from_dict(
+        source,
+        "scatter_max_points",
+        default=SCATTER_POINTS_DEFAULT,
+        lo=1,
+        hi=SCATTER_POINTS_MAX,
+    )
     if xcol not in cols:
         xcol = str(cols[0])
     if ycol not in cols:
@@ -1637,15 +1349,10 @@ def api_preload_images():
     )
     cpus = int(current_app.config.get("PRELOAD_CPUS") or 4)
 
-    def _preload_json(**payload):
-        return jsonify(payload)
-
     def _encode_indices(global_indices: list[int]) -> list[str]:
         img_src = e.particle_image_source()
         parallel_threshold = max(128, cpus * 32)
         if cpus > 1 and len(global_indices) >= parallel_threshold:
-            from concurrent.futures import ThreadPoolExecutor
-
             chunk_sz = -(-len(global_indices) // cpus)
             chunks = [
                 global_indices[i : i + chunk_sz]
@@ -1714,7 +1421,8 @@ def api_preload_images():
         elapsed = round(cached_elapsed + batch_elapsed, 1)
         if new_rows:
             PRELOAD_CACHE[key] = (cached_rows, cached_imgs, elapsed)
-        return _preload_json(
+
+        return jsonify(
             rows=add_rows,
             images=add_imgs,
             elapsed=elapsed,
@@ -1734,7 +1442,8 @@ def api_preload_images():
                     total_cached=len(cached_rows),
                     batch_elapsed=0.0,
                 )
-            return _preload_json(
+
+            return jsonify(
                 rows=cached_rows[:max_images],
                 images=cached_imgs[:max_images],
                 elapsed=cached_elapsed,
@@ -1762,9 +1471,8 @@ def api_preload_images():
                     total_cached=len(cached_rows),
                     batch_elapsed=0.0,
                 )
-            return _preload_json(
-                rows=cached_rows, images=cached_imgs, elapsed=cached_elapsed
-            )
+
+            return jsonify(rows=cached_rows, images=cached_imgs, elapsed=cached_elapsed)
         add_imgs = _encode_indices(add_global_indices)
         rows = cached_rows + add_rows
         imgs = cached_imgs + add_imgs
@@ -1772,14 +1480,15 @@ def api_preload_images():
         elapsed = round(cached_elapsed + batch_elapsed, 1)
         PRELOAD_CACHE[key] = (rows, imgs, elapsed)
         if delta_response:
-            return _preload_json(
+            return jsonify(
                 rows=add_rows,
                 images=add_imgs,
                 elapsed=elapsed,
                 total_cached=len(rows),
                 batch_elapsed=batch_elapsed,
             )
-        return _preload_json(rows=rows, images=imgs, elapsed=elapsed)
+
+        return jsonify(rows=rows, images=imgs, elapsed=elapsed)
 
     t0 = time.monotonic()
     rows, global_indices = sample_plot_df_rows_for_preload(
@@ -1796,6 +1505,5 @@ def api_preload_images():
 
     elapsed = round(time.monotonic() - t0, 1)
     PRELOAD_CACHE[key] = (rows, imgs, elapsed)
-    return _preload_json(
-        rows=rows, images=imgs, elapsed=elapsed, total_cached=len(rows)
-    )
+
+    return jsonify(rows=rows, images=imgs, elapsed=elapsed, total_cached=len(rows))

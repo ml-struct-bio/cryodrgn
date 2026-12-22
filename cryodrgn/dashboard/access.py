@@ -29,7 +29,7 @@ TOKEN_ENV = "CRYODRGN_DASHBOARD_TOKEN"
 TOKEN_HEADER = "X-Cryodrgn-Token"
 
 # Package files only (scripts, styles, Plotly): nothing in them depends on the run.
-_OPEN_ENDPOINTS = frozenset({"static", "bundled_plotly_js"})
+STATIC_ASSET_ENDPOINTS = frozenset({"static", "bundled_plotly_js"})
 
 _NEED_LINK_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>cryoDRGN dashboard</title>
@@ -82,7 +82,7 @@ def require_access_token() -> Response | None:
     """``before_request`` hook: let the request through, swap a URL token, or refuse."""
     token = current_app.config.get("DASHBOARD_ACCESS_TOKEN")
 
-    if not token or request.endpoint in _OPEN_ENDPOINTS:
+    if not token or request.endpoint in STATIC_ASSET_ENDPOINTS:
         return None
 
     cookie = current_app.config["DASHBOARD_ACCESS_COOKIE"]

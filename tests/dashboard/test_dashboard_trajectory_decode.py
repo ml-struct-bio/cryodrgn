@@ -520,6 +520,7 @@ class TestTrajectoryVolumes:
             ),
             ({"decode_job_id": 5}, "decode_job_id must be a string."),
             ({"decode_job_total": "all"}, "decode_job_total must be an integer."),
+            ({"chimerax_cpus": "many"}, "chimerax_cpus must be an integer."),
             ({"decode_indices": [0, 5]}, "decode_indices out of range: 5"),
             ({"decode_indices": [-1]}, "decode_indices out of range: -1"),
             (
@@ -541,6 +542,9 @@ class TestTrajectoryVolumes:
     def test_what_is_wrong_with_a_decode_request_is_said(
         self, decoding_client, asked, message
     ):
+        """Refused with the reason. (A count of CPUs that was not an integer was refused
+        in Python's words.)
+        """
         assert self.rendered(decoding_client, 400, **asked)["error"] == message
 
     @pytest.mark.parametrize("asked, message", BAD_VIEWS)

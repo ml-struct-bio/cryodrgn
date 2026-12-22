@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -84,15 +85,7 @@ def _default_from_add_argument(call: ast.Call) -> Any:
 
 def resolve_help_default_placeholders(help: str, default: Any) -> str:
     """Replace argparse ``%(default)s`` with a concrete value for UI tooltips."""
-    if "%(default)s" not in help:
-        return help
-    if default is None:
-        disp = "None"
-    elif isinstance(default, bool):
-        disp = str(default)
-    else:
-        disp = str(default)
-    return help.replace("%(default)s", disp)
+    return help.replace("%(default)s", str(default))
 
 
 def _default_for_arg(arg: dict[str, Any], defaults_map: dict[str, Any]) -> Any:
@@ -106,50 +99,64 @@ def _default_for_arg(arg: dict[str, Any], defaults_map: dict[str, Any]) -> Any:
     return None
 
 
+def _command_tree(path: Path) -> ast.Module:
+    """The syntax tree of the command module at ``path``."""
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def _add_argument_calls(
+    tree: ast.AST,
+) -> Iterator[tuple[ast.Call, list[str], str | None]]:
+    """Each ``add_argument`` call in ``tree``, with its option strings and its first
+    positional name (``_flags_and_positional_from_add_argument``).
+    """
+    for node in ast.walk(tree):
+        fn = node.func if isinstance(node, ast.Call) else None
+        if isinstance(fn, ast.Attribute) and fn.attr == "add_argument":
+            yield (node, *_flags_and_positional_from_add_argument(node))
+
+
+def _defaults_map(tree: ast.AST) -> dict[str, Any]:
+    m: dict[str, Any] = {}
+    for call, opts, pos_name in _add_argument_calls(tree):
+        default = _default_from_add_argument(call)
+        if default is None:
+            continue
+
+        for opt in opts:
+            m.setdefault(opt, default)
+
+        if pos_name is not None:
+            m.setdefault(pos_name, default)
+
+    return m
+
+
+def _help_map(tree: ast.AST) -> dict[str, str]:
+    m: dict[str, str] = {}
+    for call, opts, pos_name in _add_argument_calls(tree):
+        h = _help_from_add_argument(call)
+        if not h:
+            continue
+
+        h_norm = " ".join(h.split())
+        for opt in opts:
+            m.setdefault(opt, h_norm)
+
+        if pos_name:
+            m.setdefault(pos_name, h_norm)
+
+    return m
+
+
 def defaults_map_from_command_py(path: Path) -> dict[str, Any]:
     """Map each CLI flag to its argparse ``default=`` when present in the source."""
-    text = path.read_text(encoding="utf-8")
-    tree = ast.parse(text, filename=str(path))
-    m: dict[str, Any] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = node.func
-        if not isinstance(fn, ast.Attribute) or fn.attr != "add_argument":
-            continue
-        opts, pos_name = _flags_and_positional_from_add_argument(node)
-        default = _default_from_add_argument(node)
-        if default is None and not opts and not pos_name:
-            continue
-        for opt in opts:
-            if default is not None:
-                m.setdefault(opt, default)
-        if pos_name is not None and default is not None:
-            m.setdefault(pos_name, default)
-    return m
+    return _defaults_map(_command_tree(path))
 
 
 def help_map_from_command_py(path: Path) -> dict[str, str]:
     """Map each option string (e.g. ``--load``, ``-n``) to its help text."""
-    text = path.read_text(encoding="utf-8")
-    tree = ast.parse(text, filename=str(path))
-    m: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = node.func
-        if not isinstance(fn, ast.Attribute) or fn.attr != "add_argument":
-            continue
-        opts, pos_name = _flags_and_positional_from_add_argument(node)
-        h = _help_from_add_argument(node)
-        if not h or (not opts and not pos_name):
-            continue
-        h_norm = " ".join(h.split())
-        for opt in opts:
-            m.setdefault(opt, h_norm)
-        if pos_name:
-            m.setdefault(pos_name, h_norm)
-    return m
+    return _help_map(_command_tree(path))
 
 
 def display_name_from_arg_help(help: str | None) -> str | None:
@@ -296,37 +303,46 @@ def attach_help_to_groups(
                     break
 
 
-def _command_module_paths() -> dict[str, Path]:
+# The commands of the command builder, by the names of their modules.
+COMMAND_KEYS: tuple[str, ...] = (
+    "abinit",
+    "abinit_het_old",
+    "abinit_homo_old",
+    "train_vae",
+    "train_nn",
+    "train_dec",
+    "backproject_voxel",
+    "analyze",
+    "analyze_landscape",
+    "analyze_landscape_full",
+)
+
+
+@lru_cache(maxsize=1)
+def _command_tables() -> dict[str, tuple[dict[str, str], dict[str, Any], str]]:
+    """The help texts and defaults of each command's options, and the summary of its
+    module, from one parse of the module's source. Only these are kept: the syntax
+    trees of the ten modules would take some ten megabytes.
+    """
     cmd_dir = Path(__file__).resolve().parent.parent / "commands"
-    names = (
-        "abinit",
-        "abinit_het_old",
-        "abinit_homo_old",
-        "train_vae",
-        "train_nn",
-        "train_dec",
-        "backproject_voxel",
-        "analyze",
-        "analyze_landscape",
-        "analyze_landscape_full",
-    )
-    return {name: cmd_dir / f"{name}.py" for name in names}
+    tables = {}
+    for name in COMMAND_KEYS:
+        path = cmd_dir / f"{name}.py"
+        if path.is_file():
+            tree = _command_tree(path)
+            tables[name] = (_help_map(tree), _defaults_map(tree), _module_summary(tree))
+
+    return tables
 
 
 def load_cli_help_maps() -> dict[str, dict[str, str]]:
-    out: dict[str, dict[str, str]] = {}
-    for name, p in _command_module_paths().items():
-        if p.is_file():
-            out[name] = help_map_from_command_py(p)
-    return out
+    """Each command's help texts, by option (``help_map_from_command_py``)."""
+    return {name: helps for name, (helps, _, _) in _command_tables().items()}
 
 
 def load_cli_defaults_maps() -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    for name, p in _command_module_paths().items():
-        if p.is_file():
-            out[name] = defaults_map_from_command_py(p)
-    return out
+    """Each command's defaults, by option (``defaults_map_from_command_py``)."""
+    return {name: defaults for name, (_, defaults, _) in _command_tables().items()}
 
 
 def resolved_help_for_flag(
@@ -341,10 +357,7 @@ def resolved_help_for_flag(
     return resolve_help_default_placeholders(t, defaults_map.get(flag))
 
 
-def module_summary_from_command_py(path: Path) -> str:
-    """First paragraph of a command module docstring (before example blocks)."""
-    text = path.read_text(encoding="utf-8")
-    tree = ast.parse(text, filename=str(path))
+def _module_summary(tree: ast.Module) -> str:
     doc = ast.get_docstring(tree) or ""
     lines: list[str] = []
     for line in doc.splitlines():
@@ -361,24 +374,11 @@ def module_summary_from_command_py(path: Path) -> str:
     return first[0].strip() if first else ""
 
 
-@lru_cache(maxsize=1)
+def module_summary_from_command_py(path: Path) -> str:
+    """First paragraph of a command module docstring (before example blocks)."""
+    return _module_summary(_command_tree(path))
+
+
 def load_command_module_docstrings() -> dict[str, str]:
     """Map command keys to one-line module summaries for the command builder."""
-    cmd_dir = Path(__file__).resolve().parent.parent / "commands"
-    out: dict[str, str] = {}
-    for name in (
-        "abinit",
-        "abinit_het_old",
-        "abinit_homo_old",
-        "train_vae",
-        "train_nn",
-        "train_dec",
-        "backproject_voxel",
-        "analyze",
-        "analyze_landscape",
-        "analyze_landscape_full",
-    ):
-        p = cmd_dir / f"{name}.py"
-        if p.is_file():
-            out[name] = module_summary_from_command_py(p)
-    return out
+    return {name: summary for name, (_, _, summary) in _command_tables().items()}

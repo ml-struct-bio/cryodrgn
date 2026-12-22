@@ -82,10 +82,6 @@ def encode_particle_batch(
     Without one, the stacks are also looked for from ``start_folder``, the folder the
     dashboard was started in (``open_particle_images``).
     """
-    import base64 as _b64
-    import io as _io
-
-    import numpy as _np
     from PIL import Image as PILImage
 
     if src is None:
@@ -95,16 +91,19 @@ def encode_particle_batch(
         raw = src.images(gidx, as_numpy=True)
         if raw.ndim == 3:
             raw = raw[0]
-        arr = _np.asarray(raw, dtype=_np.float32)
-        lo, hi = _np.percentile(arr, (2, 98))
-        u = _np.clip((arr - lo) / (hi - lo + 1e-9), 0, 1)
-        u8 = (u * 255).astype(_np.uint8)
+
+        arr = np.asarray(raw, dtype=np.float32)
+        lo, hi = np.percentile(arr, (2, 98))
+        u = np.clip((arr - lo) / (hi - lo + 1e-9), 0, 1)
+        u8 = (u * 255).astype(np.uint8)
         pil = PILImage.fromarray(u8, mode="L")
         if max(pil.size) > max_px:
             pil = pil.resize((max_px, max_px), PILImage.LANCZOS)
-        buf = _io.BytesIO()
+
+        buf = io.BytesIO()
         pil.save(buf, format="JPEG", quality=85)
-        out.append(_b64.b64encode(buf.getvalue()).decode("ascii"))
+        out.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+
     return out
 
 

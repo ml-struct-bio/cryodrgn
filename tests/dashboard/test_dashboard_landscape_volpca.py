@@ -21,7 +21,10 @@ import pytest
 
 from cryodrgn import utils
 from cryodrgn.dashboard import app as dash_app
-from cryodrgn.dashboard.landscape_volpca import clear_landscape_animation_cache
+from cryodrgn.dashboard.landscape_volpca import (
+    _plot_color_mode_is_continuous_numeric,
+    clear_landscape_animation_cache,
+)
 from tests.dashboard.conftest import (
     DASHBOARD_ANALYZE_EPOCH as _ANALYZE_EPOCH,
     dashboard_live_server,
@@ -377,6 +380,11 @@ def _a_volume_missing(folder: Path, volumes: Path) -> None:
     (volumes / "vol_003.mrc").unlink()
 
 
+def _no_volume_files(folder: Path, volumes: Path) -> None:
+    for volume in volumes.glob("vol_*.mrc"):
+        volume.unlink()
+
+
 def _no_folder_of_volumes(folder: Path, volumes: Path) -> None:
     shutil.rmtree(volumes)
 
@@ -471,6 +479,7 @@ _LANDSCAPE_FOLDERS = [
 _PLOT_REQUESTS = [
     ({"axis_x": "pc:0", "axis_y": "pc:1"}, ([0.0, 1.0, 0.2], [0.1, -0.5, 0.3])),
     ({"pc_x": 1, "pc_y": 0}, ([0.1, -0.5, 0.3], [0.0, 1.0, 0.2])),
+    ({"pc_x": "one", "pc_y": 0}, "pc_x must be an integer."),
     ({"axis_x": "UMAP:0", "axis_y": " umap:1 "}, ([0.0, 2.0, 4.0], [1.0, 3.0, 5.0])),
     ({"axis_x": "pc:0", "axis_y": "pc:1", "color": "None"}, ([0.0, 1.0, 0.2], None)),
     ({"axis_x": "pc:0"}, "Provide both axis_x and axis_y"),
@@ -649,6 +658,27 @@ class TestVolumeLandscapeReplies:
         page = landscape_with(change=change).get(path)
         assert page.status_code == 200 and told in page.get_data(as_text=True)
 
+    @pytest.mark.parametrize(
+        "change",
+        [_a_volume_missing, _no_volume_files],
+        ids=["a volume file missing", "no volume files"],
+    )
+    def test_a_colour_is_told_continuous_by_the_particles_without_all_volumes(
+        self, tmp_path, dashboard_experiment, change
+    ):
+        """The previews of an animation ask whether its colour is a continuous
+        covariate. With fewer volume files than rows of the PCA table, the particles'
+        own values tell, as every other reader of the k-means folder takes it. No route
+        reaches this with the volume files missing: an animation is refused before.
+        (With no volume file at all, it raised IndexError.)
+        """
+        land, volumes = _write_landscape_bundle(tmp_path)
+        change(Path(land), Path(volumes))
+
+        assert _plot_color_mode_is_continuous_numeric(
+            dashboard_experiment, "znorm", landscape_dir=land
+        )
+
     def test_every_axis_and_colour_the_page_is_told_of_is_plotted(
         self, flask_client_landscape
     ):
@@ -680,6 +710,9 @@ class TestVolumeLandscapeReplies:
     def test_a_plot_request_gets_its_coordinates_or_the_reason_it_cannot(
         self, flask_client_landscape, asked, answer
     ):
+        """The volumes' places on the axes asked for, or a 400 that says why there are
+        none. (A legacy ``pc_x`` that was not an integer got Flask's HTML error page.)
+        """
         reply = flask_client_landscape.get(
             "/api/landscape_volpca/scatter", query_string=asked
         )

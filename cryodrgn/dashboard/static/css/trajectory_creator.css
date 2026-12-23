@@ -800,30 +800,6 @@
   .cryo-traj-vol-volume-nav-row .cryo-vslice-volume-nav-label {
     display: none !important;
   }
-  .cryo-traj-vol-expanded-host {
-    width: 100%;
-    margin-bottom: 0.45rem;
-    box-sizing: border-box;
-  }
-  .cryo-traj-vol-expanded-host:not([hidden]) {
-    display: flex;
-    flex-direction: column;
-    gap: 0.35rem;
-    min-height: 28svh;
-  }
-  .cryo-traj-vol-expanded-host .cryo-vslice-viewport {
-    flex: 1 1 auto;
-    min-height: 22svh;
-    position: relative;
-  }
-  .cryo-traj-vol-expanded-host .cryo-vslice-controls-dock {
-    flex: 0 0 auto;
-    border-top: 1px solid rgba(36, 59, 83, 0.12);
-    padding-top: 0.35rem;
-  }
-  .cryo-traj-vol-expanded-host .cryo-vslice-controls-dock[hidden] {
-    display: none !important;
-  }
   .cryo-traj-manual-picker {
     width: 100%;
     box-sizing: border-box;
@@ -1445,10 +1421,6 @@
   .cryo-traj-vol-backend-panel--inactive select {
     cursor: not-allowed;
   }
-  .cryo-traj-vol-expanded-host .cryo-vslice-display-row {
-    flex: 1 1 auto;
-    min-height: 18svh;
-  }
   .cryo-traj-vol-chimerax-grid {
     display: none !important;
   }
@@ -1466,12 +1438,6 @@
     flex-direction: column;
     gap: 0.45rem;
     overflow: auto;
-  }
-  .cryo-traj-vol-popout-modal .cryo-traj-vol-expanded-host:not([hidden]) {
-    min-height: 32svh;
-  }
-  .cryo-traj-vol-popout-modal .cryo-traj-vol-expanded-host .cryo-vslice-display-row {
-    min-height: 26svh;
   }
   .cryo-traj-vol-popout-modal .cryo-traj-vol-column:not([hidden]) {
     max-height: 62svh;
@@ -1616,13 +1582,6 @@
   .cryo-traj-glyph-marker--circle {
     border-radius: 50%;
   }
-  .cryo-traj-glyph-marker--square {
-    border-radius: 2px;
-  }
-  .cryo-traj-glyph-marker--diamond {
-    border-radius: 2px;
-    transform: translate(-50%, -50%) rotate(45deg);
-  }
   .cryo-traj-glyph-marker__num {
     font-weight: 700;
     font-family: "Barlow", sans-serif;
@@ -1632,30 +1591,6 @@
     pointer-events: none;
     user-select: none;
   }
-  .cryo-traj-glyph-label {
-    position: absolute;
-    transform: translate(-50%, calc(-100% - 7px));
-    font-weight: 700;
-    font-family: "Barlow", sans-serif;
-    font-size: 20px;
-    line-height: 1.05;
-    pointer-events: none;
-    white-space: nowrap;
-    -webkit-text-stroke: 2.5px #ffffff;
-    paint-order: stroke fill;
-    text-shadow:
-      0 0 3px #ffffff,
-      1px 0 0 #ffffff,
-      -1px 0 0 #ffffff,
-      0 1px 0 #ffffff,
-      0 -1px 0 #ffffff;
-  }
-  .cryo-traj-glyph-label--inset {
-    display: none;
-  }
-  .cryo-traj-glyph-label--anchor {
-    font-size: 23px;
-  }
   .cryo-traj-glyph-marker--focus {
     border-width: 1px;
     border-color: #000000;
@@ -1664,12 +1599,6 @@
   }
   .cryo-traj-glyph-marker--focus .cryo-traj-glyph-marker__num {
     color: #ffffff;
-  }
-  .cryo-traj-glyph-label--focus {
-    font-size: 26px;
-    z-index: 2;
-    -webkit-text-stroke: 1px #000000;
-    paint-order: stroke fill;
   }
   .cryo-traj-mode-fieldset {
     margin: 0 0 0.5rem;

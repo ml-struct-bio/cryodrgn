@@ -12,10 +12,6 @@
  *   - ``decodeDebtIndices()`` ⊆ those inactive ticks, so
  *     ``decodeDebtCount() ≤ renderDebtCount()``.
  * Prefer ``decodeRenderDebts()`` for the button label — one joint read.
- *
- * ChimeraX view/iso for an in-flight render batch is frozen via
- * ``chimeraxViewSnapshot()`` / Display ``beginChimeraxViewBatch`` so every
- * frame in the batch shares one rotation.
  */
 (function (global) {
   "use strict";
@@ -39,7 +35,6 @@
     if (this._pipeline && this._volumes) this._pipeline.setVolumeState(this._volumes);
     // The volume slider's slots are the path's points.
     if (this._volumes) this._followPath();
-    this._visitOrder = "preserve";
     this._listeners = [];
     if (this._volumes && typeof this._volumes.onChange === "function") {
       var self = this;
@@ -197,12 +192,6 @@
         if (Number.isFinite(hooked)) return Math.max(0, Math.floor(hooked));
       } catch (errHook) { /* fall through */ }
     }
-    if (typeof this.hooks.inactiveTickCount === "function") {
-      try {
-        var inactive = this.hooks.inactiveTickCount();
-        if (Number.isFinite(inactive)) return Math.max(0, Math.floor(inactive));
-      } catch (errInactive) { /* fall through */ }
-    }
     var indices = null;
     if (typeof this.hooks.inactiveTickIndices === "function") {
       try {
@@ -260,43 +249,6 @@
     };
   };
 
-  /**
-   * ChimeraX view/iso for renders. Prefers the frozen in-flight batch snapshot
-   * from Display / page hooks so every frame shares one rotation.
-   */
-  TrajectorySession.prototype.chimeraxViewSnapshot = function () {
-    if (typeof this.hooks.chimeraxViewSnapshot === "function") {
-      try {
-        var hooked = this.hooks.chimeraxViewSnapshot();
-        if (hooked) return hooked;
-      } catch (errSnap) { /* fall through */ }
-    }
-    return null;
-  };
-
-  /**
-   * Freeze the current ChimeraX view/iso for the render batch about to start.
-   */
-  TrajectorySession.prototype.beginChimeraxViewBatch = function (snap) {
-    if (typeof this.hooks.beginChimeraxViewBatch === "function") {
-      try {
-        return this.hooks.beginChimeraxViewBatch(snap) || snap || null;
-      } catch (errBegin) { /* fall through */ }
-    }
-    return snap || this.chimeraxViewSnapshot();
-  };
-
-  TrajectorySession.prototype.endChimeraxViewBatch = function () {
-    if (typeof this.hooks.endChimeraxViewBatch === "function") {
-      try {
-        this.hooks.endChimeraxViewBatch();
-      } catch (errEnd) {
-        console.error("[cryodrgn] trajectory session: endChimeraxViewBatch hook failed", errEnd);
-      }
-    }
-    return this;
-  };
-
   TrajectorySession.prototype.waypointRows = function () {
     var path = this.path();
     var rows = path.getAnchorRows();
@@ -330,20 +282,6 @@
       if (Number.isFinite(n) && n >= 2) return n;
     }
     return this.waypointCount();
-  };
-
-  TrajectorySession.prototype.visitOrder = function () {
-    return this._visitOrder;
-  };
-
-  TrajectorySession.prototype.setVisitOrder = function (order) {
-    this._visitOrder = String(order || "preserve");
-    return this;
-  };
-
-  TrajectorySession.prototype.setHooks = function (hooks) {
-    this.hooks = Object.assign({}, this.hooks, hooks || {});
-    return this;
   };
 
   /**
@@ -382,7 +320,6 @@
   TrajectorySession.prototype.setVisitOrderPath = function (order, orderedRows) {
     var M = global.CryoTrajectoryPathMutations;
     if (!M) return { ok: false, reason: "no-mutations" };
-    this.setVisitOrder(order);
     return this.dispatch(M.visitOrder(order, orderedRows));
   };
 
@@ -438,15 +375,6 @@
     } catch (err) {
       console.error("[cryodrgn] trajectory session: syncVolumeCache hook failed", err);
     }
-    return this;
-  };
-
-  /**
-   * Load a volume snapshot into VolumeState (bootstrap / external writes).
-   */
-  TrajectorySession.prototype.loadVolumeSnapshot = function (snap) {
-    if (!this._volumes) return this;
-    this._volumes.loadSnapshot(snap || {});
     return this;
   };
 

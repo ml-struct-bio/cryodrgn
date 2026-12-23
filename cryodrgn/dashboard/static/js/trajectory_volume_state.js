@@ -64,10 +64,6 @@
     return Object.assign({}, vol);
   }
 
-  function cloneImage(img) {
-    return img || null;
-  }
-
   /** The key of a decoded file: the cache it was decoded into, and its place there. */
   function fileKey(cacheId, index) {
     return String(cacheId) + "#" + index;
@@ -112,26 +108,13 @@
     return Number.isFinite(n) && n >= 0 ? n : null;
   }
 
-  function cloneMeta(meta, id, vol) {
-    meta = meta || {};
-    vol = vol || null;
-    var membership = asId(
-      meta.membership != null ? meta.membership
-        : (meta.volId != null ? meta.volId
-          : (meta.id != null ? meta.id
-            : (id != null ? id
-              : (vol && (vol.catalog_id || vol.vol_id || vol.id)))))
-    );
-    var plotRow = finitePlotRow(
-      meta.plot_row != null ? meta.plot_row
-        : (meta.plotRow != null ? meta.plotRow
-          : (meta.particle_index != null ? meta.particle_index
-            : (meta.particleIndex != null ? meta.particleIndex
-              : (vol && (vol.plot_row != null ? vol.plot_row : vol.particle_index)))))
-    );
+  /** What a slot names: the plot row of its point (else the one its volume carries),
+   *  and the id of its point (else the one its volume carries). */
+  function slotMeta(row, id, vol) {
     return {
-      plot_row: plotRow,
-      membership: membership
+      plot_row: finitePlotRow(row != null ? row
+        : (vol && (vol.plot_row != null ? vol.plot_row : vol.particle_index))),
+      membership: asId(id != null ? id : (vol && (vol.catalog_id || vol.vol_id || vol.id)))
     };
   }
 
@@ -584,7 +567,7 @@
     var pts = this._points();
     return pts.keys.map(function (key, i) {
       var p = pts.points[i];
-      return cloneMeta({ plot_row: p.row }, asId(p.id), this._rec(key).volume);
+      return slotMeta(p.row, asId(p.id), this._rec(key).volume);
     }, this);
   };
 
@@ -805,15 +788,6 @@
   /** The place in the cache of the file that the volume at slot ``i`` is, or -1. */
   TrajectoryVolumeState.prototype.cacheIndexAt = function (i, cacheId) {
     var rec = this._recAt(i);
-    return rec ? this.cacheIndexOfVolume(rec.volume, cacheId) : -1;
-  };
-
-  /**
-   * The place in the cache of the file of the volume noted under ``id``, on the path
-   * or off it (a particle taken off, which comes back with its volume), or -1.
-   */
-  TrajectoryVolumeState.prototype.cacheIndexOfId = function (id, cacheId) {
-    var rec = this._byKey[asId(id)];
     return rec ? this.cacheIndexOfVolume(rec.volume, cacheId) : -1;
   };
 
@@ -1186,31 +1160,12 @@
     return this;
   };
 
-  /** Whether a decode on its way is for the point at slot ``i``. */
-  TrajectoryVolumeState.prototype.decodeAwaitedAt = function (i) {
-    var rec = this._recAt(i);
-    return !!(rec && rec.pending);
-  };
-
   /** Whether a decode on its way is for any point, on the path or taken off it: what
    *  the points hold then includes volumes still to come, which go where they go. */
   TrajectoryVolumeState.prototype.awaitsDecode = function () {
     return Object.keys(this._byKey).some(function (key) {
       return !!this._byKey[key].pending;
     }, this);
-  };
-
-  /**
-   * The slots marked by the decode ``job`` now, each with the slot it had when the
-   * decode asked for it: ``[[slot now, slot asked], ...]`` in path order.
-   */
-  TrajectoryVolumeState.prototype.decodeMarks = function (job) {
-    job = String(job == null ? "" : job);
-    var out = [];
-    this._slotRecords().forEach(function (rec, i) {
-      if (rec.pending && rec.pending.job === job) out.push([i, rec.pending.slot]);
-    });
-    return out;
   };
 
   /**
@@ -1364,7 +1319,7 @@
         && slotIndices.length > 0
         && slotIndices.length === imgs.length;
       for (var i = 0; i < imgs.length; i++) {
-        var img = cloneImage(imgs[i]);
+        var img = imgs[i] || null;
         if (!img) continue;
         var idx = useImgSlotMap ? finiteInt(slotIndices[i], i) : i;
         if (idx < 0) continue;

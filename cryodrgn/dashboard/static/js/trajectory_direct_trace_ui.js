@@ -15,13 +15,30 @@
 (function (global) {
   "use strict";
 
+  // (trajectory_volume_state.js loads first; looked up at call time.)
   function finiteInt(v, fallback) {
-    var U = global.CryoTrajectoryVolumeStateUtils;
-    if (U && typeof U.finiteInt === "function") {
-      return U.finiteInt(v, fallback);
+    return global.CryoTrajectoryVolumeStateUtils.finiteInt(v, fallback);
+  }
+
+  /** The number of places of the path's editable line, 0 for fewer than two. */
+  function editableLength(ctx) {
+    return (ctx.editableTrajXY && ctx.editableTrajXY.length >= 2)
+      ? ctx.editableTrajXY.length
+      : 0;
+  }
+
+  /**
+   * The page's hook ``name`` called with ``arg``, where there is one: its value, or
+   * undefined where it has none or it failed (which is logged).
+   */
+  function callHook(hooks, name, arg) {
+    if (typeof hooks[name] !== "function") return undefined;
+    try {
+      return hooks[name](arg);
+    } catch (err) {
+      console.error("[cryodrgn] direct trace UI: " + name + " hook failed", err);
+      return undefined;
     }
-    var n = Math.floor(Number(v));
-    return Number.isFinite(n) ? n : (fallback || 0);
   }
 
   /**
@@ -32,11 +49,6 @@
     opts = opts || {};
     this.hooks = opts.hooks || {};
   }
-
-  DirectTraceUiState.prototype.setHooks = function (hooks) {
-    this.hooks = hooks || {};
-    return this;
-  };
 
   /* ── Path ↔ controls alignment ─────────────────────────────────────── */
 
@@ -50,12 +62,9 @@
    */
   DirectTraceUiState.prototype.resolvePathLength = function (ctx) {
     ctx = ctx || {};
-    var editableN = (ctx.editableTrajXY && ctx.editableTrajXY.length >= 2)
-      ? ctx.editableTrajXY.length
-      : 0;
     return Math.max(
       2,
-      editableN,
+      editableLength(ctx),
       finiteInt(ctx.controlNPoints, 0),
       finiteInt(ctx.latentCount, 0),
       finiteInt(ctx.displayCount, 0)
@@ -86,9 +95,7 @@
     var pathN = this.resolvePathLength(ctx);
     var controlN = finiteInt(ctx.controlNPoints, 0);
     var controlUpdated = false;
-    var editableN = (ctx.editableTrajXY && ctx.editableTrajXY.length >= 2)
-      ? ctx.editableTrajXY.length
-      : 0;
+    var editableN = editableLength(ctx);
     // Path-owned growth (insert): push the control up to match.
     if (editableN >= 2 && editableN > controlN && typeof ctx.setControlNPoints === "function") {
       ctx.setControlNPoints(editableN);
@@ -106,11 +113,9 @@
    */
   DirectTraceUiState.prototype.rebuildPointCountForDirectMode = function (ctx) {
     ctx = ctx || {};
-    var editableN = (ctx.editableTrajXY && ctx.editableTrajXY.length >= 2)
-      ? ctx.editableTrajXY.length
-      : 0;
     var controlN = Math.max(2, finiteInt(ctx.controlNPoints, 0));
-    return Math.max(controlN, editableN);
+
+    return Math.max(controlN, editableLength(ctx));
   };
 
   /**
@@ -130,58 +135,17 @@
     var align = { pathN: Math.max(0, finiteInt(opts.pathN, 0)), controlUpdated: false };
     // nPoints / control-owned mutations pass alignControls: false so we never
     // rewrite Trajectory-controls from a stale editable polyline.
-    if (opts.alignControls !== false && typeof hooks.alignControls === "function") {
-      try {
-        align = hooks.alignControls(opts) || align;
-      } catch (err) {
-        console.error("[cryodrgn] direct trace UI: alignControls hook failed", err);
-      }
-    }
-    if (opts.ensureEndpointIds !== false && typeof hooks.ensureEndpointIds === "function") {
-      try {
-        hooks.ensureEndpointIds();
-      } catch (err2) {
-        console.error("[cryodrgn] direct trace UI: ensureEndpointIds hook failed", err2);
-      }
-    }
-    if (typeof hooks.syncVolumeChrome === "function") {
-      try {
-        hooks.syncVolumeChrome({
-          forceExpand: opts.forceExpand !== false,
-          pathN: align.pathN || opts.pathN
-        });
-      } catch (err3) {
-        console.error("[cryodrgn] direct trace UI: syncVolumeChrome hook failed", err3);
-      }
-    }
-    if (opts.syncTicks !== false && typeof hooks.syncTickLabels === "function") {
-      try {
-        hooks.syncTickLabels();
-      } catch (err4) {
-        console.error("[cryodrgn] direct trace UI: syncTickLabels hook failed", err4);
-      }
-    }
-    if (typeof hooks.updateDebtLabels === "function") {
-      try {
-        hooks.updateDebtLabels();
-      } catch (err5) {
-        console.error("[cryodrgn] direct trace UI: updateDebtLabels hook failed", err5);
-      }
-    }
-    if (opts.redraw !== false && typeof hooks.syncOverlay === "function") {
-      try {
-        hooks.syncOverlay();
-      } catch (err6) {
-        console.error("[cryodrgn] direct trace UI: syncOverlay hook failed", err6);
-      }
-    }
-    if (typeof hooks.syncPendingOverlay === "function") {
-      try {
-        hooks.syncPendingOverlay();
-      } catch (err7) {
-        console.error("[cryodrgn] direct trace UI: syncPendingOverlay hook failed", err7);
-      }
-    }
+    if (opts.alignControls !== false) align = callHook(hooks, "alignControls", opts) || align;
+    if (opts.ensureEndpointIds !== false) callHook(hooks, "ensureEndpointIds");
+    callHook(hooks, "syncVolumeChrome", {
+      forceExpand: opts.forceExpand !== false,
+      pathN: align.pathN || opts.pathN
+    });
+    if (opts.syncTicks !== false) callHook(hooks, "syncTickLabels");
+    callHook(hooks, "updateDebtLabels");
+    if (opts.redraw !== false) callHook(hooks, "syncOverlay");
+    callHook(hooks, "syncPendingOverlay");
+
     return align;
   };
 

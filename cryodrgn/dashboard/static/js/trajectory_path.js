@@ -971,9 +971,16 @@
       if (pt) xy.push(pt);
     }
     if (includeCustom) {
+      // The Other particles, then the particles of the path that no button stands for
+      // (the direct tab's line passes them at catalog volumes' markers), while they are
+      // on it: each once, and none that a k-means volume chosen already is.
+      var unlisted = typeof this.hooks.particlesWithoutButtons === "function"
+        ? this.hooks.particlesWithoutButtons() || []
+        : [];
+      var others = activeCustom.concat(unlisted);
       var customRows = [];
-      for (i = 0; i < activeCustom.length; i++) {
-        var crow = Number(activeCustom[i]);
+      for (i = 0; i < others.length; i++) {
+        var crow = Number(others[i]);
         if (!Number.isFinite(crow)
             || particleRows.indexOf(crow) >= 0
             || customRows.indexOf(crow) >= 0) {
@@ -985,25 +992,6 @@
         if (typeof rowXY === "function") {
           var cpt = rowXY(crow);
           if (cpt) xy.push(cpt.slice());
-        }
-      }
-      // So do the particles of the path that no button stands for (the direct tab's
-      // line passes them at catalog volumes' markers), while they are on it.
-      var unlisted = typeof this.hooks.particlesWithoutButtons === "function"
-        ? this.hooks.particlesWithoutButtons() || []
-        : [];
-      for (i = 0; i < unlisted.length; i++) {
-        var urow = Number(unlisted[i]);
-        if (!Number.isFinite(urow) || particleRows.indexOf(urow) >= 0
-            || customRows.indexOf(urow) >= 0) {
-          continue;
-        }
-        customRows.push(urow);
-        rows.push(urow);
-        ids.push(null);
-        if (typeof rowXY === "function") {
-          var upt = rowXY(urow);
-          if (upt) xy.push(upt.slice());
         }
       }
       // Exact / Inexact visit order interleaves catalog + Other waypoints.
@@ -1037,38 +1025,48 @@
    * Install an explicit waypoint order (e.g. Exact / Inexact tour) without
    * regrouping catalog volumes ahead of Other / random indices.
    */
+  /**
+   * The places of ``rows``, from the first source that has one for each row:
+   * ``first``, else the page's pathXYForOrderedRows (catalog volumes' own places),
+   * else its trajXYFromPlotRows (the particles'), else, with ``byRow`` and no
+   * trajXYFromPlotRows, rowXYForPlotRow row by row. Null where none has.
+   */
+  TrajectoryPath.prototype._xyForRows = function (rows, first, byRow) {
+    var hooks = this.hooks;
+    var fits = function (xy) { return !!xy && xy.length === rows.length; };
+    if (fits(first)) return first;
+    var xy = null;
+    if (typeof hooks.pathXYForOrderedRows === "function") {
+      xy = hooks.pathXYForOrderedRows(rows);
+      if (fits(xy)) return xy;
+    }
+    if (typeof hooks.trajXYFromPlotRows === "function") {
+      xy = hooks.trajXYFromPlotRows(rows);
+
+      return fits(xy) ? xy : null;
+    }
+    if (!byRow || typeof hooks.rowXYForPlotRow !== "function") return null;
+    xy = [];
+    for (var i = 0; i < rows.length; i++) {
+      var pt = hooks.rowXYForPlotRow(rows[i]);
+      if (!pt) return null;
+      xy.push(pt.slice());
+    }
+
+    return xy;
+  };
+
   TrajectoryPath.prototype.setAnchorsFromOrderedRows = function (rows) {
-    rows = cloneRowList(rows).map(Number).filter(function (r) {
-      return Number.isFinite(r);
-    });
+    rows = cloneRowList(rows) || [];
     if (rows.length < 2) {
       setPoints(this.store, [], false);
       this.store.manualTrajectoryVolumeIds = [];
       return { ok: true, cleared: true, rows: [] };
     }
-    var xy = null;
     // Prefer catalog marker.xy (true PC / kmeans latent coords) when the page
     // supplies pathXYForOrderedRows — trajXYFromPlotRows alone snaps to nearest
     // particles and misplaces PC samples after Original-order rewrites.
-    if (typeof this.hooks.pathXYForOrderedRows === "function") {
-      xy = this.hooks.pathXYForOrderedRows(rows);
-    }
-    if ((!xy || xy.length !== rows.length)
-        && typeof this.hooks.trajXYFromPlotRows === "function") {
-      xy = this.hooks.trajXYFromPlotRows(rows);
-    } else if ((!xy || xy.length !== rows.length)
-        && typeof this.hooks.rowXYForPlotRow === "function") {
-      xy = [];
-      for (var i = 0; i < rows.length; i++) {
-        var pt = this.hooks.rowXYForPlotRow(rows[i]);
-        if (!pt) {
-          xy = null;
-          break;
-        }
-        xy.push(pt.slice());
-      }
-    }
-    this.lay({ waypoints: rows, xy: xy && xy.length === rows.length ? xy : null });
+    this.lay({ waypoints: rows, xy: this._xyForRows(rows, null, true) });
     this.store.manualTrajectoryVolumeIds = [];
     return { ok: true, rows: rows.slice(), xy: this.store.anchorTrajXY };
   };
@@ -1087,7 +1085,6 @@
       preferActiveOrder: opts.preferActiveOrder
     });
     var rows = selection.rows;
-    var xy = selection.xy || [];
     if (rows.length < 2) {
       this.store.anchorKmeansVolumeIds = [];
       this.store.manualTrajectoryVolumeIds = [];
@@ -1101,25 +1098,13 @@
       setPoints(this.store, [], false);
       return { ok: true, cleared: true, rows: rows };
     }
-    var nextXY = null;
-    if (xy.length === rows.length) {
-      nextXY = xy;
-    }
-    // Prefer catalog marker.xy (true PC / kmeans latent coords) when available —
-    // trajXYFromPlotRows alone snaps to nearest particles and also fails for
-    // plot rows absent from the scatter subsample (common after Add-random).
-    if ((!nextXY || nextXY.length !== rows.length)
-        && typeof this.hooks.pathXYForOrderedRows === "function") {
-      nextXY = this.hooks.pathXYForOrderedRows(rows);
-    }
-    if ((!nextXY || nextXY.length !== rows.length)
-        && typeof this.hooks.trajXYFromPlotRows === "function") {
-      nextXY = this.hooks.trajXYFromPlotRows(rows);
-    }
+    // The selection's places, else the catalog's marker.xy (true PC / kmeans latent
+    // coords) — trajXYFromPlotRows alone snaps to nearest particles and also fails
+    // for plot rows absent from the scatter subsample (common after Add-random).
     this.lay({
       waypoints: rows,
       ids: selection.ids,
-      xy: nextXY && nextXY.length === rows.length ? nextXY : null
+      xy: this._xyForRows(rows, selection.xy, false)
     });
     this.store.manualTrajectoryVolumeIds = [];
     return { ok: true, rows: rows.slice(), xy: this.store.anchorTrajXY };
@@ -1345,9 +1330,11 @@
     if (typeof hooks.plotRowsForPathXY === "function") {
       var batch = hooks.plotRowsForPathXY(xy);
       if (batch && batch.length === xy.length) {
-        return cloneRowList(batch).map(Number).filter(function (r) {
-          return Number.isFinite(r) && r >= 0;
-        }).length === xy.length ? cloneRowList(batch) : null;
+        var batchRows = cloneRowList(batch) || [];
+
+        return batchRows.filter(function (r) { return r >= 0; }).length === xy.length
+          ? batchRows
+          : null;
       }
     }
     if (typeof hooks.nearestPlotRowForXY === "function") {
@@ -1393,9 +1380,7 @@
    * lay.)
    */
   DirectTracePath.prototype.putParticleRowsOn = function (plotRows) {
-    plotRows = cloneRowList(plotRows).map(Number).filter(function (r) {
-      return Number.isFinite(r) && r >= 0;
-    });
+    plotRows = (cloneRowList(plotRows) || []).filter(function (r) { return r >= 0; });
     if (!plotRows.length) return { ok: false, reason: "empty" };
 
     // A line keeps its ends, as a double click on it does (addCoordinate).

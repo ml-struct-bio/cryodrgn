@@ -2,10 +2,10 @@
  * Trajectory creator integrated volume panel: VTK 3D, 2D slice, or ChimeraX PNGs.
  *
  * Invariants with the Decode/Render button (via Session.decodeRenderDebts):
- *   - ``renderDebtCount()`` === ``inactiveTickCount()`` (both use ``_slotTickReadyAt``).
+ *   - The render debt is ``inactiveTickCount()`` (``_slotTickReadyAt`` of each tick).
  *   - Decode debt is the inactive-tick set intersected with undecoded slots, so
- *     decode count ≤ inactive tick count by set inclusion. Prefer Session for
- *     the joint ``{decode, render}`` read — Display alone owns the inactive set.
+ *     decode count ≤ inactive tick count by set inclusion. Session gives the
+ *     joint ``{decode, render}`` read; Display alone owns the inactive set.
  *   - While a ChimeraX render batch is active, ``chimeraxViewBatchSnapshot()`` is
  *     the frozen view/iso for every frame in that batch (rotation consistency).
  *
@@ -13,7 +13,7 @@
  *   - ``_slotTickReadyAt`` (nav-ready): the single predicate behind tick color/
  *     click-enablement, Decode/Render debt, nav enablement, and every focus
  *     entry point (slider drag/change, Prev/Next, keyboard, tick clicks) via
- *     ``_nearestNavReadyIndex`` / ``_snapFocusIndexToReady`` / ``_stepReadyFocus``.
+ *     ``_snapFocusIndexToReady`` / ``_stepReadyFocus``.
  *     A tick is a valid stopping point if and only if it renders active.
  *   - ``_volumeReadyAt`` / ``_chimeraxImageReadyAt`` (paintable): raw "do we
  *     hold bytes locally" checks used only by the paint-fallback family
@@ -217,7 +217,6 @@
   }
 
   function TrajectoryVolumeDisplay(options) {
-    this.asideHostEl = options.asideHostEl;
     this.viewportEl = options.viewportEl;
     this.displayRowEl = options.displayRowEl;
     this.padColumnEl = options.padColumnEl;
@@ -229,10 +228,7 @@
     this.controlsDockEl = options.controlsDockEl;
     this.vtkSliceControlsEl = options.vtkSliceControlsEl;
     this.chimeraxViewControlsEl = options.chimeraxViewControlsEl;
-    this.progressEl = options.progressEl;
     this.renderingOverlayEl = options.renderingOverlayEl;
-    this.statusEl = options.statusEl;
-    this.viewMode3dEl = options.viewMode3dEl;
     this.isoControlsEl = options.isoControlsEl;
     this.isoSliderEl = options.isoSliderEl;
     this.sliceControlsRowEl = options.sliceControlsRowEl;
@@ -243,7 +239,6 @@
     this.btnVolPrev = options.btnVolPrev;
     this.btnVolNext = options.btnVolNext;
     this.btnResetView = options.btnResetView;
-    this.expandedHostEl = options.expandedHostEl;
     this.asideShellEl = options.asideShellEl;
     this.backend = "slice";
     this.volumes = [];
@@ -253,7 +248,6 @@
     this.sliceViewer = null;
     this.raycastView = null;
     this.vtkModulePromise = null;
-    this.lastVtkViewMatrix = "";
     this.sharedViewMatrix = "";
     this._pendingApplyViewTurnsToVtk = null;
     this.vtkCameraUserAdjusted = false;
@@ -269,7 +263,6 @@
     this._lastChimeraxDisplayIndex = -1;
     this.chimeraxPreviewEl = null;
     this.raycastVolIndex = null;
-    this.expandedBelow = false;
     this.chimeraxRendering = false;
     this.chimeraxRerenderInFlight = false;
     this._pendingChimeraxViewSyncClear = false;
@@ -278,7 +271,6 @@
     this._chimeraxRerenderReadyMask = null;
     /** What a ChimeraX redraw took off the viewer: ``{list, images, view}`` (the hold). */
     this._chimeraxHeldForRerender = null;
-    this.incompleteVolumeOverlay = false;
     this.expectedVolumeCount = null;
     this.chimeraxIsoLevel = null;
     /** True while the level was seeded from a volume other than the path's first. */
@@ -314,17 +306,10 @@
     this._chimeraxIsoRerenderTimer = null;
     this.onFocusChange = options.onFocusChange || null;
     this.getVolumeNavLabels = options.getVolumeNavLabels || null;
-    this.allowUnreadyVolumeNav = options.allowUnreadyVolumeNav || null;
     // Optional: page-level readiness (Session / heap / debt) so slider ticks
     // match Decode/Render accounting when display arrays briefly lag.
     this.slotReadyAt = options.slotReadyAt || null;
     this._volumeSliderTickLabelFontPx = null;
-    this._viewportHomeParent = null;
-    this._viewportHomeNext = null;
-    this._displayRowHomeParent = null;
-    this._displayRowHomeNext = null;
-    this._controlsHomeParent = null;
-    this._controlsHomeNext = null;
     this.stableBackendChrome = !!options.stableBackendChrome;
     /** Frozen ChimeraX view/iso for the in-flight render batch (or null). */
     this._chimeraxViewBatch = null;
@@ -424,14 +409,8 @@
     if (this.btnVolNext) {
       this.btnVolNext.addEventListener("click", function () { self._cycleVtkFocus(1); });
     }
-    if (options.btnDockBelow) {
-      options.btnDockBelow.addEventListener("click", function () {
-        if (typeof options.onDockBelowClick === "function") {
-          options.onDockBelowClick();
-        } else {
-          self.toggleExpandedBelow();
-        }
-      });
+    if (options.btnDockBelow && typeof options.onDockBelowClick === "function") {
+      options.btnDockBelow.addEventListener("click", function () { options.onDockBelowClick(); });
     }
     if (options.backendRadios) {
       options.backendRadios.forEach(function (radio) {
@@ -578,15 +557,14 @@
    * Canonical slot-readiness predicate. Every other "is this slot ready"
    * decision in the class — tick chrome, Decode/Render debt, nav enablement,
    * and slider/keyboard/tick stopping points — must call this (directly or
-   * via ``inactiveTick*``/``_nearestNavReadyIndex``) so they can never
+   * via ``inactiveTick*``/``_snapFocusIndexToReady``) so they can never
    * disagree about which slots are active. Prefers the page-level
    * Session/debt-aware ``slotReadyAt`` hook, without recursing through
    * ``_chimeraxImageReadyAt`` (used by those helpers).
    */
   TrajectoryVolumeDisplay.prototype._slotTickReadyAt = function (index) {
-    if (this.backend === "chimerax" && this.chimeraxRerenderInFlight) {
-      return this._chimeraxTickReadyAt(index);
-    }
+    // A ChimeraX redraw holds every tick until its pictures come.
+    if (this.backend === "chimerax" && this.chimeraxRerenderInFlight) return false;
     if (typeof this.slotReadyAt === "function") return !!this.slotReadyAt(index);
     return this.backend === "chimerax"
       ? this._chimeraxImageReadyAt(index)
@@ -617,50 +595,13 @@
   };
 
   /**
-   * Render debt for the Decode/Render button. Always equals inactiveTickCount
-   * (class invariant with the volume-slider chrome).
-   */
-  TrajectoryVolumeDisplay.prototype.renderDebtCount = function () {
-    return this.inactiveTickCount();
-  };
-
-  /**
-   * Decode debt among inactive ticks. ``isDecodedFn(i)`` should return true when
-   * slot ``i`` already has decode material. Result ⊆ inactiveTickIndices, so
-   * length ≤ inactiveTickCount by construction.
-   */
-  TrajectoryVolumeDisplay.prototype.decodeDebtIndices = function (isDecodedFn) {
-    var inactive = this.inactiveTickIndices();
-    if (typeof isDecodedFn !== "function") return inactive.slice();
-    var out = [];
-    for (var i = 0; i < inactive.length; i++) {
-      var idx = inactive[i];
-      if (!isDecodedFn(idx)) out.push(idx);
-    }
-    return out;
-  };
-
-  TrajectoryVolumeDisplay.prototype.decodeDebtCount = function (isDecodedFn) {
-    return this.decodeDebtIndices(isDecodedFn).length;
-  };
-
-  /**
    * Clone a ChimeraX view/iso snapshot used for one render batch.
    */
   TrajectoryVolumeDisplay.prototype._cloneChimeraxViewSnapshot = function (snap) {
     snap = snap || {};
     return {
       view_matrix: snap.view_matrix ? String(snap.view_matrix) : "",
-      view_turns: Array.isArray(snap.view_turns)
-        ? snap.view_turns.map(function (t) {
-            return {
-              axis: String((t && t.axis) || "").toLowerCase(),
-              degrees: Number(t && t.degrees)
-            };
-          }).filter(function (t) {
-            return t.axis && Number.isFinite(t.degrees) && Math.abs(t.degrees) > 1e-9;
-          })
-        : [],
+      view_turns: normalizeViewTurns(snap.view_turns),
       viewKey: snap.viewKey != null ? String(snap.viewKey) : "",
       isoKey: snap.isoKey != null ? String(snap.isoKey) : "",
       iso_level: snap.iso_level != null && Number.isFinite(Number(snap.iso_level))
@@ -733,45 +674,40 @@
     return payload;
   };
 
-  TrajectoryVolumeDisplay.prototype._countRenderedChimeraxImages = function () {
+  /**
+   * The slot nearest ``target`` (put within the slots) where ``ready`` holds, the
+   * lower of two as near. Where none does: -1, or with ``orTarget`` the target (0
+   * with no slots).
+   */
+  TrajectoryVolumeDisplay.prototype._nearestIndexWhere = function (target, ready, orTarget) {
     var total = this._volumeNavCount();
-    var n = 0;
-    for (var i = 0; i < total; i++) {
-      if (this._chimeraxImageReadyAt(i)) n++;
+    if (total < 1) return orTarget ? 0 : -1;
+    var t = Math.max(0, Math.min(total - 1, Math.floor(Number(target))));
+    if (ready.call(this, t)) return t;
+    for (var d = 1; d < total; d++) {
+      if (t - d >= 0 && ready.call(this, t - d)) return t - d;
+      if (t + d < total && ready.call(this, t + d)) return t + d;
     }
-    return n;
+
+    return orTarget ? t : -1;
+  };
+
+  /** Whether ``ready`` holds at one slot or more. */
+  TrajectoryVolumeDisplay.prototype._anyIndexWhere = function (ready) {
+    var total = this._volumeNavCount();
+    for (var i = 0; i < total; i++) {
+      if (ready.call(this, i)) return true;
+    }
+
+    return false;
   };
 
   /**
-   * Nearest index with actual local bytes to paint — the chimerax/vtk-specific
-   * halves of the raw paint-fallback used only by ``_volumeDisplayIndexForFocus``.
+   * Nearest index with a ChimeraX picture to paint — the chimerax half of the raw
+   * paint-fallback of ``_volumeDisplayIndexForFocus``.
    */
   TrajectoryVolumeDisplay.prototype._nearestRenderedChimeraxIndex = function (target) {
-    var total = this._volumeNavCount();
-    if (total < 1) return 0;
-    var t = Math.max(0, Math.min(total - 1, Math.floor(Number(target))));
-    if (this._chimeraxImageReadyAt(t)) return t;
-    for (var d = 1; d < total; d++) {
-      if (t - d >= 0 && this._chimeraxImageReadyAt(t - d)) return t - d;
-      if (t + d < total && this._chimeraxImageReadyAt(t + d)) return t + d;
-    }
-    return t;
-  };
-
-  TrajectoryVolumeDisplay.prototype._nearestReadyVolumeIndex = function (target) {
-    var total = this._volumeNavCount();
-    if (total < 1) return 0;
-    var t = Math.max(0, Math.min(total - 1, Math.floor(Number(target))));
-    if (this._volumeReadyAt(t)) return t;
-    for (var d = 1; d < total; d++) {
-      if (t - d >= 0 && this._volumeReadyAt(t - d)) return t - d;
-      if (t + d < total && this._volumeReadyAt(t + d)) return t + d;
-    }
-    return t;
-  };
-
-  TrajectoryVolumeDisplay.prototype._allowsSparseInteriorFocus = function () {
-    return typeof this.allowUnreadyVolumeNav === "function" && !!this.allowUnreadyVolumeNav();
+    return this._nearestIndexWhere(target, this._chimeraxImageReadyAt, true);
   };
 
   /**
@@ -779,46 +715,25 @@
    * and raw-data-based by necessity — a hook can say a slot is "ready" (decoded
    * server-side) before its bytes have been mirrored into this display instance,
    * but we can only ever paint bytes we already hold. Nav/tick-stop decisions
-   * must not use this; they use ``_nearestNavReadyIndex`` instead.
+   * must not use this; they use ``_snapFocusIndexToReady`` instead.
    */
   TrajectoryVolumeDisplay.prototype._volumeDisplayIndexForFocus = function (focus) {
     var t = Math.max(0, Math.min(this._volumeNavCount() - 1, Math.floor(Number(focus))));
-    if (this.backend === "chimerax") {
-      return this._countRenderedChimeraxImages() > 0
-        ? this._nearestRenderedChimeraxIndex(t)
-        : t;
-    }
-    if (this._volumeReadyAt(t)) return t;
-    return this._nearestReadyVolumeIndex(t);
+    if (this.backend === "chimerax") return this._nearestRenderedChimeraxIndex(t);
+
+    return this._nearestIndexWhere(t, this._volumeReadyAt, true);
   };
 
   /**
-   * Nearest slot that satisfies ``_slotTickReadyAt`` — the same predicate the
-   * ticks render active/clickable with (see ``_syncVolumeSliderTicks``). One
-   * backend-agnostic search suffices because ``_slotTickReadyAt`` already
-   * dispatches on ``this.backend`` internally. Returns -1 when nothing on the
-   * path is nav-ready.
-   */
-  TrajectoryVolumeDisplay.prototype._nearestNavReadyIndex = function (target) {
-    var total = this._volumeNavCount();
-    if (total < 1) return -1;
-    var t = Math.max(0, Math.min(total - 1, Math.floor(Number(target))));
-    if (this._slotTickReadyAt(t)) return t;
-    for (var d = 1; d < total; d++) {
-      if (t - d >= 0 && this._slotTickReadyAt(t - d)) return t - d;
-      if (t + d < total && this._slotTickReadyAt(t + d)) return t + d;
-    }
-    return -1;
-  };
-
-  /**
-   * Snap a candidate focus index onto the nearest nav-ready slot (or -1 when
-   * none are ready). Every navigation entry point — slider drag/change,
+   * Snap a candidate focus index onto the nearest slot that satisfies
+   * ``_slotTickReadyAt`` — the predicate the ticks render active/clickable with
+   * (see ``_syncVolumeSliderTicks``), which dispatches on ``this.backend`` itself —
+   * or -1 when none is ready. Every navigation entry point — slider drag/change,
    * keyboard stepping, programmatic focus — funnels through this so none of
    * them can stop somewhere the tick chrome disagrees with.
    */
   TrajectoryVolumeDisplay.prototype._snapFocusIndexToReady = function (target) {
-    return this._nearestNavReadyIndex(target);
+    return this._nearestIndexWhere(target, this._slotTickReadyAt, false);
   };
 
   TrajectoryVolumeDisplay.prototype._stepReadyFocus = function (delta) {
@@ -889,19 +804,6 @@
     return held.view;
   };
 
-  TrajectoryVolumeDisplay.prototype._chimeraxTickReadyAt = function (index) {
-    if (this.chimeraxRerenderInFlight) {
-      if (this._chimeraxRerenderReadyMask
-          && index >= 0
-          && index < this._chimeraxRerenderReadyMask.length
-          && !this._chimeraxRerenderReadyMask[index]) {
-        return false;
-      }
-      return false;
-    }
-    return this._chimeraxImageReadyAt(index);
-  };
-
   TrajectoryVolumeDisplay.prototype.setChimeraxImageAt = function (index, b64) {
     if (this.chimeraxRerenderInFlight) return;
     var i = Math.floor(Number(index));
@@ -962,7 +864,6 @@
   };
 
   TrajectoryVolumeDisplay.prototype._renderChimerax = function () {
-    this._repatriateDisplayFromExpandedHost();
     if (this.chimeraxPreviewEl && this.chimeraxPreviewEl.parentElement !== this.viewportEl) {
       this.chimeraxPreviewEl = null;
     }
@@ -971,7 +872,7 @@
     this._markFrameCropOwed(this._frameCrop.owed);
     this._destroyRaycast();
     if (this.sliceViewer) this.sliceViewer.setVolumes([], false);
-    var hasImages = this._countRenderedChimeraxImages() > 0;
+    var hasImages = this.hasChimeraxImages();
     if (this.chimeraxFocusIndex < 0) this.chimeraxFocusIndex = 0;
     var displayIndex = hasImages
       ? this._volumeDisplayIndexForFocus(this.chimeraxFocusIndex)
@@ -1040,7 +941,6 @@
       this._explicitJobStatusBusy = false;
     }
     var label = busy ? (msg || "Rendering…") : "";
-    if (this.statusEl) this.statusEl.textContent = label;
     if (this.renderingOverlayEl) {
       this.renderingOverlayEl.hidden = !busy;
       this.renderingOverlayEl.setAttribute("aria-hidden", busy ? "false" : "true");
@@ -1060,8 +960,6 @@
       );
       var labelEl = this.renderingOverlayEl.querySelector(".cryo-plot-rendering-overlay__label");
       if (labelEl) labelEl.textContent = label || "Rendering…";
-    } else if (this.progressEl) {
-      this.progressEl.hidden = !busy;
     }
   };
 
@@ -1092,28 +990,16 @@
   };
 
   /**
-   * Raw count of locally-paintable VTK slots — feeds ``_hasDisplayableVolumes``
-   * (busy-overlay/placeholder gating) only. Nav enablement uses the nav-ready
-   * count in ``_syncVolumeNavChrome`` instead.
+   * Whether a slot holds what the viewer paints (a ChimeraX picture, or a volume) —
+   * busy-overlay/placeholder gating only. Nav enablement uses the nav-ready count
+   * in ``_syncVolumeNavChrome`` instead.
    */
-  TrajectoryVolumeDisplay.prototype._countReadyVolumes = function () {
-    var total = this._volumeNavCount();
-    var n = 0;
-    for (var i = 0; i < total; i++) {
-      if (this._volumeReadyAt(i)) n++;
-    }
-    return n;
-  };
-
   TrajectoryVolumeDisplay.prototype._hasDisplayableVolumes = function () {
-    if (this.backend === "chimerax") {
-      return this._countRenderedChimeraxImages() > 0;
-    }
-    return this._countReadyVolumes() > 0;
+    return this._anyIndexWhere(this._volumeReadyAt);
   };
 
-  TrajectoryVolumeDisplay.prototype.setIncompleteVolumeOverlay = function (on) {
-    this.incompleteVolumeOverlay = !!on;
+  /** Redraws the rendering overlay (the page's calls all pass false). */
+  TrajectoryVolumeDisplay.prototype.setIncompleteVolumeOverlay = function () {
     this._syncChimeraxRenderingOverlay();
   };
 
@@ -1198,9 +1084,6 @@
     } else if (this.backend === "vtk" && backend === "chimerax") {
       this._prepareChimeraxViewFromVtk();
     }
-    if (backend === "chimerax" && this.expandedBelow) {
-      this.setExpandedBelow(false);
-    }
     this.backend = backend;
     if (backend !== "chimerax") {
       this.chimeraxRendering = false;
@@ -1209,9 +1092,6 @@
     }
     if (this.raycastView && typeof this.raycastView.setInteractionEnabled === "function") {
       this.raycastView.setInteractionEnabled(backend === "vtk");
-    }
-    if (backend === "chimerax") {
-      this._repatriateDisplayFromExpandedHost();
     }
     if (backend === "chimerax" && this._pendingChimeraxViewSyncClear) {
       this._pendingChimeraxViewSyncClear = false;
@@ -1235,7 +1115,7 @@
   TrajectoryVolumeDisplay.prototype._prepareVtkViewFromChimerax = function () {
     this.raycastVolIndex = null;
     this._pendingApplyViewTurnsToVtk = null;
-    var hasCxFrame = this._countRenderedChimeraxImages() > 0;
+    var hasCxFrame = this.hasChimeraxImages();
     var cxTurns = [];
     if (hasCxFrame) {
       if (this.chimeraxRenderedViewTurns && this.chimeraxRenderedViewTurns.length) {
@@ -1275,13 +1155,8 @@
    * approximate ``turn y`` / ``turn x`` degrees relative to identity/orient.
    */
   function chimeraxMatrixToViewTurns(vm) {
-    if (!vm) return [];
-    var raw = String(vm).trim();
-    if (raw.toLowerCase().indexOf("camera") === 0) raw = raw.slice(6).trim();
-    var parts = raw.match(/[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?/g);
-    if (!parts || parts.length < 12) return [];
-    var nums = parts.slice(0, 12).map(Number);
-    if (!nums.every(function (v) { return isFinite(v); })) return [];
+    var nums = chimeraxViewMatrixNumbers(vm);
+    if (!nums) return [];
     // Row-major 3x3 rotation from ChimeraX camera matrix layout.
     var r0 = nums[0], r1 = nums[1], r2 = nums[2];
     var r4 = nums[5], r8 = nums[10];
@@ -1311,13 +1186,11 @@
   }
 
   function isDegenerateChimeraxViewMatrix(vm) {
-    if (!isValidChimeraxViewMatrixText(vm)) return true;
-    var raw = String(vm).trim();
-    if (raw.toLowerCase().indexOf("camera") === 0) raw = raw.slice(6).trim();
-    var parts = raw.match(/[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?/g);
-    if (!parts || parts.length < 12) return true;
+    var nums = chimeraxViewMatrixNumbers(vm);
+    if (!nums) return true;
     var mag = 0;
-    for (var i = 0; i < 12; i++) mag += Math.abs(Number(parts[i]));
+    for (var i = 0; i < 12; i++) mag += Math.abs(nums[i]);
+
     return !(mag > 1e-3);
   }
 
@@ -1328,7 +1201,7 @@
   TrajectoryVolumeDisplay.prototype._prepareChimeraxViewFromVtk = function () {
     this._vtkChimeraxSyncTurns = [];
     var hasVtkVolume = !!(this.raycastView && this.raycastView.volume
-      && this._countReadyVolumes() > 0);
+      && this._anyIndexWhere(this._volumeReadyAt));
     if (!hasVtkVolume) return;
     this.getChimeraxViewMatrix();
     var vtkTurns = [];
@@ -1365,39 +1238,57 @@
   };
 
   TrajectoryVolumeDisplay.prototype.setChimeraxRenderedViewTurns = function (turns) {
-    this.chimeraxRenderedViewTurns = Array.isArray(turns)
-      ? turns.map(function (t) {
-          return {
-            axis: String((t && t.axis) || "").toLowerCase(),
-            degrees: Number(t && t.degrees)
-          };
-        }).filter(function (t) {
-          return t.axis && Number.isFinite(t.degrees) && Math.abs(t.degrees) > 1e-9;
-        })
-      : [];
+    this.chimeraxRenderedViewTurns = normalizeViewTurns(turns);
   };
 
-  function isValidChimeraxViewMatrixText(vm) {
-    if (!vm) return false;
-    var raw = String(vm).trim();
-    if (!raw) return false;
+  /**
+   * ChimeraX view turns as the display keeps them: each ``{axis, degrees}`` with its
+   * axis in lower case, and only those of a finite turn other than none.
+   */
+  function normalizeViewTurns(turns) {
+    if (!Array.isArray(turns)) return [];
+
+    return turns.map(function (t) {
+      return {
+        axis: String((t && t.axis) || "").toLowerCase(),
+        degrees: Number(t && t.degrees)
+      };
+    }).filter(function (t) {
+      return t.axis && Number.isFinite(t.degrees) && Math.abs(t.degrees) > 1e-9;
+    });
+  }
+
+  /**
+   * The numerals of a ChimeraX ``view matrix camera`` text, after an optional
+   * leading "camera" ([] for an empty text).
+   */
+  function chimeraxViewMatrixParts(vm) {
+    var raw = vm ? String(vm).trim() : "";
     if (raw.toLowerCase().indexOf("camera") === 0) raw = raw.slice(6).trim();
-    var nums = raw.match(/[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?/g);
-    if (!nums || nums.length < 12) return false;
-    for (var ni = 0; ni < 12; ni++) {
-      if (!isFinite(Number(nums[ni]))) return false;
-    }
-    return true;
+
+    return raw.match(/[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?/g) || [];
+  }
+
+  /** The first 12 numbers of a view matrix text, where it has 12 all finite; else null. */
+  function chimeraxViewMatrixNumbers(vm) {
+    var parts = chimeraxViewMatrixParts(vm);
+    if (parts.length < 12) return null;
+    var nums = parts.slice(0, 12).map(Number);
+
+    return nums.every(function (v) { return isFinite(v); }) ? nums : null;
+  }
+
+  function isValidChimeraxViewMatrixText(vm) {
+    return !!chimeraxViewMatrixNumbers(vm);
   }
 
   TrajectoryVolumeDisplay.prototype.setSharedViewMatrix = function (vm) {
     var text = vm ? String(vm).trim() : "";
     this.sharedViewMatrix = text;
-    this.lastVtkViewMatrix = text;
   };
 
   TrajectoryVolumeDisplay.prototype.getSharedViewMatrix = function () {
-    return this.sharedViewMatrix || this.lastVtkViewMatrix || "";
+    return this.sharedViewMatrix || "";
   };
 
   TrajectoryVolumeDisplay.prototype.getChimeraxViewMatrix = function () {
@@ -1443,7 +1334,6 @@
     this.vtkCameraUserAdjusted = false;
     this._vtkStickyViewTurns = null;
     this.sharedViewMatrix = "";
-    this.lastVtkViewMatrix = "";
     this.raycastVolIndex = null;
   };
 
@@ -1640,7 +1530,7 @@
     var seedLevel = !this._isoLevelUserSet && (this.chimeraxIsoLevel == null
       || (firstIn && firstKey !== this._isoFirstVolId));
     if (seedLevel && !forRender && this.chimeraxIsoLevel != null
-        && this.backend !== "vtk" && this._countRenderedChimeraxImages() > 0) {
+        && this.backend !== "vtk" && this.hasChimeraxImages()) {
       this._syncIsoSliderFromState();
       return;
     }
@@ -1733,7 +1623,7 @@
   };
 
   TrajectoryVolumeDisplay.prototype.hasChimeraxImages = function () {
-    return this._countRenderedChimeraxImages() > 0;
+    return this._anyIndexWhere(this._chimeraxImageReadyAt);
   };
 
   TrajectoryVolumeDisplay.prototype.snapFocusToReadyTick = function (preferredIndex) {
@@ -1745,21 +1635,14 @@
     return snapped;
   };
 
-  TrajectoryVolumeDisplay.prototype.setFocusIndex = function (index, opts) {
-    opts = opts || {};
+  /** Focuses the ready slot nearest ``index`` (none if no slot is ready). */
+  TrajectoryVolumeDisplay.prototype.setFocusIndex = function (index) {
     var i = Number(index);
     if (!Number.isFinite(i)) return;
-    var totalOpen = this._volumeNavCount();
-    if (totalOpen < 1) return;
-    if (opts.allowInterior && this._allowsSparseInteriorFocus()) {
-      i = Math.max(0, Math.min(totalOpen - 1, Math.floor(i)));
-    } else {
-      i = this._snapFocusIndexToReady(i);
-      if (i < 0) return;
-    }
+    if (this._volumeNavCount() < 1) return;
+    i = this._snapFocusIndexToReady(i);
+    if (i < 0) return;
     if (this.backend === "chimerax") {
-      var cxTotal = this._volumeNavCount();
-      if (cxTotal < 1) return;
       var cxDisplay = this._volumeDisplayIndexForFocus(i);
       if (this.chimeraxFocusIndex === i
           && this._lastChimeraxDisplayIndex === cxDisplay) {
@@ -1773,8 +1656,6 @@
       return;
     }
     if (this.backend !== "vtk") return;
-    var n = this._volumeNavCount();
-    if (n < 1) return;
     var vtkDisplay = this._volumeDisplayIndexForFocus(i);
     if (this.vtkFocusIndex === i && this.raycastVolIndex === vtkDisplay) {
       this._syncVolumeNavChrome();
@@ -1791,11 +1672,6 @@
     if (!this.volumeSliderEl) return;
     if (this._volumeNavSuspended()) return;
     var raw = Number(this.volumeSliderEl.value);
-    var dragging = !!(ev && ev.type === "input");
-    if (dragging && this._allowsSparseInteriorFocus()) {
-      this.setFocusIndex(raw, { allowInterior: true });
-      return;
-    }
     var snapped = this._snapFocusIndexToReady(raw);
     if (snapped < 0) return;
     if (String(this.volumeSliderEl.value) !== String(snapped)) {
@@ -2110,7 +1986,6 @@
     var navSuspended = this._volumeNavSuspended();
     var pipelineBusy = isChimeraX && this.chimeraxRendering;
     var rerenderBusy = isChimeraX && this.chimeraxRerenderInFlight;
-    var allowUnreadyNav = this._allowsSparseInteriorFocus();
     for (var tj = 0; tj < ticks.length; tj++) {
       var tickReady = this._slotTickReadyAt(tj);
       ticks[tj].classList.toggle("cryo-vslice-volume-slider-tick--active", !navSuspended && tj === focus);
@@ -2134,7 +2009,7 @@
         "cryo-vslice-volume-slider-tick--inactive",
         !tickReady && !isPending && tj !== focus
       );
-      ticks[tj].disabled = focus < 0 || (!allowUnreadyNav && !tickReady);
+      ticks[tj].disabled = focus < 0 || !tickReady;
     }
     this._positionVolumeSliderTicks(total);
     if (labelTextChanged || this._volumeSliderTickLabelFontPx == null) {
@@ -2159,7 +2034,7 @@
       this.volumeNavEl.hidden = !(isVtk || isChimeraX) || total < 1;
     }
     var focus = isChimeraX ? this.chimeraxFocusIndex : this.vtkFocusIndex;
-    var navStepEnabled = active && (this._allowsSparseInteriorFocus() ? total > 1 : readyCount > 1);
+    var navStepEnabled = active && readyCount > 1;
     if (this.btnVolPrev) this.btnVolPrev.disabled = !navStepEnabled;
     if (this.btnVolNext) this.btnVolNext.disabled = !navStepEnabled;
     if (this.volumeSliderEl) {
@@ -2202,7 +2077,7 @@
   };
 
   TrajectoryVolumeDisplay.prototype.canResetInteractiveView = function () {
-    var hasVol = this.volumes.some(function (v) { return v && v.volume_b64; });
+    var hasVol = this.hasInteractiveVolumes();
     if (this.backend === "vtk") {
       return !!(this.raycastView && hasVol);
     }
@@ -2331,8 +2206,8 @@
       this.asideShellEl.setAttribute("data-vol-backend", this.backend);
     }
     this._syncSliceControlHosts();
-    var hasVol = this.volumes.some(function (v) { return v && v.volume_b64; });
-    var hasCxImages = this._countRenderedChimeraxImages() > 0;
+    var hasVol = this.hasInteractiveVolumes();
+    var hasCxImages = this.hasChimeraxImages();
     var placeholder = this._volumeDisplayPlaceholderActive();
     var showChimeraxPanel = isChimeraX;
     var showInteractive = !isChimeraX && hasVol;
@@ -2555,16 +2430,13 @@
   };
 
   TrajectoryVolumeDisplay.prototype._vtkResizeTarget = function () {
-    if (this.expandedBelow && this.expandedHostEl) return this.expandedHostEl;
-    if (this.displayRowEl) return this.displayRowEl;
-    return this.viewportEl;
+    return this.displayRowEl || this.viewportEl;
   };
 
   TrajectoryVolumeDisplay.prototype._ensureVtkModule = function () {
     if (global.CryoVolumeRaycastView) return Promise.resolve();
     if (!VTK_BUNDLE_URL) return Promise.reject(new Error("VTK bundle URL not set."));
     if (!this.vtkModulePromise) {
-      var self = this;
       this.vtkModulePromise = new Promise(function (resolve, reject) {
         var script = document.createElement("script");
         script.src = VTK_BUNDLE_URL;
@@ -2819,72 +2691,9 @@
     }
   };
 
-  TrajectoryVolumeDisplay.prototype._rememberDisplayRowHome = function () {
-    if (!this.displayRowEl || this._displayRowHomeParent) return;
-    var parent = this.displayRowEl.parentElement;
-    if (!parent || parent === this.expandedHostEl) return;
-    this._displayRowHomeParent = parent;
-    this._displayRowHomeNext = this.displayRowEl.nextSibling;
-  };
-
-  TrajectoryVolumeDisplay.prototype._repatriateDisplayFromExpandedHost = function () {
-    if (!this.expandedHostEl || !this.displayRowEl) return;
-    if (this.displayRowEl.parentElement !== this.expandedHostEl) return;
-    this._rememberDisplayRowHome();
-    this._rememberControlsHome();
-    if (this._displayRowHomeParent) {
-      this._displayRowHomeParent.insertBefore(this.displayRowEl, this._displayRowHomeNext);
-    } else if (this.asideShellEl) {
-      var anchor = this.controlsDockEl;
-      if (anchor && anchor.parentElement === this.asideShellEl) {
-        this.asideShellEl.insertBefore(this.displayRowEl, anchor);
-      } else {
-        this.asideShellEl.appendChild(this.displayRowEl);
-      }
-    }
-    if (this.controlsDockEl && this._controlsHomeParent) {
-      this._controlsHomeParent.insertBefore(this.controlsDockEl, this._controlsHomeNext);
-    }
-    this.expandedBelow = false;
-    this.expandedHostEl.hidden = true;
-  };
-  TrajectoryVolumeDisplay.prototype._rememberControlsHome = function () {
-    if (!this.controlsDockEl || this._controlsHomeParent) return;
-    this._controlsHomeParent = this.controlsDockEl.parentElement;
-    this._controlsHomeNext = this.controlsDockEl.nextSibling;
-  };
-
-  TrajectoryVolumeDisplay.prototype.toggleExpandedBelow = function () {
-    this.setExpandedBelow(!this.expandedBelow);
-  };
-
-  TrajectoryVolumeDisplay.prototype.setExpandedBelow = function (expanded) {
-    if (!this.expandedHostEl) return;
-    // Pop-out expansion for 2D slice / VTK 3D is disabled; ChimeraX uses the
-    // gallery column in the modal instead of relocating this display row.
-    if (expanded || !this.expandedBelow) return;
-    this.expandedBelow = false;
-    this._rememberDisplayRowHome();
-    this._rememberControlsHome();
-    if (this.displayRowEl && this._displayRowHomeParent) {
-      this._displayRowHomeParent.insertBefore(this.displayRowEl, this._displayRowHomeNext);
-    }
-    if (this.controlsDockEl && this._controlsHomeParent) {
-      this._controlsHomeParent.insertBefore(this.controlsDockEl, this._controlsHomeNext);
-    }
-    this.expandedHostEl.hidden = true;
-    if (this.raycastView) {
-      var resizeTarget = this._vtkResizeTarget();
-      if (resizeTarget && this.raycastView.observeResize) {
-        this.raycastView.observeResize(resizeTarget);
-      }
-      this.raycastView.resize();
-    }
-    if (this.sliceViewer && this.sliceViewer.resize) this.sliceViewer.resize();
-    if (typeof this.onExpandedBelowChange === "function") {
-      this.onExpandedBelowChange(false);
-    }
-  };
-
+  // The view matrix parsers, for the page.
+  TrajectoryVolumeDisplay.viewMatrixParts = chimeraxViewMatrixParts;
+  TrajectoryVolumeDisplay.viewMatrixNumbers = chimeraxViewMatrixNumbers;
+  TrajectoryVolumeDisplay.isValidViewMatrixText = isValidChimeraxViewMatrixText;
   global.CryoTrajectoryVolumeDisplay = TrajectoryVolumeDisplay;
 })(typeof window !== "undefined" ? window : this);

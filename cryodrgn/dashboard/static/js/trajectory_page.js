@@ -127,6 +127,45 @@
     // The warning of white frames still shown comes back.
     if (!isErr) refreshChimeraxWarning();
   }
+
+  /**
+   * A message of the page's own on the error line, kept as the text node the line
+   * shows (each message writes a node of its own, in whatever words): ``take()``
+   * notes the one shown now (none while the line is hidden), and ``forget()`` takes
+   * it off the line, unless a later message is there by then.
+   */
+  function errorLineNote() {
+    var node = null;
+    return {
+      take: function() {
+        var el = document.getElementById("traj-error-status");
+        node = el && !el.hidden ? el.firstChild : null;
+      },
+      forget: function() {
+        var el = document.getElementById("traj-error-status");
+        if (node && el && el.firstChild === node) {
+          el.textContent = "";
+          el.hidden = true;
+        }
+        node = null;
+      }
+    };
+  }
+  // The failure a ChimeraX redraw left on the error line: the next redraw that
+  // succeeds takes it away.
+  var chimeraxRedrawFailure = errorLineNote();
+  // The failure a load of the markers for the plot's axes left: the next load that
+  // succeeds takes it away.
+  var markersFailure = errorLineNote();
+  // The failure a load of the catalog left: the next load that succeeds takes it away.
+  var catalogFailure = errorLineNote();
+  // The failure a decode left: Reset, Remove indices and a particle set that replaces
+  // the whole path replace the path it was of and take it away.
+  var decodeFailure = errorLineNote();
+  // The notice a list typed again left. It is about the path as it was: the path's
+  // next change takes it off, as it does the Exact notice
+  // (resetAnchorPathOrderToDefault).
+  var retypedListNotice = errorLineNote();
   var trajVolColumn = document.getElementById("traj-vol-column");
   var trajModeDirectRadio = document.getElementById("traj-mode-direct");
   var trajModeManualRadio = document.getElementById("traj-mode-manual");
@@ -434,69 +473,53 @@
   // Keeps the Trajectory controls in step with the direct tab's path. Which points owe
   // their volumes again, and which were moved off the samples their ids name, is the
   // volume state's (``markStale``, ``markDetached``), kept with the points' ids.
-  var directTraceUi = new CryoDirectTraceUiState();
+  var directTraceUi = new CryoDirectTraceUiState({hooks: {
+    alignControls: function() {
+      return directTraceUi.alignControlsToLivePath({
+        editableTrajXY: pathState.editableTrajXY,
+        controlNPoints: currentNPoints(),
+        latentCount: latentTrajectoryPointCount(),
+        displayCount: (trajVolDisplay.expectedVolumeCount != null)
+          ? trajVolDisplay.expectedVolumeCount
+          : 0,
+        setControlNPoints: function(n) {
+          nPointsEl.value = String(Math.max(2, Math.floor(Number(n)) || 2));
+          syncPointsSelectorRange();
+        }
+      });
+    },
+    ensureEndpointIds: function() {
+      ensureDirectEndpointVolumeIds();
+    },
+    syncVolumeChrome: function(opts) {
+      if (directTraceHasInvalidatedVolumeSlots()) {
+        syncDirectTraceEndpointVolumesInViewer({pathN: opts.pathN});
+      }
+      syncManualInterpolatedVolumeCatalogForCount({
+        forceExpand: opts.forceExpand !== false,
+        pathN: opts.pathN
+      });
+      if (manualVolumeSelectionActive()) scheduleManualParticleSetPickerRefresh();
+    },
+    syncTickLabels: function() {
+      syncManualVolumeSliderTickLabels();
+    },
+    updateDebtLabels: function() {
+      updateGenerateVolumesButtonLabel();
+    },
+    syncOverlay: function() {
+      redrawTrajectoryOverlay();
+      scheduleTrajGlyphOverlaySync();
+    },
+    syncPendingOverlay: function() {
+      syncDirectModeVolumePendingOverlay();
+    }
+  }});
   // The point being dragged has lost its volume in this drag: the drag's later moves
   // leave it as it is, until a volume lands on it (invalidateDraggedTrajectoryVolumeTick).
   var draggedPointInvalidated = false;
   function latentXyPointsMatch(a, b) {
     return CryoTrajectoryVolumeStateUtils.xyMatchesLatent(a, b);
-  }
-
-  function ensureDirectTraceUiHooks() {
-    directTraceUi.setHooks({
-      alignControls: function() {
-        return directTraceUi.alignControlsToLivePath({
-          editableTrajXY: pathState.editableTrajXY,
-          controlNPoints: currentNPoints(),
-          latentCount: latentTrajectoryPointCount(),
-          displayCount: (trajVolDisplay.expectedVolumeCount != null)
-            ? trajVolDisplay.expectedVolumeCount
-            : 0,
-          setControlNPoints: function(n) {
-            nPointsEl.value = String(Math.max(2, Math.floor(Number(n)) || 2));
-            syncPointsSelectorRange();
-          }
-        });
-      },
-      ensureEndpointIds: function() {
-        ensureDirectEndpointVolumeIds();
-      },
-      syncVolumeChrome: function(opts) {
-        opts = opts || {};
-        if (opts.sessionOwnsSlots) {
-          trajVolDisplay._syncVolumeNavChrome();
-          syncTrajVolBackendChrome();
-          snapVolumeFocusToActiveTick();
-        } else {
-          if (directTraceHasInvalidatedVolumeSlots()) {
-            syncDirectTraceEndpointVolumesInViewer({
-              pathN: opts.pathN
-            });
-          }
-          syncManualInterpolatedVolumeCatalogForCount({
-            forceExpand: opts.forceExpand !== false,
-            pathN: opts.pathN
-          });
-        }
-        if (manualVolumeSelectionActive()) {
-          scheduleManualParticleSetPickerRefresh();
-        }
-      },
-      syncTickLabels: function() {
-        syncManualVolumeSliderTickLabels();
-      },
-      updateDebtLabels: function() {
-        updateGenerateVolumesButtonLabel();
-      },
-      syncOverlay: function() {
-        redrawTrajectoryOverlay();
-        scheduleTrajGlyphOverlaySync();
-      },
-      syncPendingOverlay: function() {
-        syncDirectModeVolumePendingOverlay();
-      }
-    });
-    return directTraceUi;
   }
 
   /**
@@ -505,21 +528,9 @@
    */
   function syncDirectTraceVolumeChromeAfterPathMutation(opts) {
     opts = opts || {};
-    if (!isScatterDirectOrNearestMode()) {
-      return false;
-    }
-    if (hasAnchorIndices()) return false;
-    var ui = ensureDirectTraceUiHooks();
-    if (ui && typeof ui.afterPathMutation === "function") {
-      return ui.afterPathMutation(opts);
-    }
-    // Fallback without the class module.
-    ensureDirectEndpointVolumeIds();
-    if (!opts.sessionOwnsSlots) {
-      syncManualInterpolatedVolumeCatalogForCount({ forceExpand: true });
-    }
-    updateGenerateVolumesButtonLabel();
-    return true;
+    if (!isScatterDirectOrNearestMode()) return false;
+
+    return directTraceUi.afterPathMutation(opts);
   }
 
   /**
@@ -531,8 +542,7 @@
       ? pathState.editableTrajXY.length
       : 0;
     var controlN = 0;
-    if (isScatterDirectOrNearestMode()
-        && !(hasAnchorIndices())) {
+    if (isScatterDirectOrNearestMode()) {
       controlN = Math.max(0, Math.floor(Number(currentNPoints())) || 0);
     }
     var latentN = Math.max(0, Math.floor(Number(latentTrajectoryPointCount())) || 0);
@@ -683,11 +693,6 @@
     return trajSession.volumes();
   }
 
-  function volumeSnapshot() {
-    var vs = volumeState();
-    return vs.snapshot();
-  }
-
   /**
    * The session's slots, each named by its volume (VolumeState.slotIdentityAt). A render
    * takes them as it leaves; a reply that finds them changed puts each picture on the
@@ -749,36 +754,24 @@
     return p;
   }
 
+  /** The volume id of each slot (a new list on each call). */
   function volumeDisplayIds() {
-    var snap = volumeSnapshot();
-    return snap && snap.ids ? snap.ids.slice() : [];
+    return volumeState().ids();
   }
 
+  /** The volume of each slot (a new list on each call). */
   function volumeSlots() {
-    var snap = volumeSnapshot();
-    return snap && snap.volumes ? snap.volumes.slice() : [];
+    return volumeState().volumes();
   }
 
+  /** The picture of each slot (a new list on each call). */
   function volumeImages() {
-    var snap = volumeSnapshot();
-    return snap && snap.images ? snap.images.slice() : [];
-  }
-
-  function volumeExpectedCount() {
-    var p = volumePayload();
-    if (!p) return 0;
-    return p.expectedVolumeCount != null
-      ? p.expectedVolumeCount
-      : (p.expected_volume_count != null ? p.expected_volume_count : 0);
+    return volumeState().images();
   }
 
   function volumesDisplayReady() {
-    var snap = volumeSnapshot();
-    if (!snap) return false;
-    if (snap.ready) return true;
     var vs = volumeState();
-    if (vs.decodedCount() > 0) return true;
-    if (vs.renderedCount() > 0) return true;
+    if (vs.decodedCount() > 0 || vs.renderedCount() > 0) return true;
     return volumeSlots().some(function(v) { return !!(v && v.volume_b64); })
       || volumeImages().some(function(img) {
         if (!img) return false;
@@ -864,7 +857,7 @@
   function patchVolumePayload(patch, opts) {
     opts = opts || {};
     patch = patch || {};
-    var cur = volumePayload() || {};
+    var cur = volumePayload();
     commitVolumePayload({
       volumes: patch.volumes != null
         ? patch.volumes
@@ -923,12 +916,7 @@
         && pointIds.some(function(id) { return id != null; })) {
       return pointIds;
     }
-    var scatterDirect = isScatterDirectOrNearestMode()
-      && !(hasAnchorIndices());
-    var path = trajSession.path();
-    var pathSaysDirect = !!(path.isDirectTraceMode()
-      && !(hasAnchorIndices()));
-    if (scatterDirect || pathSaysDirect) {
+    if (isScatterDirectOrNearestMode()) {
       var directN = explicitN;
       if (directN < 2 && pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
         directN = pathState.editableTrajXY.length;
@@ -936,14 +924,9 @@
       if (directN < 2) {
         directN = Math.max(0, Math.floor(Number(currentNPoints())) || 0);
       }
-      if (directN < 2) {
-        directN = latentTrajectoryPointCount();
-      }
-      if (directN < 2) directN = currentVolumeCount() || 2;
-      if (typeof path.getVolumeSlotIds === "function") {
-        var directIds = path.getVolumeSlotIds(directN);
-        if (directIds && directIds.length === directN) return directIds;
-      }
+      if (directN < 2) directN = latentTrajectoryPointCount() || 2;
+      var directIds = trajSession.path().getVolumeSlotIds(directN);
+      if (directIds && directIds.length === directN) return directIds;
       if (pathState.directEndpointVolumeIds && pathState.directEndpointVolumeIds.length >= 2) {
         return buildDirectEndpointSparseArray(
           pathState.directEndpointVolumeIds[0],
@@ -1013,7 +996,7 @@
       }
       if (firstId && lastId) return [String(firstId), String(lastId)];
     }
-    if (volumeDisplayIds() && volumeDisplayIds().length >= 2) {
+    if (volumeDisplayIds().length >= 2) {
       var d0 = volumeDisplayIds()[0];
       var dL = volumeDisplayIds()[volumeDisplayIds().length - 1];
       if (d0 != null && d0 !== "" && dL != null && dL !== "") {
@@ -1170,8 +1153,7 @@
       if (directTraceInteriorSlotIndex(i)) continue;
       if (trajectorySlotVolumeInvalidated(i)) continue;
       if (trajectoryTickIsDetachedFromParticle(i)
-          && isScatterDirectOrNearestMode()
-          && !(hasAnchorIndices())) {
+          && isScatterDirectOrNearestMode()) {
         continue;
       }
       if (volumes.isDecoded(i)) continue;
@@ -1256,10 +1238,7 @@
     if (!ids[0] || !ids[n - 1]) return false;
 
     pathState.directEndpointVolumeIds = [String(ids[0]), String(ids[n - 1])];
-    var path = trajSession.path();
-    if (typeof path.setEndpointVolumeIds === "function") {
-      path.setEndpointVolumeIds(pathState.directEndpointVolumeIds);
-    }
+    trajSession.path().setEndpointVolumeIds(pathState.directEndpointVolumeIds);
 
     showSessionVolumesOnPath();
     return true;
@@ -1768,14 +1747,7 @@
     // Heap may have satisfied the outstanding render set.
     if (!userInitiated
         && trajectoryVolumesToRenderCount() < 1) {
-      var imgs = Array.isArray(trajVolDisplay.chimeraxImages)
-        ? trajVolDisplay.chimeraxImages
-        : [];
-      var imagesByIndex = {};
-      for (var hi = 0; hi < imgs.length; hi++) {
-        var hb = normalizeChimeraxImageB64(imgs[hi]);
-        if (hb) imagesByIndex[hi] = hb;
-      }
+      var imagesByIndex = mapSparseImagesToByIndex(trajVolDisplay.chimeraxImages);
       return Promise.resolve({
         ok: Object.keys(imagesByIndex).length > 0,
         imagesByIndex: imagesByIndex,
@@ -1821,8 +1793,7 @@
       liveTrajectoryDisplaySlotCount(),
       latentTrajectoryPointCount(),
       trajectoryVolumeExpectedCount(),
-      decodedPathVolumeCount(),
-      currentVolumeCount() || 0
+      decodedPathVolumeCount()
     );
     var progressN = Array.isArray(req.indices) && req.indices.length
       ? req.indices.length
@@ -1889,23 +1860,13 @@
       if (!slotIndices || slotIndices.indexOf(0) !== -1) {
         noteChimeraxRenderViewMatrix(res.j.view_matrix || "");
       }
+      // With no slot map the reply is the full path, image i at slot i.
       var imagesByIndex = mapSparseImagesToByIndex(denseImgs, slotIndices);
-      // If dense and no slot map, treat as full path.
-      if (!slotIndices && denseImgs.length) {
-        imagesByIndex = {};
-        for (var i = 0; i < denseImgs.length; i++) {
-          var nb = normalizeChimeraxImageB64(denseImgs[i]);
-          if (nb) imagesByIndex[i] = nb;
-        }
-      }
       // Merge subset cache PNGs into the live densified slider so prior anchor
       // frames remain and all 19 ticks can become active.
-      var existingImgs = [];
-      if (Array.isArray(trajVolDisplay.chimeraxImages)) {
-        existingImgs = trajVolDisplay.chimeraxImages.slice();
-      } else if (volumePayload() && Array.isArray(volumeImages())) {
-        existingImgs = volumeImages().slice();
-      }
+      var existingImgs = Array.isArray(trajVolDisplay.chimeraxImages)
+        ? trajVolDisplay.chimeraxImages.slice()
+        : volumeImages();
       if (pathN < 2) {
         pathN = Math.max(
           pathN,
@@ -1988,9 +1949,7 @@
         var live = Array.isArray(trajVolDisplay.chimeraxImages)
           ? trajVolDisplay.chimeraxImages
           : [];
-        var payloadImgs = (volumePayload() && Array.isArray(volumeImages()))
-          ? volumeImages()
-          : [];
+        var payloadImgs = volumeImages();
         if (countNonemptyChimeraxSlots(live) > 0) return live;
         if (countNonemptyChimeraxSlots(payloadImgs) > 0) return payloadImgs;
         if (countNonemptyChimeraxSlots(beforeImgs) > 0) return beforeImgs;
@@ -1998,11 +1957,7 @@
       }
       function finishFromImages(imgs, reason) {
         imgs = imgs || [];
-        var imagesByIndex = {};
-        for (var i = 0; i < imgs.length; i++) {
-          var nb = normalizeChimeraxImageB64(imgs[i]);
-          if (nb) imagesByIndex[i] = nb;
-        }
+        var imagesByIndex = mapSparseImagesToByIndex(imgs);
         var nonempty = countNonemptyChimeraxSlots(imgs);
         var pathN = liveTrajectoryDisplaySlotCount();
         if (pathN < 2) {
@@ -2018,16 +1973,14 @@
             images: imgs.slice(0, Math.max(pathN, imgs.length)),
             expectedVolumeCount: pathN,
             expected_volume_count: pathN,
-            ids: (volumeDisplayIds() || []).slice(0, pathN)
+            ids: volumeDisplayIds().slice(0, pathN)
           } : null
         });
       }
       // Snapshot images before sync so we can map what changed.
       var beforeImgs = Array.isArray(trajVolDisplay.chimeraxImages)
         ? trajVolDisplay.chimeraxImages.slice()
-        : ((volumePayload() && volumeImages())
-          ? volumeImages().slice()
-          : []);
+        : volumeImages();
       var started = syncManualChimeraxDisplay({
         userInitiated: true,
         isCurrent: req.isCurrent,
@@ -2035,11 +1988,7 @@
         renderIndices: Array.isArray(req.indices) ? req.indices.slice() : null,
         onPipelineComplete: function(mergedPayload) {
           var imgs = (mergedPayload && mergedPayload.images) || [];
-          var imagesByIndex = {};
-          for (var i = 0; i < imgs.length; i++) {
-            var nb = normalizeChimeraxImageB64(imgs[i]);
-            if (nb) imagesByIndex[i] = nb;
-          }
+          var imagesByIndex = mapSparseImagesToByIndex(imgs);
           finish({
             // Put on the volumes they are of (showPicturesOnTheirVolumes), the pictures
             // may be none: those of volumes the path no longer has.
@@ -2137,7 +2086,7 @@
             var catalogN = catalogAnchorsMissingChimeraxCount();
             if (Number.isFinite(catalogN)) return Math.max(0, Math.floor(catalogN));
           }
-          return trajVolDisplay.renderDebtCount();
+          return trajVolDisplay.inactiveTickCount();
         },
         inactiveTickIndices: function() {
           var acceptedIdx = acceptedSlotInactiveIndices();
@@ -2153,19 +2102,6 @@
           // Same answer as the decode request. The button then keeps the
           // grey ticks only, so its decode count cannot exceed its render count.
           return slotSatisfiesDecodeDebt(i);
-        },
-        chimeraxViewSnapshot: function() {
-          var batch = activeRenderViewBatch();
-          if (batch) return batch;
-          return trajVolDisplay.chimeraxViewSnapshot();
-        },
-        beginChimeraxViewBatch: function(snap) {
-          return trajVolDisplay.beginChimeraxViewBatch(snap || null);
-        },
-        endChimeraxViewBatch: function() {
-          trajVolDisplay.endChimeraxViewBatch();
-          // Clear page freeze without re-entering Display (already cleared).
-          activeRenderViewSnapshot = null;
         },
         afterMutation: function(mutation, result) {
           var mutationName = (mutation && mutation.name) || (result && result.mutation) || "";
@@ -2340,8 +2276,7 @@
         onDecodeError: function(res) {
           clearPendingCombinedRenderAfterDecode();
           setTrajFailure((res && res.error) || "Volume decode failed.");
-          var errorLine = document.getElementById("traj-error-status");
-          decodeFailureText = errorLine && !errorLine.hidden ? errorLine.firstChild : null;
+          decodeFailure.take();
           // The decode's flags are all down now; the viewer's badge must see that
           // before it is cleared, or it stays up as "Rendering…".
           syncTrajectoryUiBusy();
@@ -2417,10 +2352,6 @@
           stashActiveChimeraxRenderingsToHeap();
           syncTrajChimeraxViewControls();
           syncTrajGlyphOverlay();
-          var shown = trajSession.volumes().renderedCount();
-          if (shown > 0) {
-            setManualInterpolatedTrajectoryStatus({ chimeraxReady: shown });
-          }
           updateGenerateVolumesButtonLabel();
           clearVolumeViewerJobStatus();
           updateGenerateVolumesButtonLabel();
@@ -2470,9 +2401,9 @@
     });
   }
 
+  /** The direct tab: trajectoryMode "direct" or "nearest" (the page has no third tab). */
   function directTraceTraversalMode() {
-    return !isManualTraversalMode()
-      && (pathState.trajectoryMode === "direct" || pathState.trajectoryMode === "nearest");
+    return !isManualTraversalMode();
   }
 
   /**
@@ -2500,14 +2431,12 @@
   }
 
   function manualVolumeSelectionActive() {
-    return (isManualTraversalMode() || directTraceTraversalMode())
-      && pathState.manualSelectedVolIds.length > 0;
+    return pathState.manualSelectedVolIds.length > 0;
   }
 
   function directEndpointPathConfigured() {
     return isScatterDirectOrNearestMode()
-      && pathState.directEndpointVolumeIds.length >= 2
-      && !hasAnchorIndices();
+      && pathState.directEndpointVolumeIds.length >= 2;
   }
 
   function buildDirectEndpointSparseArray(firstItem, lastItem, total) {
@@ -2541,14 +2470,7 @@
         String(pathState.manualTrajectoryVolumeIds[pathState.manualTrajectoryVolumeIds.length - 1])
       ];
     }
-    var displayIds = null;
-    if (volumePayload() && Array.isArray(volumeDisplayIds())
-        && volumeDisplayIds().length) {
-      displayIds = volumeDisplayIds();
-    } else if (volumeDisplayIds().length) {
-      displayIds = volumeDisplayIds();
-    }
-    var fromDisplay = firstLastNonempty(displayIds);
+    var fromDisplay = firstLastNonempty(volumeDisplayIds());
     if (fromDisplay.length >= 2) return fromDisplay;
     if (pathState.manualSelectedVolIds.length >= 2) {
       return [
@@ -2562,23 +2484,14 @@
   function snapshotDirectEndpointCatalogDisplay() {
     var endpointIds = currentPathEndpointVolumeIds();
     if (endpointIds.length < 2) return null;
-    if (!volumePayload() && !trajVolDisplay) return null;
-    var payloadIds = (volumePayload() && volumeDisplayIds())
-      ? volumeDisplayIds().slice()
-      : (volumeDisplayIds().length
-        ? volumeDisplayIds().slice()
-        : pathState.manualSelectedVolIds.slice());
+    var payloadIds = volumeDisplayIds();
     if (!payloadIds.length) return null;
-    var pathN = latentTrajectoryPointCount();
-    var total = Math.max(2, pathN || currentVolumeCount());
-    var slots = (volumePayload()
-      && (volumeSlots()))
-      || volumeSlots()
-      || [];
+    var total = Math.max(2, latentTrajectoryPointCount());
+    var slots = volumeSlots();
     var cxImages = trajVolDisplay.chimeraxImages
       ? trajVolDisplay.chimeraxImages.slice()
       : [];
-    var payloadImages = volumePayload() && volumeImages();
+    var payloadImages = volumeImages();
     var pathXY = null;
     if (pathState.anchorTrajXY && pathState.anchorTrajXY.length >= 2) {
       pathXY = pathState.anchorTrajXY.map(function(p) { return p && p.slice ? p.slice() : p; });
@@ -2646,8 +2559,7 @@
     return directEndpointPathConfigured()
       && !hasGeneratedTrajectoryVolumes()
       && volumesDisplayReady()
-      && !!volumePayload()
-      && Number(volumeExpectedCount()) === currentVolumeCount();
+      && volumeState().slotCount() === latentTrajectoryPointCount();
   }
 
   function trajectoryHasDisplayableVolumes() {
@@ -2669,7 +2581,7 @@
   function applyDirectEndpointCatalogDisplay(snapshot) {
     if (!snapshot || !snapshot.ids || snapshot.ids.length < 2) return false;
     pathState.directEndpointVolumeIds = snapshot.ids.slice();
-    var total = currentVolumeCount();
+    var total = latentTrajectoryPointCount();
     if (total < 2 && snapshot.expectedCount != null) {
       total = Math.max(2, parseInt(snapshot.expectedCount, 10) || 0);
     }
@@ -3091,16 +3003,7 @@
     if (!manualSnappedDecodePathActive()) return false;
     var pathLen = manualRetainedSnappedPathLength();
     if (pathLen < 2) return false;
-    var vols = [];
-    var imgs = [];
-    if (volumePayload()) {
-      vols = (volumeSlots() || []).slice();
-      imgs = (volumeImages() || []).slice();
-    } else {
-      vols = (volumeSlots() || []).slice();
-      imgs = trajVolDisplay.chimeraxImages ? trajVolDisplay.chimeraxImages.slice() : [];
-    }
-    var resized = sparsePathSeedsFromArrays(vols, imgs, pathLen);
+    var resized = sparsePathSeedsFromArrays(volumeSlots(), volumeImages(), pathLen);
     commitVolumePayload({
       volumes: resized.volumes,
       images: resized.images,
@@ -3114,7 +3017,6 @@
     syncTrajVolBackendChrome();
     syncDirectModeVolumePendingOverlay();
     updateGenerateVolumesButtonLabel();
-    setManualInterpolatedTrajectoryStatus();
     return true;
   }
 
@@ -3260,7 +3162,7 @@
       return {
         volumes: (vols || []).slice(),
         images: (imgs || []).slice(),
-        ids: (volumeDisplayIds() || []).slice(),
+        ids: volumeDisplayIds(),
         expectedVolumeCount: pathN || ((vols && vols.length) || 0)
       };
     }
@@ -3321,15 +3223,11 @@
     return seedManualInterpolatedDisplaySlots(vols, imgs, nAnchors, nPoints);
   }
 
-  function setManualInterpolatedTrajectoryStatus(opts) {
-    // Ready-state messages are shown on the volume viewer overlay only, not in the menu panel.
-  }
-
   function directTraceHasInvalidatedVolumeSlots() {
     if (hasStaleTrajectoryVolumes()) {
       return true;
     }
-    var total = currentVolumeCount();
+    var total = latentTrajectoryPointCount();
     for (var i = 0; i < total; i++) {
       if (trajectorySlotVolumeInvalidated(i)) {
         return true;
@@ -3372,14 +3270,11 @@
    */
   function syncDirectTraceEndpointVolumesInViewer(opts) {
     opts = opts || {};
-    if (!isScatterDirectOrNearestMode()) {
-      return false;
-    }
-    if (hasAnchorIndices()) return false;
+    if (!isScatterDirectOrNearestMode()) return false;
 
     var n = Math.max(
-      currentVolumeCount() || 0,
-      Number(volumeExpectedCount()) || 0,
+      latentTrajectoryPointCount() || 0,
+      volumeState().slotCount(),
       (trajVolDisplay.expectedVolumeCount != null)
         ? Math.floor(Number(trajVolDisplay.expectedVolumeCount)) || 0
         : 0
@@ -3390,8 +3285,8 @@
     if (n < 1) return false;
 
     var sanitized = volumeArraysWithInvalidatedSlotsNulled(
-      volumeSlots() || [],
-      volumeImages() || [],
+      volumeSlots(),
+      volumeImages(),
       n
     );
     var vols = sanitized.volumes;
@@ -3420,7 +3315,6 @@
       return prepareDirectEndpointCatalogSlots();
     }
 
-    if (!volumePayload()) return false;
     var deferViewerRender = directTraceBlocksCatalogAutoRender();
     trajVolDisplay.loadPayload({
       volumes: vols,
@@ -3443,12 +3337,11 @@
   }
 
   function applyManualInterpolatedVolumeSliderDisplay() {
-    if (!volumePayload()) return;
-    var n = Number(volumeExpectedCount()) || currentVolumeCount();
+    var n = volumeState().slotCount() || latentTrajectoryPointCount();
     if (n < 1) return;
     var sanitized = volumeArraysWithInvalidatedSlotsNulled(
-      volumeSlots() || [],
-      volumeImages() || [],
+      volumeSlots(),
+      volumeImages(),
       n
     );
     var vols = sanitized.volumes;
@@ -3477,7 +3370,7 @@
   function manualCompactAnchorImagesForExpansion() {
     var nAnchors = pathState.manualSelectedVolIds.length;
     if (nAnchors < 1) return [];
-    var imgs = (volumePayload() && volumeImages()) || [];
+    var imgs = volumeImages();
     if (imgs.length === nAnchors) return imgs.slice();
     if (imgs.length > nAnchors && manualInterpolatedCatalogActive()) {
       var anchorSlots = manualAnchorSlotsOnInterpolatedPath(nAnchors, currentNPoints());
@@ -3527,15 +3420,15 @@
       return true;
     }
     if (volumePayload()
-        && Number(volumeExpectedCount()) === pathN
+        && volumeState().slotCount() === pathN
         && displayIdsMatchAnchors(volumeDisplayIds())
         && !catalogChimeraXImagesArePackedPrefix(
-          (volumeImages() || []), pathN, nAnchors
+          volumeImages(), pathN, nAnchors
         )) {
       return true;
     }
-    var vols = (volumePayload() && volumeSlots()) || [];
-    var imgs = (volumePayload() && volumeImages()) || [];
+    var vols = volumeSlots();
+    var imgs = volumeImages();
     var seeded = seedManualSnappedPathDisplaySlots(vols, imgs, nAnchors, nPoints, pathN);
     var displayIds = (seeded.ids && seeded.ids.length === pathN && displayIdsMatchAnchors(seeded.ids))
       ? seeded.ids.slice()
@@ -3586,9 +3479,7 @@
   function syncManualInterpolatedVolumeCatalogForCount(opts) {
     opts = opts || {};
     // Direct-trace endpoints: the catalog ids at the ends of the densified path.
-    if (isScatterDirectOrNearestMode()
-        && !(hasAnchorIndices())
-        && !isManualTraversalMode()) {
+    if (isScatterDirectOrNearestMode()) {
       if (hasGeneratedTrajectoryVolumes() && !opts.forceExpand) return false;
       if (pathState.directEndpointVolumeIds.length < 2) {
         ensureDirectEndpointVolumeIds();
@@ -3599,7 +3490,7 @@
       var editableN = (pathState.editableTrajXY && pathState.editableTrajXY.length) || 0;
       var latentN = latentTrajectoryPointCount();
       // Explicit / control-owned length must win on shrink (10→4). Taking
-      // max(..., currentVolumeCount()) ratcheted the slider at the old payload.
+      // max(..., latentTrajectoryPointCount()) ratcheted the slider at the old payload.
       var directN;
       if (requestedN >= 2) {
         directN = requestedN;
@@ -3611,13 +3502,11 @@
           controlN,
           editableN,
           latentN,
-          currentVolumeCount() || 0
+          latentTrajectoryPointCount() || 0
         );
       }
-      var prevVols = (volumePayload() && volumeSlots())
-        || volumeSlots()
-        || [];
-      var prevImgs = (volumePayload() && volumeImages()) || [];
+      var prevVols = volumeSlots();
+      var prevImgs = volumeImages();
       if (Array.isArray(trajVolDisplay.chimeraxImages)
           && countNonemptyChimeraxSlots(trajVolDisplay.chimeraxImages)
             >= countNonemptyChimeraxSlots(prevImgs)) {
@@ -3728,22 +3617,9 @@
       n = latentTrajectoryPointCount();
     }
     if (n < 2) return false;
-    if (!volumePayload()) {
-      var seedVols = (volumeSlots() && volumeSlots().length)
-        ? volumeSlots().slice()
-        : (nAnchors >= 2 ? pathState.manualSelectedVolIds.map(function() { return null; }) : []);
-      commitVolumePayload({
-        volumes: seedVols.slice(),
-        images: [],
-        ids: (volumeDisplayIds() && volumeDisplayIds().length)
-          ? volumeDisplayIds().slice()
-          : (nAnchors >= 2 ? pathState.manualSelectedVolIds.slice() : []),
-        expectedVolumeCount: seedVols.length || nAnchors
-      }, { skipCacheBookkeeping: true });
-    }
     if (nAnchors < 2) {
       // Path-only / custom-heavy interp: expand sparse payload to path length.
-      var curPayload = volumePayload() || {};
+      var curPayload = volumePayload();
       var resized = sparsePathSeedsFromArrays(
         curPayload.volumes || [],
         curPayload.images || [],
@@ -3767,17 +3643,17 @@
     if (n <= nAnchors) {
       // Live snapped path can collapse back to the anchor count. Still resize any
       // stale denser / shorter payload so Generate/Render counts track pathN.
-      if (Number(volumeExpectedCount()) === n
-          && (volumeSlots() || []).length === n) {
+      if (volumeState().slotCount() === n
+          && volumeSlots().length === n) {
         updateGenerateVolumesButtonLabel();
         return false;
       }
       var compactOnly = sparsePathSeedsFromArrays(
-        volumeSlots() || [],
-        volumeImages() || [],
+        volumeSlots(),
+        volumeImages(),
         n
       );
-      var compactIds = (volumeDisplayIds() && volumeDisplayIds().length === nAnchors)
+      var compactIds = (volumeDisplayIds().length === nAnchors)
         ? pathState.manualSelectedVolIds.slice()
         : buildPathVolumeDisplayIds(n);
       if (n === nAnchors && pathState.manualSelectedVolIds.length === n) {
@@ -3796,7 +3672,7 @@
       scheduleTrajGlyphOverlaySync();
       return true;
     }
-    var compactVols = volumeSlots() || [];
+    var compactVols = volumeSlots();
     var compactImgs = manualCompactAnchorImagesForExpansion();
     var compact = compactManualAnchorVolumesAndImages(compactVols, compactImgs, nAnchors, nPoints, n);
     var seeded = seedManualSnappedPathDisplaySlots(
@@ -3827,7 +3703,6 @@
     syncDirectModeVolumePendingOverlay();
     updateGenerateVolumesButtonLabel();
     scheduleTrajGlyphOverlaySync();
-    setManualInterpolatedTrajectoryStatus();
     return true;
   }
 
@@ -3840,8 +3715,7 @@
     if (pathN < 1) return false;
     // Direct-trace: the viewer's volumes and pictures, padded to the densified path,
     // are the page's list of it; the catalog ends count as decoded.
-    if (isScatterDirectOrNearestMode() && !hasAnchorIndices()
-        && pathState.directEndpointVolumeIds.length >= 2) {
+    if (isScatterDirectOrNearestMode() && pathState.directEndpointVolumeIds.length >= 2) {
       if (Array.isArray(trajVolDisplay.volumes)) {
         var displayVols = trajVolDisplay.volumes.slice();
       while (displayVols.length < pathN) displayVols.push(null);
@@ -3955,18 +3829,12 @@
       : pc1EndpointVolumeIdPair();
     if (endpointIds.length < 2) return false;
     pathState.directEndpointVolumeIds = endpointIds.slice();
-    var path = trajSession.path();
-    if (typeof path.setEndpointVolumeIds === "function") {
-      path.setEndpointVolumeIds(endpointIds);
-    }
+    trajSession.path().setEndpointVolumeIds(endpointIds);
     var total = latentTrajectoryPointCount();
-    if (total < 2) total = currentVolumeCount();
     if (total < 1) return false;
     var sparseVols = buildDirectEndpointSparseArray(null, null, total);
     var sparseImgs = buildDirectEndpointSparseArray(null, null, total);
-    var sparseIds = (typeof path.getVolumeSlotIds === "function")
-      ? path.getVolumeSlotIds(total)
-      : buildDirectEndpointSparseArray(endpointIds[0], endpointIds[1], total);
+    var sparseIds = trajSession.path().getVolumeSlotIds(total);
     commitVolumePayload({
       volumes: sparseVols.slice(),
       images: sparseImgs.slice(),
@@ -3977,7 +3845,7 @@
     var backend = preferredManualVolumeBackend();
     selectTrajVolumeBackend(backend);
     trajVolDisplay.loadPayload({
-      volumes: (volumeSlots() || sparseVols).slice(),
+      volumes: volumeSlots(),
       images: sparseImgs.slice(),
       expectedVolumeCount: total
     }, { deferRender: true });
@@ -3991,7 +3859,7 @@
   function fetchDirectEndpointCatalogVolumes() {
     if (!prepareDirectEndpointCatalogSlots()) return false;
     var backend = preferredManualVolumeBackend();
-    if (payloadHasVolumeB64(volumePayload() || {})) {
+    if (payloadHasVolumeB64(volumePayload())) {
       applyInteractiveCatalogVolumeDisplay(
         backend, pathState.directEndpointVolumeIds, volumeSlots()
       );
@@ -3999,7 +3867,7 @@
       return true;
     }
     var endpointIds = pathState.directEndpointVolumeIds.slice();
-    var total = currentVolumeCount();
+    var total = latentTrajectoryPointCount();
     var loadSeq = beginInteractiveVolumeLoad();
     updateGenerateVolumesButtonLabel();
     var sparseMerged = buildDirectEndpointSparseArray(null, null, total);
@@ -4316,14 +4184,9 @@
       }
     }
     if (directEndpointPathConfigured() && pathState.directEndpointVolumeIds.length >= 2) {
-      var endpointTotal = currentVolumeCount();
-      if (volumeDisplayIds().length === endpointTotal && endpointTotal >= 2) {
-        return volumeDisplayIds().slice();
-      }
-      if (volumePayload() && Array.isArray(volumeDisplayIds())
-          && volumeDisplayIds().length === endpointTotal) {
-        return volumeDisplayIds().slice();
-      }
+      var endpointTotal = latentTrajectoryPointCount();
+      var shownIds = volumeDisplayIds();
+      if (shownIds.length === endpointTotal) return shownIds;
       return buildDirectEndpointSparseArray(
         pathState.directEndpointVolumeIds[0],
         pathState.directEndpointVolumeIds[1],
@@ -4371,8 +4234,8 @@
 
     // Capture media BEFORE any Session → legacy sync can overwrite compact
     // catalog arrays with empty expanded slots from appendPlotRows.
-    var priorIds = (volumeDisplayIds() || []).slice();
-    var priorVols = (volumeSlots() || []).slice();
+    var priorIds = volumeDisplayIds();
+    var priorVols = volumeSlots();
     var priorImgs = [];
     if (opts.priorSnapshot) {
       if (Array.isArray(opts.priorSnapshot.ids) && opts.priorSnapshot.ids.length) {
@@ -4385,22 +4248,15 @@
         priorImgs = opts.priorSnapshot.imgs.slice();
       }
     }
-    if (!priorImgs.length && volumePayload() && Array.isArray(volumeImages())) {
-      priorImgs = volumeImages().slice();
-    } else if (!priorImgs.length && Array.isArray(trajVolDisplay.chimeraxImages)) {
-      priorImgs = trajVolDisplay.chimeraxImages.slice();
+    if (!priorImgs.length) priorImgs = volumeImages();
+    var payloadVols = volumeSlots();
+    for (var pi = 0; pi < payloadVols.length; pi++) {
+      if (payloadVols[pi] && !(priorVols[pi] && (priorVols[pi].volume_b64 || priorVols[pi].decoded))) {
+        priorVols[pi] = payloadVols[pi];
+      }
     }
-    if (volumePayload() && Array.isArray(volumeSlots())) {
-      var payloadVols = volumeSlots();
-      for (var pi = 0; pi < payloadVols.length; pi++) {
-        if (payloadVols[pi] && !(priorVols[pi] && (priorVols[pi].volume_b64 || priorVols[pi].decoded))) {
-          priorVols[pi] = payloadVols[pi];
-        }
-      }
-      if (priorIds.length < 2 && Array.isArray(volumeDisplayIds())
-          && volumeDisplayIds().length >= 2) {
-        priorIds = volumeDisplayIds().map(String);
-      }
+    if (priorIds.length < 2 && volumeDisplayIds().length >= 2) {
+      priorIds = volumeDisplayIds().map(String);
     }
     if (priorIds.length < 2 && pathState.manualSelectedVolIds
         && pathState.manualSelectedVolIds.length >= 2) {
@@ -4624,8 +4480,8 @@
 
   function directTraceEndpointCatalogDeferActive() {
     if (!isScatterDirectOrNearestMode() || hasGeneratedTrajectoryVolumes()) return false;
-    if (!scatterTrajectoryPathReady() || hasAnchorIndices()) return false;
-    return true;
+
+    return scatterTrajectoryPathReady();
   }
 
   /**
@@ -4635,10 +4491,7 @@
   function directTraceBlocksCatalogAutoRender(opts) {
     opts = opts || {};
     if (opts.force || opts.userInitiated) return false;
-    if (!isScatterDirectOrNearestMode()) {
-      return false;
-    }
-    if (hasAnchorIndices()) return false;
+    if (!isScatterDirectOrNearestMode()) return false;
     if (hasGeneratedTrajectoryVolumes()) {
       return false;
     }
@@ -4681,7 +4534,7 @@
       syncManualVolumeSliderPreview();
       return;
     }
-    if (isScatterDirectOrNearestMode() && !hasAnchorIndices()) {
+    if (isScatterDirectOrNearestMode()) {
       prepareDirectEndpointCatalogSlots();
       return;
     }
@@ -4780,8 +4633,8 @@
     // none (showPicturesOnTheirVolumes). A catalog render of the path before is
     // dropped. (A particle set chosen beside Other particles while their volumes were
     // rendered dropped that render too: the button offered to render them again.)
-    var pipe = _trajectorySessionPipeline();
-    if (!(pipe && pipe.isRendering && pipe.isRendering())) manualChimeraxLoadGeneration++;
+    var pipe = trajSession.pipeline();
+    if (!(pipe && pipe.isRendering())) manualChimeraxLoadGeneration++;
     setAnalyzeVolumeLoadStatus(false);
     clearVolumeState({ keepGeneratedPayload: hasGeneratedTrajectoryVolumes() });
     if (!hasGeneratedTrajectoryVolumes()) {
@@ -4854,11 +4707,8 @@
   function syncDirectTraceEndpointCatalogFromPath(opts) {
     opts = opts || {};
     if (!shouldRestampDirectTraceEndpointCatalog(opts)) return false;
-    if (!isScatterDirectOrNearestMode()) {
-      return false;
-    }
-    if (hasAnchorIndices()) return false;
-    var total = currentVolumeCount();
+    if (!isScatterDirectOrNearestMode()) return false;
+    var total = latentTrajectoryPointCount();
     if (total < 2) return false;
     var rows = pathState.trajPlotRows;
     if (!rows || rows.length < total) return false;
@@ -4866,11 +4716,8 @@
     var idL = manualVolumeSlotIdForPlotRow(rows[total - 1]);
     if (!id0 || !idL) return false;
     pathState.directEndpointVolumeIds = [String(id0), String(idL)];
-    var path = trajSession.path();
-    if (typeof path.setEndpointVolumeIds === "function") {
-      path.setEndpointVolumeIds(pathState.directEndpointVolumeIds);
-    }
-    var displayIds = (volumeDisplayIds() || []).slice();
+    trajSession.path().setEndpointVolumeIds(pathState.directEndpointVolumeIds);
+    var displayIds = volumeDisplayIds();
     while (displayIds.length < total) displayIds.push(null);
     displayIds[0] = pathState.directEndpointVolumeIds[0];
     displayIds[total - 1] = pathState.directEndpointVolumeIds[1];
@@ -4912,30 +4759,23 @@
       if (livePathN >= 2) return livePathN;
     }
     if (directEndpointPathConfigured() && !hasGeneratedTrajectoryVolumes()) {
-      return currentVolumeCount();
+      return latentTrajectoryPointCount();
     }
     if (isManualTraversalMode() && manualInterpolatedCatalogActive()) {
-      return currentVolumeCount();
+      return latentTrajectoryPointCount();
     }
-    if (volumePayload() && volumeExpectedCount() != null) {
-      var fromPayload = Number(volumeExpectedCount());
-      if (Number.isFinite(fromPayload) && fromPayload > 0) return Math.floor(fromPayload);
-    }
+    var fromPayload = volumeState().slotCount();
+    if (fromPayload > 0) return fromPayload;
     if (trajVolDisplay.expectedVolumeCount != null) {
       var fromDisplay = Number(trajVolDisplay.expectedVolumeCount);
       if (Number.isFinite(fromDisplay) && fromDisplay > 0) return Math.floor(fromDisplay);
     }
-    return currentVolumeCount();
+    return latentTrajectoryPointCount();
   }
 
   function volumeSlotImagesFromPayload(payload) {
     payload = payload || {};
-    if (Array.isArray(payload.images)) return payload.images.slice();
-    if (volumePayload() && payload !== volumePayload()
-        && Array.isArray(volumeImages())) {
-      return volumeImages().slice();
-    }
-    return [];
+    return Array.isArray(payload.images) ? payload.images.slice() : volumeImages();
   }
 
   function trajectorySliderSlotCount() {
@@ -4977,7 +4817,7 @@
         && pathState.manualSelectedVolIds && pathState.manualSelectedVolIds.length >= 2) {
       return pathState.manualSelectedVolIds.length;
     }
-    if (!hasAnchorIndices() && isScatterDirectOrNearestMode()) {
+    if (isScatterDirectOrNearestMode()) {
       if (pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
         return pathState.editableTrajXY.length;
       }
@@ -5055,14 +4895,12 @@
       ? pathState.editableTrajXY.length
       : 0;
     if (editableN >= 2) return editableN;
-    var controlN = (isScatterDirectOrNearestMode()
-        && !(hasAnchorIndices()))
+    var controlN = isScatterDirectOrNearestMode()
       ? Math.max(0, Math.floor(Number(currentNPoints())) || 0)
       : 0;
     if (controlN >= 2) return controlN;
-    var latentN = latentTrajectoryPointCount();
-    if (latentN >= 2) return latentN;
-    return Math.max(0, currentVolumeCount() || 0);
+
+    return latentTrajectoryPointCount();
   }
 
   /**
@@ -5103,9 +4941,8 @@
     if (!directEndpointPathConfigured() && !directTraceEndpointCatalogDeferActive()) {
       return false;
     }
-    var pathN = latentTrajectoryPointCount();
-    if (pathN < 2) pathN = currentVolumeCount();
-    return pathN >= 2;
+
+    return latentTrajectoryPointCount() >= 2;
   }
 
   /**
@@ -5116,7 +4953,7 @@
    * catalog batch + cache bridge so every slot is filled.
    */
   function directTraceCatalogCacheRenderBridgeActive() {
-    if (!isScatterDirectOrNearestMode() || hasAnchorIndices()) return false;
+    if (!isScatterDirectOrNearestMode()) return false;
     if (!(hasGeneratedTrajectoryVolumes() && lastTrajectoryVolumeCacheId)) return false;
     return Array.isArray(pathState.directEndpointVolumeIds)
       && pathState.directEndpointVolumeIds.length >= 2;
@@ -5195,29 +5032,11 @@
       }
       return trajectorySlotChimeraxReady(slotIndex);
     }
-    var dispIds = volumeDisplayIds();
-    var imgs = volumeImages() || [];
-    if (slotIndex >= 0 && slotIndex < dispIds.length
-        && String(dispIds[slotIndex]) === volId) {
-      if (imgs[slotIndex]) return true;
-    }
-    for (var di = 0; di < dispIds.length; di++) {
-      if (String(dispIds[di]) !== volId) continue;
-      if (imgs[di]) return true;
-    }
-    var session = trajSession;
-    var vols = session.volumes();
-    var sessIds = vols.ids() || [];
-    for (var si = 0; si < sessIds.length; si++) {
-      if (String(sessIds[si]) !== volId) continue;
-      if (vols.tickReadyAt(si, "chimerax")) {
-        return true;
-      }
-      if (vols.isRendered(si)) {
-        return true;
-      }
-    }
-    return false;
+    var imgs = volumeImages();
+
+    return volumeDisplayIds().some(function(id, i) {
+      return String(id) === volId && !!imgs[i];
+    });
   }
 
   function catalogAnchorsMissingChimeraxCount() {
@@ -5262,8 +5081,8 @@
     // activated yet on a compact slider — report the full selection.
     if (!volumesDisplayReady()) return n;
     var readyById = {};
-    var imgs = (volumePayload() && volumeImages()) || [];
-    var dispIds = volumeDisplayIds() || [];
+    var imgs = volumeImages();
+    var dispIds = volumeDisplayIds();
     for (var j = 0; j < dispIds.length; j++) {
       if (dispIds[j] && imgs[j]) readyById[String(dispIds[j])] = true;
     }
@@ -5282,11 +5101,7 @@
     if (pathN > ids.length && catalogAnchorRenderModeActive()) {
       return ensureCatalogAnchorSparsePathChrome();
     }
-    if (volumeDisplayIds().length === ids.length
-        && volumePayload()
-        && Number(volumeExpectedCount()) === ids.length) {
-      return true;
-    }
+    if (volumeState().slotCount() === ids.length) return true;
     syncManualVolumeSliderPreview();
     return volumeDisplayIds().length === ids.length;
   }
@@ -5415,9 +5230,7 @@
   }
 
   var bottomVolExpanded = false;
-  var _trajVolPopoutSyncLock = false;
   var trajVolPopoutModal = document.getElementById("traj-vol-popout-modal");
-  var trajVolExpandedHost = document.getElementById("traj-vol-expanded-host");
   var btnTrajVolDockBelow = document.getElementById("btn-traj-vol-dock-below");
 
   /**
@@ -5443,7 +5256,7 @@
     if (!scatterTrajectoryPathReady() && !hasAnchorIndices()) return false;
     var expected = Number(trajVolDisplay.expectedVolumeCount);
     if (!Number.isFinite(expected) || expected < 1) {
-      expected = currentVolumeCount();
+      expected = latentTrajectoryPointCount();
     }
     if (expected < 1) return false;
     var backend = volumeDisplayBackendActive();
@@ -5483,11 +5296,6 @@
 
   // --- Volume job busy state (single source of truth) -----------------------
 
-  function _trajectorySessionPipeline() {
-    var session = trajSession;
-    return session._pipeline ? session._pipeline : null;
-  }
-
   /** Whether a decode on its way is for points of the path (or taken off it). */
   function trajectoryDecodeAwaited() {
     var session = trajSession;
@@ -5499,15 +5307,15 @@
   /** VTK / generate decode step in flight. */
   function trajectoryDecodeJobInFlight() {
     if (trajectoryVolumeFetchInFlight) return true;
-    var pipe = _trajectorySessionPipeline();
-    return !!(pipe && pipe.isDecoding && pipe.isDecoding());
+    var pipe = trajSession.pipeline();
+    return !!(pipe && pipe.isDecoding());
   }
 
   /** Live ChimeraX render pipeline (session / view-rerender), not display flags. */
   function trajectoryChimeraxPipelineInFlight() {
     if (trajectoryChimeraxViewRerenderInFlight) return true;
-    var pipe = _trajectorySessionPipeline();
-    return !!(pipe && pipe.isRendering && pipe.isRendering());
+    var pipe = trajSession.pipeline();
+    return !!(pipe && pipe.isRendering());
   }
 
   /** ChimeraX render, catalog gallery, or view-rerender in flight. */
@@ -5588,19 +5396,9 @@
     return !!(pathState.startXY && pathState.endXY);
   }
 
+  /** The direct tab's own line between two ends: the direct tab, no path of particles. */
   function isScatterDirectOrNearestMode() {
-    if (isManualTraversalMode() || hasAnchorIndices()) return false;
-    return pathState.trajectoryMode === "direct" || pathState.trajectoryMode === "nearest";
-  }
-
-  function shouldAutoGenerateTrajectoryVolumes() {
-    if (isManualTraversalMode()) return false;
-    if (isScatterDirectOrNearestMode()) return false;
-    if (hasAnchorIndices()) return false;
-    if (!scatterTrajectoryPathReady()) return false;
-    if (volumeBackendUserSet && currentVolumeRenderBackend() === "slice") return false;
-    var backend = preferredVolumeBackend();
-    return backend === "chimerax" || backend === "vtk";
+    return directTraceTraversalMode() && !hasAnchorIndices();
   }
 
   function shouldTriggerVolumeGenerationOnBackendSwitch() {
@@ -5816,7 +5614,7 @@
     if (shouldPreserveAnalyzeVolumeDisplayOnCoordsRefresh()) {
       var preserveCount = volumeNavDisplayCount();
       if (directEndpointPathConfigured() && !hasGeneratedTrajectoryVolumes()) {
-        preserveCount = currentVolumeCount();
+        preserveCount = latentTrajectoryPointCount();
       }
       var catalogPayload = volumePayload();
       if (catalogPayload && catalogPayload.expectedVolumeCount !== preserveCount) {
@@ -5842,7 +5640,7 @@
       return;
     }
     var backend = preferredVolumeBackend();
-    var expectedCount = currentVolumeCount();
+    var expectedCount = latentTrajectoryPointCount();
     if (isManualTraversalMode()) {
       var selN = manualAnchorPlotRowsFromSelection().length;
       if (selN < 2) {
@@ -5889,14 +5687,6 @@
     clearVolumeViewerJobStatus();
   }
 
-
-  function maybeAutoGenerateTrajectoryVolumes() {
-    if (!shouldAutoGenerateTrajectoryVolumes()) return;
-    if (currentVolumeRenderBackend() !== preferredVolumeBackend()) {
-      selectTrajVolumeBackend(preferredVolumeBackend());
-    }
-    generateTrajectory();
-  }
 
   function finishTrajectoryVolumeJob(jobId) {
     if (jobId && jobId === activeVolumeJobId) {
@@ -5946,7 +5736,7 @@
     if (Array.isArray(trajVolDisplay.chimeraxImages)
         && !existingImages.length) {
       existingImages = trajVolDisplay.chimeraxImages;
-    } else if (!existingImages.length && volumePayload() && volumeImages()) {
+    } else if (!existingImages.length) {
       existingImages = volumeImages();
     }
     for (var i = 0; i < batchIndices.length; i++) {
@@ -6225,10 +6015,6 @@
     syncTrajVolBackendChrome();
     syncGenerateVolumesButtonVisibility();
     syncDirectModeVolumePendingOverlay();
-    if (shouldAutoGenerateTrajectoryVolumes()) {
-      maybeAutoGenerateTrajectoryVolumes();
-      return;
-    }
     if (hasAnchorIndices()) {
       if (deferManualWaypointVolumeRerender()) {
         prepareDeferredCatalogVolumeChrome();
@@ -6290,11 +6076,6 @@
     }
   }
 
-  function activeVolumePayload() {
-    var session = trajSession;
-    return session.volumes().toPayload();
-  }
-
   function normalizeChimeraxImageB64(b64) {
     if (!b64 || typeof b64 !== "string") return "";
     var one = b64.trim();
@@ -6344,7 +6125,7 @@
     if (!Number.isFinite(index) || index < 0) return null;
     // Only stable identities — never slot:/xy: fallbacks (those collide after
     // visit-order changes and falsely satisfy later Render counts).
-    if (volumeDisplayIds() && index < volumeDisplayIds().length
+    if (index < volumeDisplayIds().length
         && volumeDisplayIds()[index]) {
       return "id:" + String(volumeDisplayIds()[index]);
     }
@@ -6417,10 +6198,10 @@
       imgs = opts.images;
     } else if (Array.isArray(trajVolDisplay.chimeraxImages)) {
       imgs = trajVolDisplay.chimeraxImages;
-    } else if (volumePayload() && Array.isArray(volumeImages())) {
+    } else {
       imgs = volumeImages();
     }
-    if (!imgs || !imgs.length) return 0;
+    if (!imgs.length) return 0;
     var n = 0;
     for (var i = 0; i < imgs.length; i++) {
       if (stashChimeraxImageToHeap(i, imgs[i])) n++;
@@ -6438,16 +6219,6 @@
     var volsState = session.volumes();
     var snapImgs = volsState.images();
     var snapVols = volsState.volumes();
-    if (volumePayload()) {
-      if ((!snapImgs || !snapImgs.some(Boolean)) && volumeImages()) {
-        snapImgs = volumeImages().slice();
-      }
-      if ((!snapVols || !snapVols.some(function(v) {
-        return !!(v && v.volume_b64);
-      })) && volumeSlots()) {
-        snapVols = volumeSlots().slice();
-      }
-    }
     var n = Math.max(
       (snapImgs && snapImgs.length) || 0,
       (snapVols && snapVols.length) || 0,
@@ -6509,7 +6280,7 @@
     if (total < 1 && Array.isArray(opts.ids) && opts.ids.length) {
       total = opts.ids.length;
     }
-    if (total < 1 && volumeDisplayIds() && volumeDisplayIds().length) {
+    if (total < 1 && volumeDisplayIds().length) {
       total = volumeDisplayIds().length;
     }
     if (total < 1) {
@@ -6517,7 +6288,7 @@
     }
     if (total < 1) return 0;
     if (Array.isArray(opts.ids) && opts.ids.length === total
-        && (!volumeDisplayIds() || volumeDisplayIds().length !== total)) {
+        && volumeDisplayIds().length !== total) {
       patchVolumePayload({
         ids: opts.ids.map(function(id) {
           return id != null && id !== "" ? String(id) : null;
@@ -6528,10 +6299,7 @@
     var imgs = Array.isArray(trajVolDisplay.chimeraxImages)
       ? trajVolDisplay.chimeraxImages.slice()
       : [];
-    if ((!imgs.length || !countNonemptyChimeraxSlots(imgs))
-        && volumePayload() && Array.isArray(volumeImages())) {
-      imgs = volumeImages().slice();
-    }
+    if (!imgs.length || !countNonemptyChimeraxSlots(imgs)) imgs = volumeImages();
     while (imgs.length < total) imgs.push(null);
     var restored = 0;
     var skipAt = {};
@@ -6595,18 +6363,12 @@
       }
     }
     if (restored > 0) {
-      var vols = (volumeSnapshot())
-        ? (volumeSnapshot().volumes || []).slice()
-        : ((volumeSlots() && volumeSlots().length)
-          ? volumeSlots().slice()
-          : (volumePayload()
-            ? (volumePayload().volumes || []).slice()
-            : []));
+      var vols = volumeSlots();
       while (vols.length < total) vols.push(null);
       patchVolumePayload({
         volumes: vols,
         images: imgs.slice(),
-        ids: (volumeDisplayIds() || []).slice(),
+        ids: volumeDisplayIds(),
         expectedVolumeCount: total
       }, {
         ready: countNonemptyChimeraxSlots(imgs) > 0,
@@ -6652,13 +6414,9 @@
     snapshotIds = snapshotIds || [];
     compactImages = compactImages || [];
     compactVolIds = compactVolIds || [];
-    var expectedCount = Math.max(snapshotImages.length, snapshotIds.length, 1);
-    if (volumePayload() && volumeExpectedCount() != null) {
-      expectedCount = Math.max(
-        expectedCount,
-        Math.max(0, parseInt(volumeExpectedCount(), 10) || 0)
-      );
-    }
+    var expectedCount = Math.max(
+      snapshotImages.length, snapshotIds.length, 1, volumeState().slotCount()
+    );
     if (trajVolDisplay.expectedVolumeCount != null) {
       expectedCount = Math.max(
         expectedCount,
@@ -6697,11 +6455,8 @@
       || manualCompactCatalogVolumePathActive();
     if (compactCatalogOnly) {
       snapshotExpected = pathState.manualSelectedVolIds.length;
-    } else if (volumePayload() && volumeExpectedCount() != null) {
-      snapshotExpected = Math.max(
-        snapshotExpected,
-        Math.max(0, parseInt(volumeExpectedCount(), 10) || 0)
-      );
+    } else {
+      snapshotExpected = Math.max(snapshotExpected, volumeState().slotCount());
     }
     if (!compactCatalogOnly) {
       if (manualInterpolatedCatalogActive()) {
@@ -6757,15 +6512,11 @@
     }
     while (snapshotIds.length < snapshotExpected) snapshotIds.push(null);
     if (snapshotIds.length > snapshotExpected) snapshotIds = snapshotIds.slice(0, snapshotExpected);
-    var payloadImages = (volumePayload() && volumeImages())
-      ? volumeImages().slice()
-      : [];
+    var payloadImages = volumeImages();
     var displayImages = trajVolDisplay.chimeraxImages
       ? trajVolDisplay.chimeraxImages.slice()
       : [];
-    var srcIdsForImages = volumeDisplayIds().length
-      ? volumeDisplayIds()
-      : ((volumePayload() && volumeDisplayIds()) || []);
+    var srcIdsForImages = volumeDisplayIds();
     var snapshotImages = new Array(snapshotExpected);
     for (var siImg = 0; siImg < snapshotExpected; siImg++) snapshotImages[siImg] = null;
     function imageForVolId(volId) {
@@ -6807,9 +6558,7 @@
         }
       }
     }
-    var payloadVols = (volumePayload() && volumeSlots())
-      ? volumeSlots().slice()
-      : [];
+    var payloadVols = volumeSlots();
     var displayVols = trajVolDisplay.volumes
       ? trajVolDisplay.volumes.slice()
       : [];
@@ -6855,8 +6604,7 @@
         continue;
       }
       if (trajectoryTickIsDetachedFromParticle(ri)
-          && isScatterDirectOrNearestMode()
-          && !(hasAnchorIndices())) {
+          && isScatterDirectOrNearestMode()) {
         continue;
       }
       var slotVid = snapshotIds[ri];
@@ -7079,11 +6827,7 @@
     if (trajVolDisplay.chimeraxImages && trajVolDisplay.chimeraxImages.length) {
       return normalizeChimeraxImageList(trajVolDisplay.chimeraxImages);
     }
-    if (volumePayload() && payload !== volumePayload()) {
-      images = normalizeChimeraxImageList(volumeImages());
-      if (images.length) return images;
-    }
-    return [];
+    return normalizeChimeraxImageList(volumeImages());
   }
 
   function chimeraxDataUrl(b64) {
@@ -7330,9 +7074,8 @@
     if (!raw) {
       return { ok: false, msg: "Enter a ChimeraX view matrix (12 numbers)." };
     }
-    var body = raw.toLowerCase().indexOf("camera") === 0 ? raw.slice(6).trim() : raw;
-    var nums = body.match(/[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?/g);
-    if (!nums || nums.length < 12) {
+    // Twelve numerals, finite or not (a matrix of them is checked where it is used).
+    if (CryoTrajectoryVolumeDisplay.viewMatrixParts(raw).length < 12) {
       return {
         ok: false,
         msg: "View matrix must contain 12 numbers (optionally prefixed with camera).",
@@ -7378,7 +7121,7 @@
       }
       trajChimeraxViewMatrixInputDirty = false;
       syncTrajChimeraxViewMatrixField();
-    } else if (vm && isValidChimeraxViewMatrixText(vm)) {
+    } else if (vm && CryoTrajectoryVolumeDisplay.isValidViewMatrixText(vm)) {
       clearTrajChimeraxAppliedViewTurns();
       trajChimeraxViewRotations = { x: 0, y: 0, z: 0 };
       trajChimeraxAppliedViewMatrix = vm.toLowerCase().indexOf("camera") === 0
@@ -7538,7 +7281,7 @@
         progressTotal = opts.nVolumes != null
           ? Math.max(0, Math.floor(Number(opts.nVolumes)) || 0)
           : (opts.rerenderAll
-            ? (decodedPathVolumeCount() || currentVolumeCount())
+            ? (decodedPathVolumeCount() || latentTrajectoryPointCount())
             : trajectoryRenderProgressVolumeCount({ indices: opts.indices }));
         if (progressTotal < 1) {
           progressTotal = trajectoryRenderProgressVolumeCount({});
@@ -7629,20 +7372,6 @@
       fieldMatrix: lastChimeraxViewMatrix,
       matrixUnavailable: trajChimeraxViewMatrixUnavailable
     };
-  }
-
-  // The failure a ChimeraX redraw left on the error line, as the text node the line
-  // shows: the next redraw that succeeds takes it away, unless a later message (each
-  // writes a node of its own, in whatever words) is there by then.
-  var chimeraxRedrawFailureText = null;
-
-  function clearChimeraxRedrawFailure() {
-    var el = document.getElementById("traj-error-status");
-    if (chimeraxRedrawFailureText && el && el.firstChild === chimeraxRedrawFailureText) {
-      el.textContent = "";
-      el.hidden = true;
-    }
-    chimeraxRedrawFailureText = null;
   }
 
   // The server's mark in a ChimeraX image (a PNG's text) whose volume shows nothing at
@@ -7760,10 +7489,7 @@
       syncTrajChimeraxViewMatrixField();
     }
     updateGenerateVolumesButtonLabel();
-    if (named) {
-      var errorLine = document.getElementById("traj-error-status");
-      chimeraxRedrawFailureText = errorLine && !errorLine.hidden ? errorLine.firstChild : null;
-    }
+    if (named) chimeraxRedrawFailure.take();
     syncTrajectoryUiBusy();
     clearVolumeViewerJobStatus();
     syncTrajChimeraxViewControls();
@@ -7810,7 +7536,7 @@
     var redrawn = cacheVolumesToDraw(lastTrajectoryVolumeCacheId, null);
     var nAll = redrawn
       ? redrawn.length
-      : (decodedPathVolumeCount() || currentVolumeCount());
+      : (decodedPathVolumeCount() || latentTrajectoryPointCount());
     beginActiveVolumeJob("chimerax", nAll, viewSnap);
     // Show the caller's context-specific message (e.g. "Updating ChimeraX
     // isosurface…") if given, else fall back to the generic batch-size one —
@@ -7843,16 +7569,13 @@
           return;
         }
         applyVolumePayloadDisplay(res.j, "chimerax");
-        clearChimeraxRedrawFailure();
+        chimeraxRedrawFailure.forget();
         applyChimeraxIsoMetadata(res.j);
         noteChimeraxRenderViewMatrix(res.j.view_matrix || "");
         noteChimeraxRenderViewTurns(res.j.view_turns || []);
         syncTrajChimeraxViewControls();
         syncTrajGlyphOverlay();
-        var cxShown = chimeraxImagesFromPayload(res.j).length;
-        if (cxShown > 0) {
-          setManualInterpolatedTrajectoryStatus({ chimeraxReady: cxShown });
-        } else {
+        if (!chimeraxImagesFromPayload(res.j).length) {
           setTrajStatus("ChimeraX returned no displayable images.", false);
         }
         refreshChimeraxWarning();
@@ -7947,30 +7670,10 @@
     trajVolDisplay.setChimeraxRenderedViewTurns(lastChimeraxRenderViewTurns);
   }
 
-  function isValidChimeraxViewMatrixText(vm) {
-    if (!vm) return false;
-    var raw = String(vm).trim();
-    if (!raw) return false;
-    if (raw.toLowerCase().indexOf("camera") === 0) raw = raw.slice(6).trim();
-    var nums = raw.match(/[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?/g);
-    if (!nums || nums.length < 12) return false;
-    for (var ni = 0; ni < 12; ni++) {
-      if (!isFinite(Number(nums[ni]))) return false;
-    }
-    return true;
-  }
-
   function normalizeChimeraxViewMatrixKey(vm) {
-    if (!isValidChimeraxViewMatrixText(vm)) return "";
-    var raw = String(vm).trim();
-    if (raw.toLowerCase().indexOf("camera") === 0) raw = raw.slice(6).trim();
-    var nums = raw.match(/[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?/g);
-    if (!nums || nums.length < 12) return "";
-    var out = [];
-    for (var ni = 0; ni < 12; ni++) {
-      out.push(Number(nums[ni]).toPrecision(6));
-    }
-    return out.join(",");
+    var nums = CryoTrajectoryVolumeDisplay.viewMatrixNumbers(vm);
+
+    return nums ? nums.map(function(v) { return v.toPrecision(6); }).join(",") : "";
   }
 
   function chimeraxViewMatrixForRender() {
@@ -7978,7 +7681,7 @@
   }
 
   function noteChimeraxRenderViewMatrix(vm) {
-    if (!isValidChimeraxViewMatrixText(vm)) {
+    if (!CryoTrajectoryVolumeDisplay.isValidViewMatrixText(vm)) {
       lastChimeraxViewMatrix = "";
       lastChimeraxRenderViewMatrix = "";
       trajChimeraxViewMatrixUnavailable = true;
@@ -8061,23 +7764,17 @@
     return backend === "slice" || backend === "vtk";
   }
 
-  function nonemptyAnalyzeCatalogIds(ids) {
-    var out = [];
-    var seen = {};
-    if (!ids || !ids.length) return out;
-    for (var i = 0; i < ids.length; i++) {
-      var id = ids[i];
-      if (id == null || id === "") continue;
-      var key = String(id);
-      if (key === "null" || key === "undefined") continue;
-      if (seen[key]) continue;
-      seen[key] = true;
-      out.push(id);
-    }
-    return out;
+  /** Whether ``id`` names a catalog volume (not null, "", "null" or "undefined"). */
+  function realCatalogId(id) {
+    return id != null && id !== "" && String(id) !== "null" && String(id) !== "undefined";
   }
 
-  function catalogIdsNeedingVolumeB64(ids, slots) {
+  /**
+   * The catalog ids, each once and in order, of the slots without ``volume_b64``
+   * (those ``keep`` keeps, by index, when given): a slot's id in ``ids``, else its
+   * own catalog_id, vol_id or id.
+   */
+  function catalogIdsNeedingVolumeB64(ids, slots, keep) {
     var out = [];
     var seen = {};
     ids = ids || [];
@@ -8085,18 +7782,16 @@
     var n = Math.max(ids.length, slots.length);
     for (var i = 0; i < n; i++) {
       var slot = i < slots.length ? slots[i] : null;
-      if (slot && slot.volume_b64) continue;
+      if ((slot && slot.volume_b64) || (keep && !keep(i))) continue;
       var id = i < ids.length ? ids[i] : null;
       if (!id && slot) {
         id = slot.catalog_id || slot.vol_id || slot.id || null;
       }
-      if (id == null || id === "") continue;
-      var key = String(id);
-      if (key === "null" || key === "undefined") continue;
-      if (seen[key]) continue;
-      seen[key] = true;
+      if (!realCatalogId(id) || seen[String(id)]) continue;
+      seen[String(id)] = true;
       out.push(id);
     }
+
     return out;
   }
 
@@ -8115,109 +7810,15 @@
   }
 
   /**
-   * True when a path slot is already client-decoded for VTK hydration: a real
-   * ``volume_b64`` or an MRC-cache Generate slot. Bare ``{decoded:true}``
-   * catalog bookkeeping markers do not qualify (they would mass-fetch interiors).
-   */
-  function slotAlreadyClientDecodedForVtk(index, slots) {
-    index = Math.floor(Number(index));
-    if (!Number.isFinite(index) || index < 0) return false;
-    var slot = slots && index < slots.length ? slots[index] : null;
-    if (slot && slot.volume_b64) return true;
-    if (trajectorySlotCacheDecoded(index)) {
-      return true;
-    }
-    return false;
-  }
-
-  /**
-   * Catalog ids still missing ``volume_b64`` for slots that are already
-   * client-decoded (Generate / cache markers). Never includes undecoded
-   * interiors that still owe Decode.
-   */
-  function catalogIdsClientDecodedNeedingVolumeB64(ids, slots) {
-    var out = [];
-    var seen = {};
-    ids = ids || [];
-    slots = slots || [];
-    var n = Math.max(ids.length, slots.length);
-    for (var i = 0; i < n; i++) {
-      var slot = i < slots.length ? slots[i] : null;
-      if (slot && slot.volume_b64) continue;
-      if (!slotAlreadyClientDecodedForVtk(i, slots)) continue;
-      var id = i < ids.length ? ids[i] : null;
-      if (!id && slot) {
-        id = slot.catalog_id || slot.vol_id || slot.id || null;
-      }
-      if (id == null || id === "") continue;
-      var key = String(id);
-      if (key === "null" || key === "undefined") continue;
-      if (seen[key]) continue;
-      seen[key] = true;
-      out.push(id);
-    }
-    return out;
-  }
-
-  /**
-   * Path-endpoint catalog ids missing ``volume_b64`` (PC1 vol1 / vol10).
-   * Used by densified direct-trace paths that only pin catalog anchors at the
-   * ends; pure analyze-catalog selections hydrate every selected id instead.
-   */
-  function catalogEndpointIdsNeedingVolumeB64(ids, slots) {
-    var out = [];
-    var seen = {};
-    ids = ids || [];
-    slots = slots || [];
-    if (ids.length < 2) return out;
-    var endpoints = [0, ids.length - 1];
-    for (var ei = 0; ei < endpoints.length; ei++) {
-      var i = endpoints[ei];
-      var slot = i < slots.length ? slots[i] : null;
-      if (slot && slot.volume_b64) continue;
-      var id = i < ids.length ? ids[i] : null;
-      if (!id && slot) {
-        id = slot.catalog_id || slot.vol_id || slot.id || null;
-      }
-      if (id == null || id === "") continue;
-      var key = String(id);
-      if (key === "null" || key === "undefined") continue;
-      if (seen[key]) continue;
-      seen[key] = true;
-      out.push(id);
-    }
-    return out;
-  }
-
-  /**
    * True when the selected id list is a densified path with catalog anchors
    * only at the endpoints (interiors null / non-catalog). Those interiors
    * still owe Decode and must not be mass-fetched for VTK.
    */
   function catalogIdsAreEndpointAnchorsOnly(ids) {
     ids = ids || [];
-    if (ids.length < 2) return false;
-    var catalogCount = 0;
-    for (var i = 0; i < ids.length; i++) {
-      var id = ids[i];
-      if (id == null || id === "") continue;
-      var key = String(id);
-      if (key === "null" || key === "undefined") continue;
-      catalogCount++;
-    }
-    if (catalogCount < 2) return false;
-    // Dense PC1×N (every slot is a catalog id) → not endpoint-anchored.
-    if (catalogCount >= ids.length) return false;
-    var first = ids[0];
-    var last = ids[ids.length - 1];
-    if (first == null || first === "" || last == null || last === "") return false;
-    for (var j = 1; j < ids.length - 1; j++) {
-      var mid = ids[j];
-      if (mid != null && mid !== "" && String(mid) !== "null" && String(mid) !== "undefined") {
-        return false;
-      }
-    }
-    return true;
+    // (A dense PC1×N, every slot a catalog id, is not endpoint-anchored.)
+    return ids.length >= 3 && realCatalogId(ids[0]) && realCatalogId(ids[ids.length - 1])
+      && !ids.slice(1, -1).some(realCatalogId);
   }
 
   /**
@@ -8232,13 +7833,17 @@
     if (String(backend || "").toLowerCase() !== "vtk") {
       return catalogIdsNeedingVolumeB64(ids, slots);
     }
-    var decoded = catalogIdsClientDecodedNeedingVolumeB64(ids, slots);
+    // The slots already client-decoded (Generate / cache markers) first: never the
+    // undecoded interiors that still owe Decode.
+    var decoded = catalogIdsNeedingVolumeB64(ids, slots, trajectorySlotCacheDecoded);
     if (decoded.length) return decoded;
     if (hasGeneratedTrajectoryVolumes()) {
       return [];
     }
     if (catalogIdsAreEndpointAnchorsOnly(ids)) {
-      return catalogEndpointIdsNeedingVolumeB64(ids, slots);
+      return catalogIdsNeedingVolumeB64(ids, slots, function(i) {
+        return i === 0 || i === ids.length - 1;
+      });
     }
     return catalogIdsNeedingVolumeB64(ids, slots);
   }
@@ -8281,7 +7886,7 @@
     backend = String(backend || "slice").toLowerCase();
     ids = ids || activeAnalyzeVolumeIds();
     if (!ids.length) return false;
-    volumes = volumes || (volumeSlots() || []);
+    volumes = volumes || volumeSlots();
     var session = trajSession;
     session.acceptCatalogSlots(ids, volumes);
     markCatalogAvailableSlotsDecodedInSession();
@@ -8303,10 +7908,8 @@
     var prio = [];
     var seen = {};
     function add(id) {
-      if (id == null || id === "") return;
-      var key = String(id);
-      if (key === "null" || key === "undefined" || seen[key]) return;
-      seen[key] = true;
+      if (!realCatalogId(id) || seen[String(id)]) return;
+      seen[String(id)] = true;
       prio.push(id);
     }
     if (ids && ids.length) {
@@ -8332,7 +7935,7 @@
   }
 
   function fetchInteractiveCatalogVolumeChunks(fetchIds, ids, backend, loadSeq) {
-    var merged = (volumeSlots() && volumeSlots().length === ids.length)
+    var merged = (volumeSlots().length === ids.length)
       ? volumeSlots().slice()
       : ids.map(function() { return null; });
     var total = fetchIds.length;
@@ -8468,7 +8071,7 @@
       return null;
     }
     var ids = volumeDisplayIds();
-    var slots = volumeSlots() || [];
+    var slots = volumeSlots();
     if (!ids || ids.length < 2 || ids.length !== slots.length) return null;
     return {
       ids: ids.slice(),
@@ -8483,9 +8086,9 @@
     selectTrajVolumeBackend(backend);
 
     var generatedBinding = generatedPathVolumeBinding();
-    var payload = activeVolumePayload() || {};
+    var payload = volumePayload();
     var ensureIds = generatedBinding ? generatedBinding.ids : activeAnalyzeVolumeIds();
-    var ensureSlots = generatedBinding ? generatedBinding.slots : (volumeSlots() || []);
+    var ensureSlots = generatedBinding ? generatedBinding.slots : volumeSlots();
     // Short-circuit only when every catalog slot already has volume_b64 —
     // partial hydration must continue fetching the rest.
     if (payloadHasVolumeB64(payload)
@@ -8523,7 +8126,7 @@
         || trajectoryVolumeActionBusy()) {
       return false;
     }
-    var missing = catalogIdsNeedingVolumeB64(activeAnalyzeVolumeIds(), volumeSlots() || [])
+    var missing = catalogIdsNeedingVolumeB64(activeAnalyzeVolumeIds(), volumeSlots())
       .filter(function(id) {
         return isAnalyzeCatalogVolumeId(id) && catalogVolumeFileAvailable(id);
       });
@@ -8537,7 +8140,7 @@
       setAnalyzeVolumeLoadStatus(false);
       return false;
     }
-    var slots = (opts.slots && opts.slots.length) ? opts.slots.slice() : (volumeSlots() || []);
+    var slots = (opts.slots && opts.slots.length) ? opts.slots.slice() : volumeSlots();
     var fetchIds = interactiveCatalogFetchIds(backend, ids, slots);
     if (!fetchIds.length) {
       if (loadedManualVolumeCount(slots) > 0) {
@@ -8861,11 +8464,8 @@
     if (gen !== manualVolumeLoadGeneration) return;
     var pendingIds = [];
     for (var i = 0; i < ids.length; i++) {
-      if (slots[i] && slots[i].volume_b64) continue;
-      if (ids[i] == null || ids[i] === "") continue;
-      var pendingId = String(ids[i]);
-      if (pendingId === "null" || pendingId === "undefined") continue;
-      pendingIds.push(pendingId);
+      if ((slots[i] && slots[i].volume_b64) || !realCatalogId(ids[i])) continue;
+      pendingIds.push(String(ids[i]));
     }
     if (!pendingIds.length) return;
     prefetchManualVolumeChunk(ids, slots, gen, pendingIds, 0);
@@ -8939,7 +8539,7 @@
     // VTK must not hydrate undecoded interiors on slider move — only slots
     // already allowed by interactiveCatalogFetchIds (decoded / catalog / endpoints).
     if (backend === "vtk") {
-      var allowedFocus = interactiveCatalogFetchIds("vtk", ids, volumeSlots() || []);
+      var allowedFocus = interactiveCatalogFetchIds("vtk", ids, volumeSlots());
       var focusKey = String(volId);
       var focusAllowed = allowedFocus.some(function(id) { return String(id) === focusKey; });
       if (!focusAllowed) {
@@ -8984,8 +8584,7 @@
           deferDisplay: true,
           skipHighlight: true
         });
-        var expectedCount = Number(volumePayload() && volumeExpectedCount())
-          || nowIds.length;
+        var expectedCount = volumeState().slotCount() || nowIds.length;
         // Pin focus to the fetched slot and paint once. Avoid
         // applyVolumePayloadDisplay/snapFocus which raced the async VTK paint
         // and cleared the overlay before setVolumeFromB64 finished.
@@ -9054,7 +8653,7 @@
     backend = backend || preferredAnalyzeVolumeBackend() || "slice";
     if (isInteractiveVolumeBackend(backend) && opts.userInitiated) {
       var focusIds = activeAnalyzeVolumeIds();
-      var focusSlots = volumeSlots() || [];
+      var focusSlots = volumeSlots();
       if (payloadHasVolumeB64(catalogPayload)
           && !catalogIdsNeedingVolumeB64(focusIds, focusSlots).length) {
         applyInteractiveCatalogVolumeDisplay(backend, focusIds, focusSlots);
@@ -9129,11 +8728,9 @@
       images: [],
       expectedVolumeCount: ids.length
     }, { ready: false, skipCacheBookkeeping: true });
-    var firstChunk = nonemptyAnalyzeCatalogIds(
-      ids.slice(0, MANUAL_VOLUME_PREFETCH_CHUNK)
-    );
+    var firstChunk = catalogIdsNeedingVolumeB64(ids.slice(0, MANUAL_VOLUME_PREFETCH_CHUNK));
     if (!firstChunk.length) {
-      firstChunk = nonemptyAnalyzeCatalogIds(ids);
+      firstChunk = catalogIdsNeedingVolumeB64(ids);
     }
     if (!firstChunk.length) {
       failAnalyzeVolumeLoad(gen, "Could not load analyze volumes.");
@@ -9260,7 +8857,7 @@
         && !forceCacheSlots.length
         && !(typeof pendingCombinedRenderBatchTotal === "number"
           && pendingCombinedRenderBatchTotal > 0)) {
-      var heapPayload = activeVolumePayload() || volumePayload();
+      var heapPayload = volumePayload();
       if (heapPayload) applyVolumePayloadDisplay(heapPayload, "chimerax");
       clearPendingCombinedRenderAfterDecode();
       updateGenerateVolumesButtonLabel();
@@ -9270,10 +8867,8 @@
     updateGenerateVolumesButtonLabel();
     var session = trajSession;
     // Cancel any stuck prior render so a fresh click always starts work.
-    if (session._pipeline && typeof session._pipeline.cancel === "function"
-        && session._pipeline.isRendering && session._pipeline.isRendering()) {
-      session._pipeline.cancel();
-    }
+    var renderPipe = session.pipeline();
+    if (renderPipe && renderPipe.isRendering()) renderPipe.cancel();
     if (catalogAnchorRenderModeActive()) {
       if (pathState.manualSelectedVolIds.length >= 2) {
         markCatalogAvailableSlotsDecodedInSession();
@@ -9372,7 +8967,7 @@
 
   function hasVolumeDisplayContent(backend) {
     backend = backend || currentVolumeRenderBackend();
-    var payload = activeVolumePayload();
+    var payload = volumePayload();
     if (!payload) return false;
     if (backend === "chimerax") {
       if (trajVolDisplay.hasChimeraxImages()) {
@@ -9396,12 +8991,7 @@
   function closeTrajVolPopoutModal() {
     var modalOpen = !trajVolPopoutModal.hidden;
     if (!bottomVolExpanded && !modalOpen) return;
-    _trajVolPopoutSyncLock = true;
     bottomVolExpanded = false;
-    if (trajVolDisplay.expandedBelow) {
-      trajVolDisplay.setExpandedBelow(false);
-    }
-    _trajVolPopoutSyncLock = false;
     syncTrajVolBottomRegion();
     syncTrajVolDockButton();
     hideTrajVolPopoutModalDom();
@@ -9411,13 +9001,8 @@
     var backend = currentVolumeRenderBackend();
     // Pop-out is ChimeraX-only (gallery); 2D slice / VTK 3D stay in the aside.
     if (backend !== "chimerax" || !hasVolumeDisplayContent(backend)) return;
-    _trajVolPopoutSyncLock = true;
     bottomVolExpanded = true;
-    renderChimeraxVolumeGallery(activeVolumePayload());
-    if (trajVolDisplay.expandedBelow) {
-      trajVolDisplay.setExpandedBelow(false);
-    }
-    _trajVolPopoutSyncLock = false;
+    renderChimeraxVolumeGallery(volumePayload());
     syncTrajVolBottomRegion(backend);
     syncTrajVolDockButton();
     showTrajVolPopoutModalDom();
@@ -9440,9 +9025,8 @@
     var showBottom = bottomVolExpanded && backend === "chimerax"
       && hasVolumeDisplayContent(backend);
     trajVolColumn.hidden = !showBottom;
-    trajVolExpandedHost.hidden = true;
     if (showBottom) {
-      renderChimeraxVolumeGallery(activeVolumePayload());
+      renderChimeraxVolumeGallery(volumePayload());
     }
   }
 
@@ -9456,7 +9040,7 @@
   }
 
   function renderChimeraxVolumeGallery(j) {
-    var payload = j || activeVolumePayload() || {};
+    var payload = j || volumePayload();
     var imgs = chimeraxImagesFromPayload(payload);
     if (!imgs.length) return 0;
     var entries = buildVolumeColumn(imgs.length);
@@ -9483,7 +9067,7 @@
 
   function showChimeraxVolumeGallery(payload, opts) {
     opts = opts || {};
-    payload = payload || activeVolumePayload() || {};
+    payload = payload || volumePayload();
     var slotImages = volumeSlotImagesFromPayload(payload);
     var imgs = chimeraxImagesFromPayload(payload);
     if (!imgs.length && !slotImages.some(function(img) { return !!img; })) return 0;
@@ -9494,28 +9078,26 @@
     if (!opts.sessionProjection && isManualTraversalMode() && !hasGeneratedTrajectoryVolumes()) {
       patchVolumePayload({}, { ready: true, skipCacheBookkeeping: true });
     }
-    if (!opts.sessionProjection && (!isManualTraversalMode() || directTraceTraversalMode())
+    if (!opts.sessionProjection && directTraceTraversalMode()
         && (pathState.anchorKmeansVolumeIds.length >= 2
           || pathState.manualSelectedVolIds.length >= 2)
         && !hasGeneratedTrajectoryVolumes()) {
       patchVolumePayload({}, { ready: true, skipCacheBookkeeping: true });
     }
-    if (!opts.sessionProjection && volumesDisplayReady() && volumePayload()) {
+    if (!opts.sessionProjection && volumesDisplayReady()) {
       patchVolumePayload(payload, { skipCacheBookkeeping: true });
     }
     mergeVolumePayload(payload, opts);
     selectTrajVolumeBackend("chimerax");
     var expectedCount = payload.expected_volume_count != null ? payload.expected_volume_count
-      : ((volumePayload() && volumeExpectedCount())
+      : (volumeState().slotCount()
         || trajectoryVolumeExpectedCount()
         || slotImages.length
         || imgs.length);
     var displayImages = slotImages.length ? slotImages.slice() : imgs.slice();
     var displayVols = (payload.volumes && payload.volumes.length)
       ? payload.volumes.slice()
-      : ((volumePayload() && volumeSlots())
-        || (trajVolDisplay.volumes && trajVolDisplay.volumes.length ? trajVolDisplay.volumes : [])
-        || []);
+      : volumeSlots();
     if (manualInterpolatedCatalogActive()) {
       var nAnchors = pathState.manualSelectedVolIds.length;
       var nPts = currentNPoints();
@@ -9699,14 +9281,46 @@
     function notifyPipelineComplete(mergedPayload) {
       if (typeof opts.onPipelineComplete !== "function") return;
       try {
-        opts.onPipelineComplete(mergedPayload || {
-          images: [],
-          ids: (snapshot.ids || []).slice(),
-          volumes: (snapshot.volumes || []).slice(),
-          expectedVolumeCount: snapshot.expectedCount,
-          expected_volume_count: snapshot.expectedCount
-        });
+        opts.onPipelineComplete(mergedPayload);
       } catch (errNotify) { /* ignore */ }
+    }
+    /**
+     * The notice that the batch is done: the pictures ``images`` of the slots
+     * ``ids``, ``n`` of them, beside the snapshot's volumes, and ``extra``.
+     */
+    function notice(images, ids, n, extra) {
+      notifyPipelineComplete(Object.assign({
+        images: images.slice(),
+        ids: ids.slice(),
+        volumes: snapshot.volumes.slice(),
+        expectedVolumeCount: n,
+        expected_volume_count: n
+      }, extra));
+    }
+    /**
+     * Whether a newer catalog load owns the batch now. It then resolves the waiter
+     * with what this one has (and leaves the live chrome to the newer one).
+     */
+    function superseded(images, ids, n) {
+      if (ownsBatch()) return false;
+      notice(images, ids, n, { aborted: true });
+
+      return true;
+    }
+    /**
+     * A failed reply's error and whether it is ChimeraX's to name (missing analyze
+     * volumes are a decode, not a ChimeraX failure), after the alert that ChimeraX
+     * is not set up.
+     */
+    function failedReply(res) {
+      if (res.j && res.j.need_chimerax) {
+        window.alert(res.j.error || "Set CHIMERAX_PATH and try again.");
+      }
+      return {
+        text: (res.j && res.j.error) || "ChimeraX rendering failed.",
+        named: !(ungeneratedCatalogVolumeSelection()
+          || (res.j && /No volume file/.test(String(res.j.error || ""))))
+      };
     }
     function abortChimeraxPipeline(statusMsg) {
       clearLoadOnce();
@@ -9714,21 +9328,14 @@
       releaseCatalogChimeraxProgressJob();
       endActiveRenderViewBatch();
       endFailedChimeraxRedraw(opts.viewBefore, !!statusMsg);
-      notifyPipelineComplete({
-        images: (function() {
-          var imgs = slotImages.slice();
-          while (imgs.length < snapshot.expectedCount) imgs.push(null);
-          // Prefer any frames already merged into the snapshot / payload.
-          if (!countNonemptyChimeraxSlots(imgs) && snapshot.images) {
-            imgs = snapshot.images.slice();
-            while (imgs.length < snapshot.expectedCount) imgs.push(null);
-          }
-          return imgs;
-        })(),
-        ids: (snapshot.ids || []).slice(),
-        volumes: (snapshot.volumes || []).slice(),
-        expectedVolumeCount: snapshot.expectedCount,
-        expected_volume_count: snapshot.expectedCount,
+      var abortImages = slotImages.slice();
+      while (abortImages.length < snapshot.expectedCount) abortImages.push(null);
+      // Prefer any frames already merged into the snapshot / payload.
+      if (!countNonemptyChimeraxSlots(abortImages) && snapshot.images) {
+        abortImages = snapshot.images.slice();
+        while (abortImages.length < snapshot.expectedCount) abortImages.push(null);
+      }
+      notice(abortImages, snapshot.ids, snapshot.expectedCount, {
         aborted: true,
         error: statusMsg
       });
@@ -9810,9 +9417,6 @@
         scheduleTrajGlyphOverlaySync();
       }
       var shown = vs.renderedCount();
-      if (shown > 0) {
-        setManualInterpolatedTrajectoryStatus({ chimeraxReady: shown });
-      }
       updateGenerateVolumesButtonLabel();
       refreshChimeraxWarning();
       var now = vs.toPayload();
@@ -9868,20 +9472,10 @@
         syncDirectModeVolumePendingOverlay();
         scheduleTrajGlyphOverlaySync();
       }
-      if (shown > 0) {
-        setManualInterpolatedTrajectoryStatus({ chimeraxReady: shown });
-      }
       updateGenerateVolumesButtonLabel();
       refreshChimeraxWarning();
 
-      notifyPipelineComplete({
-        images: imgs.slice(),
-        ids: mergedPayload.ids.slice(),
-        volumes: snapshot.volumes.slice(),
-        expectedVolumeCount: n,
-        expected_volume_count: n,
-        alreadyCommitted: true
-      });
+      notice(imgs, mergedPayload.ids, n, { alreadyCommitted: true });
       return shown;
     }
     function finalizeChimeraxCatalogBatch() {
@@ -9899,7 +9493,7 @@
             expectedVolumeCount: snapshot.expectedCount
           };
       if (!includeCacheRerender) {
-        clearChimeraxRedrawFailure();
+        chimeraxRedrawFailure.forget();
         return showMergedChimeraxPayload(merged);
       }
       while (merged.images.length < merged.expectedVolumeCount) merged.images.push(null);
@@ -9950,44 +9544,22 @@
         viewSnapshot: viewSnap || (activeRenderViewBatch())
       })
         .then(function(res) {
-          if (!ownsBatch()) {
-            // Newer catalog load superseded this job — resolve the waiter.
-            notifyPipelineComplete({
-              images: merged.images.slice(),
-              ids: merged.ids.slice(),
-              volumes: snapshot.volumes.slice(),
-              expectedVolumeCount: merged.expectedVolumeCount,
-              expected_volume_count: merged.expectedVolumeCount,
-              aborted: true
-            });
-            return 0;
-          }
+          if (superseded(merged.images, merged.ids, merged.expectedVolumeCount)) return 0;
           if (!res.ok || !res.j || !res.j.ok) {
-            var errText = (res.j && res.j.error) || "ChimeraX rendering failed.";
-            if (res.j && res.j.need_chimerax) {
-              window.alert(res.j.error || "Set CHIMERAX_PATH and try again.");
-            }
-            // Missing analyze volumes are a decode, not a ChimeraX failure.
-            var named = !(ungeneratedCatalogVolumeSelection()
-                || (res.j && /No volume file/.test(String(res.j.error || ""))));
-            if (named) setTrajFailure(errText);
+            var failed = failedReply(res);
+            if (failed.named) setTrajFailure(failed.text);
             trajVolDisplay.setChimeraxRendering(false);
             syncTrajChimeraxViewControls();
             if (bridgeRedrawsShownFrames) {
-              endFailedChimeraxRedraw(opts.viewBefore, named);
+              endFailedChimeraxRedraw(opts.viewBefore, failed.named);
             } else if (countNonemptyChimeraxSlots(merged.images)) {
               // Surface catalog endpoint frames only — do not mark interior cache
               // slots rendered when the cache bridge failed.
               showMergedChimeraxPayload(merged);
             }
-            notifyPipelineComplete({
-              images: merged.images.slice(),
-              ids: merged.ids.slice(),
-              volumes: snapshot.volumes.slice(),
-              expectedVolumeCount: merged.expectedVolumeCount,
-              expected_volume_count: merged.expectedVolumeCount,
+            notice(merged.images, merged.ids, merged.expectedVolumeCount, {
               aborted: true,
-              error: errText
+              error: failed.text
             });
             forgetDecodeWhoseCacheIsGone(res.j, res.cacheId);
             return 0;
@@ -10017,34 +9589,18 @@
           );
           var pathKept = sameSlotIdentities(volumeSlotIdentities(), requestSlots);
           if (pathKept && !countNonemptyChimeraxSlots(merged.images)) {
-            notifyPipelineComplete({
-              images: merged.images.slice(),
-              ids: merged.ids.slice(),
-              volumes: snapshot.volumes.slice(),
-              expectedVolumeCount: merged.expectedVolumeCount,
-              expected_volume_count: merged.expectedVolumeCount
-            });
+            notice(merged.images, merged.ids, merged.expectedVolumeCount);
             return 0;
           }
           if (trajectoryJob) {
             syncAnalyzeVolumeChimeraxLoadProgress(progressTotal, progressTotal, progressOpts);
           }
-          clearChimeraxRedrawFailure();
+          chimeraxRedrawFailure.forget();
           return showMergedChimeraxPayload(merged, bridgePictures);
         })
         .catch(function(err) {
           console.error("[cryodrgn] ChimeraX render request failed", err);
-          if (!ownsBatch()) {
-            notifyPipelineComplete({
-              images: merged.images.slice(),
-              ids: merged.ids.slice(),
-              volumes: snapshot.volumes.slice(),
-              expectedVolumeCount: merged.expectedVolumeCount,
-              expected_volume_count: merged.expectedVolumeCount,
-              aborted: true
-            });
-            return;
-          }
+          if (superseded(merged.images, merged.ids, merged.expectedVolumeCount)) return;
           setTrajStatus("ChimeraX rendering request failed.", false);
           trajVolDisplay.setChimeraxRendering(false);
           syncTrajChimeraxViewControls();
@@ -10054,13 +9610,7 @@
             showMergedChimeraxPayload(merged);
             return;
           }
-          notifyPipelineComplete({
-            images: merged.images.slice(),
-            ids: merged.ids.slice(),
-            volumes: snapshot.volumes.slice(),
-            expectedVolumeCount: merged.expectedVolumeCount,
-            expected_volume_count: merged.expectedVolumeCount
-          });
+          notice(merged.images, merged.ids, merged.expectedVolumeCount);
         })
         .finally(function() {
           if (!ownsBatch()) return;
@@ -10071,18 +9621,7 @@
       return 1;
     }
     function loadChunk(offset) {
-      if (!ownsBatch()) {
-        // Do not clear live chrome — a newer catalog job owns it.
-        notifyPipelineComplete({
-          images: slotImages.slice(),
-          ids: (snapshot.ids || []).slice(),
-          volumes: (snapshot.volumes || []).slice(),
-          expectedVolumeCount: snapshot.expectedCount,
-          expected_volume_count: snapshot.expectedCount,
-          aborted: true
-        });
-        return;
-      }
+      if (superseded(slotImages, snapshot.ids, snapshot.expectedCount)) return;
       if (offset >= ids.length) {
         if (!includeCacheRerender) {
           clearLoadOnce();
@@ -10116,25 +9655,10 @@
       Object.assign(body, trajColorPayloadFields());
       requests.postJson(pageCfg.urls.apiVolumeViewerAnalyzeVolumesChimeraxBatch, body)
         .then(function(res) {
-          if (!ownsBatch()) {
-            notifyPipelineComplete({
-              images: slotImages.slice(),
-              ids: (snapshot.ids || []).slice(),
-              volumes: (snapshot.volumes || []).slice(),
-              expectedVolumeCount: snapshot.expectedCount,
-              expected_volume_count: snapshot.expectedCount,
-              aborted: true
-            });
-            return;
-          }
+          if (superseded(slotImages, snapshot.ids, snapshot.expectedCount)) return;
           if (!res.ok || !res.j || !res.j.ok) {
-            var errText = (res.j && res.j.error) || "ChimeraX rendering failed.";
-            if (res.j && res.j.need_chimerax) {
-              window.alert(res.j.error || "Set CHIMERAX_PATH and try again.");
-            }
-            var missingVolumeFile = ungeneratedCatalogVolumeSelection()
-              || (res.j && /No volume file/.test(String(res.j.error || "")));
-            abortChimeraxPipeline(missingVolumeFile ? null : errText);
+            var failed = failedReply(res);
+            abortChimeraxPipeline(failed.named ? failed.text : null);
             return;
           }
           // A Reverse can change both the destination slots and which volume
@@ -10160,17 +9684,7 @@
         })
         .catch(function(err) {
           console.error("[cryodrgn] ChimeraX render request failed", err);
-          if (!ownsBatch()) {
-            notifyPipelineComplete({
-              images: slotImages.slice(),
-              ids: (snapshot.ids || []).slice(),
-              volumes: (snapshot.volumes || []).slice(),
-              expectedVolumeCount: snapshot.expectedCount,
-              expected_volume_count: snapshot.expectedCount,
-              aborted: true
-            });
-            return;
-          }
+          if (superseded(slotImages, snapshot.ids, snapshot.expectedCount)) return;
           abortChimeraxPipeline("ChimeraX rendering request failed.");
         });
     }
@@ -10197,13 +9711,7 @@
         var pageSlotOrder = cacheReplySlotIndices(j, j.images.length);
         if (pageSlotOrder) j.slot_indices = pageSlotOrder;
       }
-      if (volumePayload() && volumeExpectedCount() != null) {
-        sparseExpected = Math.max(0, parseInt(volumeExpectedCount(), 10) || 0);
-      } else if (trajVolDisplay.expectedVolumeCount != null) {
-        sparseExpected = Math.max(0, parseInt(trajVolDisplay.expectedVolumeCount, 10) || 0);
-      } else if (directEndpointPathConfigured()) {
-        sparseExpected = currentVolumeCount();
-      }
+      sparseExpected = volumeState().slotCount();
       // Prefer the live densified path / slider length. A cache ChimeraX
       // subset response often has expected_volume_count === images.length
       // (e.g. 9 interiors); that must not shrink a 19-tick slider.
@@ -10244,9 +9752,7 @@
             })) + 1
           );
         }
-        var payloadImages = (volumePayload() && Array.isArray(volumeImages()))
-          ? volumeImages().slice()
-          : [];
+        var payloadImages = volumeImages();
         var displayImagesBefore = Array.isArray(trajVolDisplay.chimeraxImages)
           ? trajVolDisplay.chimeraxImages.slice()
           : [];
@@ -10301,9 +9807,7 @@
           sparseImagesBefore = displayImagesBefore;
         } else if (payloadImages.length) {
           sparseImagesBefore = payloadImages;
-          if (volumePayload() && Array.isArray(volumeDisplayIds())) {
-            sparseSlotIdsBefore = volumeDisplayIds().slice();
-          }
+          sparseSlotIdsBefore = volumeDisplayIds();
         } else if (displayImagesBefore.length) {
           sparseImagesBefore = displayImagesBefore;
         }
@@ -10380,10 +9884,7 @@
     var slotImages = volumeSlotImagesFromPayload(shownPayload);
     var chimeraxImgs = backend === "chimerax" ? chimeraxImagesFromPayload(shownPayload) : [];
     var volumes = shownPayload.volumes || [];
-    if ((!volumes || !volumes.length)
-        && volumePayload() && volumeSlots()) {
-      volumes = volumeSlots();
-    }
+    if (!volumes.length) volumes = volumeSlots();
     // Partial-decode / volumes_from_cache lists are dense with ``vol.index``
     // slot tags. Prefer Session's path-aligned sparse volumes so VTK/slice
     // display slots match the slider (otherwise interiors land at 0..n-1 and
@@ -10402,13 +9903,11 @@
       volumes: volumes,
       images: displayImages
     };
-    var expectedCount = (volumePayload() && volumeExpectedCount())
+    var expectedCount = volumeState().slotCount()
       || trajVolDisplay.expectedVolumeCount
-      || (latentTrajectoryPointCount())
-      || (directEndpointPathConfigured() ? currentVolumeCount() : 0)
+      || latentTrajectoryPointCount()
       || (displayImages && displayImages.length)
-      || volumes.length
-      || currentVolumeCount();
+      || volumes.length;
     // Prefer live path length: subset cache must not shrink below it, and a
     // stale longer response (PC1×10 after nPoints→4) must not expand past it.
     var liveDisplayN = liveTrajectoryDisplaySlotCount();
@@ -10443,14 +9942,10 @@
       }
     }
     if (backend === "chimerax") {
-      if (trajVolDisplay.expandedBelow) {
-        trajVolDisplay.setExpandedBelow(false);
-      }
       if (chimeraxImgs.length) {
         var sparseDisplayCount = slotImages.length
           || shownPayload.expected_volume_count
-          || (volumePayload() && volumeExpectedCount())
-          || 0;
+          || volumeState().slotCount();
         if (slotImages.length > 0 && sparseDisplayCount > slotImages.length) {
           while (slotImages.length < sparseDisplayCount) slotImages.push(null);
         }
@@ -10534,7 +10029,7 @@
       syncTrajVolBackendChrome();
       return;
     }
-    var pipeline = _trajectorySessionPipeline();
+    var pipeline = trajSession.pipeline();
     var loadsCatalogVolumes = backend !== "chimerax" && analyzeVolumeCatalogSelectionActive();
     if (pipeline && pipeline.isDecoding() && !loadsCatalogVolumes) {
       // Changing the viewer does not require another decode. Slice and VTK
@@ -10550,7 +10045,7 @@
       // those loads, which ends their busy state and loading message now.
       cancelInteractiveVolumeLoad();
       cancelTrajectoryVolumeCacheFetch();
-      var cxPayload = activeVolumePayload() || {};
+      var cxPayload = volumePayload();
       trajVolDisplay.setBackend("chimerax");
       var hasCxImages = chimeraxImagesFromPayload(cxPayload).length > 0;
       var viewSyncPending = chimeraXViewNeedsRerender();
@@ -10616,7 +10111,7 @@
     }
     if (backend === "vtk" || backend === "slice") {
       if (bottomVolExpanded) closeTrajVolPopoutModal();
-      var volPayload = activeVolumePayload() || {};
+      var volPayload = volumePayload();
       if (analyzeVolumeCatalogSelectionActive()) {
         ensureInteractiveBackendVolumes(backend, { userInitiated: true });
         syncGenerateVolumesButtonVisibility();
@@ -10647,13 +10142,19 @@
   function volumeNavTickLabels(total) {
     total = Number(total);
     if (!isFinite(total) || total < 1) return [];
+    // A tick's label: "traj vol" where its point left its particle, else the label
+    // of the volume ``id`` stands for, else "traj vol".
+    function tickLabel(i, id) {
+      if (trajectoryTickIsDetachedFromParticle(i)) return volumeSliderTrajTickLabel(i);
+
+      return (id != null && volumeSliderTickLabelFromVolId(id)) || volumeSliderTrajTickLabel(i);
+    }
     var labelSession = trajSession;
     var labelVolumes = labelSession.volumes();
     if (labelVolumes.slotCount() >= total) {
       var matchLabels = [];
       for (var li = 0; li < total; li++) {
-        if (!isManualTraversalMode() && !hasAnchorIndices()
-            && isScatterDirectOrNearestMode()
+        if (isScatterDirectOrNearestMode()
             && (trajectoryTickIsDetachedFromParticle(li)
               || (pathState.trajectoryMode === "direct"
                 && trajectorySlotVolumeInvalidated(li)))) {
@@ -10664,26 +10165,18 @@
         // Always take this branch when a row exists — custom:* has no catalog
         // label (traj-vol), and we must not fall through to leftover Session
         // catalog endpoint ids (pc1:0 / pc1:9) after clearDetached.
-        if (!isManualTraversalMode() && !hasAnchorIndices()
-            && pathState.trajectoryMode === "nearest"
+        if (isScatterDirectOrNearestMode() && pathState.trajectoryMode === "nearest"
             && pathState.trajPlotRows && pathState.trajPlotRows.length === total) {
           var nearRow = Number(pathState.trajPlotRows[li]);
           if (Number.isFinite(nearRow) && nearRow >= 0) {
             // Prefer particle-keyed custom:* (dataset row) over catalog vol_id
             // so snapped ends are not relabelled PC1 merely because that row
             // also appears in the analyze catalog.
-            var particleId = "custom:" + String(nearRow);
-            var nearLabel = volumeSliderTickLabelFromVolId(particleId);
-            matchLabels.push(nearLabel || volumeSliderTrajTickLabel(li));
+            matchLabels.push(tickLabel(li, "custom:" + String(nearRow)));
             continue;
           }
         }
         var match = labelVolumes.matchAt(li);
-        if (!isManualTraversalMode() && pathState.trajectoryMode === "direct"
-            && match && match.matched === false) {
-          matchLabels.push(volumeSliderTrajTickLabel(li));
-          continue;
-        }
         var labelId = labelVolumes.tickLabelAt(li);
         var label = labelId ? volumeSliderTickLabelFromVolId(labelId) : "";
         if (!label && match && match.plot_row != null) {
@@ -10723,26 +10216,14 @@
         var anchorSlots = manualAnchorSlotsOnInterpolatedPath(nAnchors, nPoints);
         var interpLabels = [];
         for (var ti = 0; ti < total; ti++) {
-          if (trajectoryTickIsDetachedFromParticle(ti)) {
-            interpLabels.push(volumeSliderTrajTickLabel(ti));
-            continue;
-          }
           var anchorIdx = anchorSlots.indexOf(ti);
-          if (anchorIdx >= 0) {
-            var anchorLabel = volumeSliderTickLabelFromVolId(
-              pathState.manualSelectedVolIds[anchorIdx]
-            );
-            interpLabels.push(anchorLabel || volumeSliderTrajTickLabel(ti));
-          } else {
-            interpLabels.push(volumeSliderTrajTickLabel(ti));
-          }
+          var anchorId = anchorIdx >= 0 ? pathState.manualSelectedVolIds[anchorIdx] : null;
+          interpLabels.push(tickLabel(ti, anchorId));
         }
         return interpLabels;
       }
       var ids;
       if (manualInterpolatedCatalogActive()
-          && volumePayload()
-          && Array.isArray(volumeDisplayIds())
           && volumeDisplayIds().length) {
         ids = volumeDisplayIds().slice();
       } else if (volumeDisplayIds().length === total) {
@@ -10759,14 +10240,7 @@
         );
       }
       if (ids.length) {
-        return ids.map(function(id, idx) {
-          if (trajectoryTickIsDetachedFromParticle(idx)) {
-            return volumeSliderTrajTickLabel(idx);
-          }
-          var tickLabel = volumeSliderTickLabelFromVolId(id);
-          if (tickLabel) return tickLabel;
-          return volumeSliderTrajTickLabel(idx);
-        });
+        return ids.map(function(id, idx) { return tickLabel(idx, id); });
       }
       if (total === 10 && !manualCatalogLoaded) {
         var placeholders = [];
@@ -10778,33 +10252,17 @@
     }
     // Direct / nearest: prefer particle-row labels while still snapped; freely
     // dragged points fall back to traj-vol labels.
-    if (!isManualTraversalMode() && !hasAnchorIndices()
-        && pathState.trajPlotRows && pathState.trajPlotRows.length === total
-        && pathState.trajectoryMode === "nearest") {
-      var nearestLabels = [];
-      for (var ni = 0; ni < total; ni++) {
-        if (trajectoryTickIsDetachedFromParticle(ni)) {
-          nearestLabels.push(volumeSliderTrajTickLabel(ni));
-          continue;
-        }
-        var rowId = manualVolumeSlotIdForPlotRow(pathState.trajPlotRows[ni]);
-        var rowLabel = rowId ? volumeSliderTickLabelFromVolId(rowId) : "";
-        nearestLabels.push(rowLabel || volumeSliderTrajTickLabel(ni));
-      }
-      return nearestLabels;
+    if (isScatterDirectOrNearestMode() && pathState.trajectoryMode === "nearest"
+        && pathState.trajPlotRows && pathState.trajPlotRows.length === total) {
+      return pathState.trajPlotRows.map(function(row, ni) {
+        return tickLabel(ni, manualVolumeSlotIdForPlotRow(row));
+      });
     }
     if (directEndpointPathConfigured() && pathState.directEndpointVolumeIds.length >= 2) {
       return directEndpointTickLabels(total);
     }
     if (pathState.anchorKmeansVolumeIds.length >= 2 && !isManualTraversalMode()) {
-      return pathState.anchorKmeansVolumeIds.map(function(id, idx) {
-        if (trajectoryTickIsDetachedFromParticle(idx)) {
-          return volumeSliderTrajTickLabel(idx);
-        }
-        var tickLabel = volumeSliderTickLabelFromVolId(id);
-        if (tickLabel) return tickLabel;
-        return volumeSliderTrajTickLabel(idx);
-      });
+      return pathState.anchorKmeansVolumeIds.map(function(id, idx) { return tickLabel(idx, id); });
     }
     var labels = [];
     for (var i = 0; i < total; i++) labels.push(volumeSliderTrajTickLabel(i));
@@ -10812,7 +10270,6 @@
   }
 
   var trajVolDisplay = new CryoTrajectoryVolumeDisplay({
-    asideHostEl: document.getElementById("traj-vol-panel-root"),
     asideShellEl: document.getElementById("traj-vol-aside-shell"),
     stableBackendChrome: true,
     displayRowEl: document.getElementById("vslice-display-row"),
@@ -10824,10 +10281,7 @@
     canvasEl: document.getElementById("vslice-canvas"),
     vtkContainerEl: document.getElementById("vslice-vtk-container"),
     controlsDockEl: document.getElementById("vslice-controls-dock"),
-    progressEl: document.getElementById("vslice-progress"),
     renderingOverlayEl: document.getElementById("vslice-rendering-overlay"),
-    statusEl: null,
-    viewMode3dEl: null,
     isoControlsEl: document.getElementById("vslice-iso-controls"),
     isoSliderEl: document.getElementById("vslice-iso-level"),
     sliceControlsRowEl: document.getElementById("vslice-slice-controls-row"),
@@ -10839,26 +10293,8 @@
     volumeSliderTicksEl: document.getElementById("traj-vol-volume-slider-ticks"),
     getVolumeNavLabels: volumeNavTickLabels,
     slotReadyAt: function(index) {
-      var backend = currentVolumeRenderBackend();
-      var readySession = trajSession;
-      var readyVolumes = readySession.volumes();
-      if (readyVolumes.slotCount() > index) {
-        return readyVolumes.tickReadyAt(index, backend);
-      }
-      if (backend === "chimerax") {
-        return trajectorySlotChimeraxReady(index);
-      }
-      // VTK / slice: require a hydrated volume_b64, not mere catalog availability
-      // (trajectorySlotVtkDecoded is true for all PC1 analyze MRCs).
-      return !!trajectorySlotHasVolumeB64(index);
+      return trajSession.volumes().tickReadyAt(index, currentVolumeRenderBackend());
     },
-    allowUnreadyVolumeNav: function() {
-      // Skip inactive (greyed-out) ticks in every mode — including after
-      // choose-waypoints → trace-direct. Activate missing points via
-      // Generate / Render, not by focusing them.
-      return false;
-    },
-    expandedHostEl: trajVolExpandedHost,
     btnPanUp: document.getElementById("btn-vslice-pan-up"),
     btnPanDown: document.getElementById("btn-vslice-pan-down"),
     btnPanLeft: document.getElementById("btn-vslice-pan-left"),
@@ -10907,14 +10343,6 @@
     var first = volumeDisplayIds()[0];
     return isAnalyzeCatalogVolumeId(first) ? String(first) : null;
   };
-  trajVolDisplay.onExpandedBelowChange = function(expanded) {
-    if (_trajVolPopoutSyncLock) return;
-    bottomVolExpanded = expanded;
-    syncTrajVolBottomRegion();
-    syncTrajVolDockButton();
-    if (expanded) showTrajVolPopoutModalDom();
-    else hideTrajVolPopoutModalDom();
-  };
   trajVolDisplay.setVtkBundleUrl(TRAJ_VTK_BUNDLE_URL);
   selectTrajVolumeBackend(defaultVolumeBackend());
   syncTrajectoryVolumeChrome();
@@ -10925,13 +10353,7 @@
     closeAttr: "data-traj-vol-popout-close",
     restoreFocusEl: btnTrajVolDockBelow,
     onClose: function() {
-      if (_trajVolPopoutSyncLock) return;
-      _trajVolPopoutSyncLock = true;
       bottomVolExpanded = false;
-      if (trajVolDisplay.expandedBelow) {
-        trajVolDisplay.setExpandedBelow(false);
-      }
-      _trajVolPopoutSyncLock = false;
       syncTrajVolBottomRegion();
       syncTrajVolDockButton();
     }
@@ -11061,10 +10483,7 @@
     }
     if (snapshot && snapshot.ids) {
       pathState.directEndpointVolumeIds = snapshot.ids.slice();
-      var setupPath = trajSession.path();
-      if (typeof setupPath.setEndpointVolumeIds === "function") {
-        setupPath.setEndpointVolumeIds(pathState.directEndpointVolumeIds);
-      }
+      trajSession.path().setEndpointVolumeIds(pathState.directEndpointVolumeIds);
     }
     var restoredEndpointVolumes = snapshot
       && applyDirectEndpointCatalogDisplay(snapshot);
@@ -11861,8 +11280,7 @@
         || (directTraceCatalogCacheRenderBridgeActive())) {
       var endpointTotal = Math.max(
         trajectoryVolumeExpectedCount(),
-        latentTrajectoryPointCount(),
-        currentVolumeCount() || 0
+        latentTrajectoryPointCount()
       );
       if (endpointTotal >= 2 && pathState.directEndpointVolumeIds.length >= 2) {
         if (index === 0) return String(pathState.directEndpointVolumeIds[0]);
@@ -11886,17 +11304,10 @@
     // Only trust index→volId maps that are aligned to the live path. Compact
     // catalog selection fallbacks (manualSelectedVolIds[i]) mis-label interior
     // slots as anchors after interpolation and under-count Generate.
-    if (volumeDisplayIds() && index < volumeDisplayIds().length && volumeDisplayIds()[index]) {
-      if (!interpPath || !pathN || volumeDisplayIds().length === pathN) {
-        return String(volumeDisplayIds()[index]);
-      }
-    }
-    if (volumePayload() && volumeDisplayIds()
-        && index < volumeDisplayIds().length && volumeDisplayIds()[index]) {
-      var payloadIds = volumeDisplayIds();
-      if (!interpPath || !pathN || payloadIds.length === pathN) {
-        return String(payloadIds[index]);
-      }
+    var shownIds = volumeDisplayIds();
+    if (index < shownIds.length && shownIds[index]
+        && (!interpPath || !pathN || shownIds.length === pathN)) {
+      return String(shownIds[index]);
     }
     if (interpPath) return null;
     var activeIds = activeAnalyzeVolumeIds();
@@ -12043,8 +11454,7 @@
    * a file of the decode.
    */
   function lineSlotIsFileOfDecode(index) {
-    if (!lastTrajectoryVolumeCacheId || hasAnchorIndices()) return false;
-    if (!isScatterDirectOrNearestMode()) return false;
+    if (!lastTrajectoryVolumeCacheId || !isScatterDirectOrNearestMode()) return false;
     var vs = trajSession.volumes();
 
     return !!(vs.isDecoded(index)
@@ -12054,12 +11464,8 @@
   function directTraceInteriorSlotIndex(index) {
     index = Math.floor(Number(index));
     if (!Number.isFinite(index) || index < 0) return false;
-    if (!isScatterDirectOrNearestMode()) {
-      return false;
-    }
-    if (hasAnchorIndices()) return false;
+    if (!isScatterDirectOrNearestMode()) return false;
     var total = latentTrajectoryPointCount();
-    if (total < 2) total = currentVolumeCount();
     if (total < 3) return false;
     return index > 0 && index < total - 1;
   }
@@ -12078,9 +11484,7 @@
     // time.)
     if (lineSlotIsFileOfDecode(index)) return false;
     if (directTraceInteriorSlotIndex(index)) return true;
-    return isScatterDirectOrNearestMode()
-      && !(hasAnchorIndices())
-      && trajectoryTickIsDetachedFromParticle(index);
+    return isScatterDirectOrNearestMode() && trajectoryTickIsDetachedFromParticle(index);
   }
 
   function trajectorySlotHasVolumeB64(index) {
@@ -12106,16 +11510,8 @@
   function trajectorySlotVolumeInvalidated(index) {
     index = Math.floor(Number(index));
     if (!Number.isFinite(index) || index < 0) return false;
-    var session = trajSession;
-    var vols = session.volumes();
-    if (vols.isStale(index)) {
-      return true;
-    }
-    if (vols.slotCount() > index
-        && vols.matchAt(index).matched === false) {
-      return true;
-    }
-    return false;
+
+    return volumeState().isStale(index);
   }
 
   function trajectorySlotVtkDecoded(index) {
@@ -12125,7 +11521,6 @@
     // new latent coordinate — prior catalog VTK, cache markers, or heap frames
     // no longer apply.
     if (trajectorySlotVolumeInvalidated(index)) return false;
-    var session = trajSession;
     // Direct-trace interiors, and freely dragged endpoints (detached from their
     // catalog particle), need path-local ChimeraX media. Catalog VTK leftovers
     // at the old particle must not zero Decode/Render debt after an endpoint move.
@@ -12137,20 +11532,9 @@
     // Generate with omit_volume_transfer marks slots via the MRC cache token.
     if (trajectorySlotCacheDecoded(index)) return true;
     // Catalog VTK only via path-aligned display/payload ids (see
-    // trajectorySlotCatalogVolumeId). Never via compact selection index.
-    if (trajectorySlotCatalogVtkAvailable(index)) return true;
-    // VolumeState isDecoded includes bare {decoded:true} catalog bookkeeping
-    // markers. After densify→Other those markers can land on custom:* interiors
-    // without blob/cache/catalog VTK and must not zero Decode debt.
-    if (session.volumes().isDecoded(index)) {
-      if (session.volumes().isVtkHydrated(index)) {
-        return true;
-      }
-      var cacheId = String(session.volumes().cacheId() || "");
-      if (cacheId && trajectorySlotCacheDecoded(index)) return true;
-      return false;
-    }
-    return false;
+    // trajectorySlotCatalogVolumeId). Never via compact selection index. A bare
+    // {decoded: true} bookkeeping marker on a slot counts for none of these.
+    return trajectorySlotCatalogVtkAvailable(index);
   }
 
   function trajectorySlotChimeraxReady(index) {
@@ -12184,17 +11568,8 @@
     if (!compactDebt) return true;
     var wantId = String(pathState.manualSelectedVolIds[index]);
     var dispIds = volumeDisplayIds();
-    if (dispIds && index < dispIds.length && dispIds[index]
-        && String(dispIds[index]) !== wantId) {
-      return false;
-    }
-    var session = trajSession;
-    var vols = session.volumes();
-    if (vols.slotCount() > index) {
-      var sessId = (vols.ids() || [])[index];
-      if (sessId && String(sessId) !== wantId) return false;
-    }
-    return true;
+
+    return !(index < dispIds.length && dispIds[index] && String(dispIds[index]) !== wantId);
   }
 
   function allTrajectorySlotsVtkDecoded() {
@@ -12219,8 +11594,8 @@
   }
 
   function hasNonStaleDecodedTrajectoryVolumes() {
-    if (!isScatterDirectOrNearestMode() || hasAnchorIndices()) return false;
-    var total = currentVolumeCount();
+    if (!isScatterDirectOrNearestMode()) return false;
+    var total = latentTrajectoryPointCount();
     for (var i = 0; i < total; i++) {
       if (trajectoryVolumeReadyAt(i)) return true;
     }
@@ -12230,7 +11605,7 @@
   function clearTrajectoryVolumePayloadSlot(index) {
     index = Math.floor(Number(index));
     if (!Number.isFinite(index) || index < 0) return;
-    var curImgs = volumeImages() || [];
+    var curImgs = volumeImages();
     if (curImgs[index]) {
       stashChimeraxImageToHeap(index, curImgs[index]);
     }
@@ -12292,13 +11667,13 @@
       if (pathState.editableTrajXY && pathState.editableTrajXY.length) {
         return pathState.editableTrajXY.length - 1;
       }
-      return Math.max(0, currentVolumeCount() - 1);
+      return Math.max(0, latentTrajectoryPointCount() - 1);
     }
     return -1;
   }
 
   function invalidateDraggedTrajectoryVolumeTick() {
-    if (!isScatterDirectOrNearestMode() || hasAnchorIndices()) return false;
+    if (!isScatterDirectOrNearestMode()) return false;
     var idx = draggedTrajectoryVolumeIndex();
     if (idx < 0) return false;
     if (draggedPointInvalidated) return true;
@@ -12427,10 +11802,7 @@
   }
 
   function deferredCatalogAnchorSelectionCount() {
-    if (isManualTraversalMode() || directTraceTraversalMode()) {
-      return manualAnchorPlotRowsFromSelection().length;
-    }
-    return hasAnchorIndices() ? pathState.anchorIndicesActive.length : 0;
+    return manualAnchorPlotRowsFromSelection().length;
   }
 
   function clearManualVolumeViewerIfSelectionEmpty() {
@@ -13400,25 +12772,13 @@
 
   function manualTrajectoryVolumeArrays() {
     // VolumeState is the authority for rendered ChimeraX frames.
-    var session = trajSession;
-    if (session.volumes().slotCount() >= 2
-        && (session.volumes().renderedCount() > 0 || session.volumes().decodedCount() > 0)) {
-      var snap = session.volumes().snapshot();
-      return {
-        vols: (snap.volumes || []).slice(),
-        imgs: (snap.images || []).slice(),
-        ids: (snap.ids || []).slice()
-      };
+    var vs = volumeState();
+    var vols = vs.volumes();
+    var imgs = vs.images();
+    var ids = vs.ids();
+    if (vs.slotCount() >= 2 && (vs.renderedCount() > 0 || vs.decodedCount() > 0)) {
+      return { vols: vols, imgs: imgs, ids: ids };
     }
-    var src = volumePayload();
-    var vols = (src && (src.volumes || src.slots))
-      || volumeSlots() || [];
-    var imgs = (src && src.images) || [];
-    var ids = (src && src.ids)
-      || volumeDisplayIds() || [];
-    vols = vols.slice();
-    imgs = imgs.slice();
-    ids = ids.slice();
     // Merge live viewer frames when the payload has empty image slots.
     if (Array.isArray(trajVolDisplay.chimeraxImages)
         && trajVolDisplay.chimeraxImages.length) {
@@ -13664,6 +13024,11 @@
   function captureTrajectorySlotMediaById() {
     var volsById = {};
     var imgsById = {};
+    var vs = volumeState();
+    var ids = vs.ids();
+    var vols = vs.volumes();
+    var imgs = vs.images();
+    var rows = pathState.trajPlotRows || [];
     function add(id, vol, img) {
       if (id == null || id === "") return;
       var key = String(id);
@@ -13672,28 +13037,14 @@
       }
       if (img && !imgsById[key]) imgsById[key] = img;
     }
-    function addAtIndex(i, idHint) {
-      var id = idHint || null;
-      if (!id && volumeDisplayIds() && i < volumeDisplayIds().length) {
-        id = volumeDisplayIds()[i];
-      }
-      if (!id && pathState.trajPlotRows && i < pathState.trajPlotRows.length) {
-        id = manualVolumeSlotIdForPlotRow(pathState.trajPlotRows[i]);
-      }
-      var vol = null;
-      var img = null;
-      if (volumeSlots() && i < volumeSlots().length) vol = volumeSlots()[i];
-      if (volumePayload() && volumeSlots()
-          && i < volumeSlots().length) {
-        vol = volumeSlots()[i] || vol;
-      }
+    function addAtIndex(i) {
+      var id = i < ids.length ? ids[i] : null;
+      if (!id && i < rows.length) id = manualVolumeSlotIdForPlotRow(rows[i]);
+      var vol = i < vols.length ? vols[i] : null;
+      var img = (i < imgs.length && imgs[i]) || null;
       if (Array.isArray(trajVolDisplay.volumes)
           && i < trajVolDisplay.volumes.length) {
         vol = trajVolDisplay.volumes[i] || vol;
-      }
-      if (volumePayload() && volumeImages()
-          && i < volumeImages().length) {
-        img = volumeImages()[i] || img;
       }
       if (Array.isArray(trajVolDisplay.chimeraxImages)
           && i < trajVolDisplay.chimeraxImages.length) {
@@ -13701,28 +13052,19 @@
       }
       add(id, vol, img);
     }
-    var session = trajSession;
-    if (session.volumes().slotCount() >= 2) {
-      var snap = session.volumes().snapshot();
-      var sIds = snap.ids || [];
-      var sVols = snap.volumes || [];
-      var sImgs = snap.images || [];
-      for (var si = 0; si < Math.max(sIds.length, sVols.length, sImgs.length); si++) {
-        add(sIds[si], sVols[si], sImgs[si]);
-        if (pathState.trajPlotRows && si < pathState.trajPlotRows.length) {
-          add(manualVolumeSlotIdForPlotRow(pathState.trajPlotRows[si]), sVols[si], sImgs[si]);
-        }
+    if (vs.slotCount() >= 2) {
+      for (var si = 0; si < Math.max(ids.length, vols.length, imgs.length); si++) {
+        add(ids[si], vols[si], imgs[si]);
+        if (si < rows.length) add(manualVolumeSlotIdForPlotRow(rows[si]), vols[si], imgs[si]);
       }
     }
     var n = Math.max(
-      (pathState.trajPlotRows && pathState.trajPlotRows.length) || 0,
-      (volumeDisplayIds() && volumeDisplayIds().length) || 0,
+      rows.length,
+      ids.length,
       (trajVolDisplay.chimeraxImages && trajVolDisplay.chimeraxImages.length) || 0
     );
-    var payloadIds = volumeDisplayIds() || [];
-    for (var i = 0; i < n; i++) {
-      addAtIndex(i, i < payloadIds.length ? payloadIds[i] : null);
-    }
+    for (var i = 0; i < n; i++) addAtIndex(i);
+
     return { volsById: volsById, imgsById: imgsById };
   }
 
@@ -14436,7 +13778,7 @@
     // volume). A failed decode of the path goes with it, as at Reset.
     var tookDecodeBack = false;
     if (!(pathState.manualActiveCustomPlotRows && pathState.manualActiveCustomPlotRows.length)) {
-      forgetDecodeFailure();
+      decodeFailure.forget();
       parkDecodeOfReplacedSet();
       forgetDecodedVolumesOfReplacedPath();
       tookDecodeBack = takeBackParkedSetDecode();
@@ -14490,20 +13832,12 @@
     syncBusyActionLocks();
   }
 
-  function manualParticleSetPickerChromeActive() {
-    return (isManualTraversalMode())
-      || (directTraceTraversalMode())
-      || (pathState.manualCustomPlotRows && pathState.manualCustomPlotRows.length > 0)
-      || (pathState.manualSelectedVolIds && pathState.manualSelectedVolIds.length > 0);
-  }
-
   /**
    * Rebuild particle-set buttons after async / path mutations (snap-to-nearest
    * densify, Other splice, random append). Callers may update
    * manualCustomPlotRowsDisplayOrder after an eager buildManualPickerRows().
    */
   function scheduleManualParticleSetPickerRefresh() {
-    if (!manualParticleSetPickerChromeActive()) return;
     requestAnimationFrame(function() {
       buildManualPickerRows();
     });
@@ -14535,28 +13869,8 @@
     if (!holdsWaypointPath(pathState.manualSelectedVolIds, pathState.anchorIndicesActive)) {
       return null;
     }
-    var displaySrc = volumePayload();
-    var displayPayload = snapshotVolumeDisplayPayload(displaySrc);
-    if (Array.isArray(trajVolDisplay.chimeraxImages)
-        && countNonemptyChimeraxSlots(trajVolDisplay.chimeraxImages) > 0) {
-      displayPayload = displayPayload || {
-        volumes: [],
-        images: [],
-        ids: [],
-        expectedVolumeCount: null
-      };
-      if (countNonemptyChimeraxSlots(displayPayload.images || [])
-          < countNonemptyChimeraxSlots(trajVolDisplay.chimeraxImages)) {
-        displayPayload.images = trajVolDisplay.chimeraxImages.slice();
-      }
-      if (trajVolDisplay.expectedVolumeCount != null) {
-        displayPayload.expectedVolumeCount = trajVolDisplay.expectedVolumeCount;
-      }
-      if ((!displayPayload.volumes || !displayPayload.volumes.length)
-          && Array.isArray(trajVolDisplay.volumes)) {
-        displayPayload.volumes = trajVolDisplay.volumes.slice();
-      }
-    }
+
+    // What restoreManualWaypointSession reads, and no more.
     return {
       volIds: pathState.manualSelectedVolIds.slice(),
       trajectoryVolumeIds: pathState.manualTrajectoryVolumeIds.slice(),
@@ -14567,9 +13881,6 @@
       customPlotRowsDisplayOrder: manualCustomPlotRowsDisplayOrder.slice(),
       originalOrder: manualOriginalWaypointOrder(),
       anchorIndices: pathState.anchorIndicesActive ? pathState.anchorIndicesActive.slice() : null,
-      anchorTrajXY: pathState.anchorTrajXY
-        ? pathState.anchorTrajXY.map(function(p) { return p.slice(); })
-        : null,
       trajPlotRows: pathState.trajPlotRows ? pathState.trajPlotRows.slice() : null,
       // The volume of each point, and of each waypoint (its places are not kept).
       pointIds: trajSession.path().pointIds(),
@@ -14579,16 +13890,12 @@
       kmeansVolIds: pathState.anchorKmeansVolumeIds.slice(),
       graphActive: !!pathState.graphTraversalActive,
       snapNPoints: readManualSnapNPoints(),
-      displayPayload: displayPayload,
-      volumeStateSnapshot: volumeSnapshot(),
-      volumeDisplayIds: volumeDisplayIds().slice(),
-      volumeSlots: volumeSlots() ? volumeSlots().slice() : null,
+      volumeStateSnapshot: volumeState().snapshot(),
       volumesDisplayReady: !!volumesDisplayReady(),
       volumeCacheId: lastTrajectoryVolumeCacheId || "",
       volumeCacheSlotIndices: decodeCacheSlotList(),
-      lastZPathTxt: typeof lastZPathTxt !== "undefined" ? lastZPathTxt : null,
-      focusIndex: currentVolumeFocusIndex(),
-      backend: currentVolumeRenderBackend()
+      lastZPathTxt: lastZPathTxt,
+      focusIndex: currentVolumeFocusIndex()
     };
   }
 
@@ -14607,29 +13914,15 @@
 
     pathState.manualSelectedVolIds = session.volIds.slice();
     if (session.volIds.length >= 2) lastManualSelectedVolIds = session.volIds.slice();
-    pathState.manualTrajectoryVolumeIds = Array.isArray(session.trajectoryVolumeIds)
-      ? session.trajectoryVolumeIds.slice()
-      : [];
-    pathState.manualCustomPlotRows = Array.isArray(session.customPlotRows)
-      ? session.customPlotRows.slice()
-      : [];
-    pathState.manualActiveCustomPlotRows = Array.isArray(session.activeCustomPlotRows)
-      ? session.activeCustomPlotRows.slice()
-      : [];
-    manualCustomPlotRowsDisplayOrder = Array.isArray(session.customPlotRowsDisplayOrder)
-      ? session.customPlotRowsDisplayOrder.slice()
-      : [];
-    manualOriginalOrder = Array.isArray(session.originalOrder)
-      ? session.originalOrder.slice()
-      : [];
-    pathState.anchorKmeansVolumeIds = Array.isArray(session.kmeansVolIds)
-      ? session.kmeansVolIds.slice()
-      : [];
+    pathState.manualTrajectoryVolumeIds = session.trajectoryVolumeIds.slice();
+    pathState.manualCustomPlotRows = session.customPlotRows.slice();
+    pathState.manualActiveCustomPlotRows = session.activeCustomPlotRows.slice();
+    manualCustomPlotRowsDisplayOrder = session.customPlotRowsDisplayOrder.slice();
+    manualOriginalOrder = session.originalOrder.slice();
+    pathState.anchorKmeansVolumeIds = session.kmeansVolIds.slice();
 
     if (session.snapNPoints != null) {
       manualSnapNPointsEl.value = String(session.snapNPoints);
-    }
-    if (session.snapNPoints != null) {
       manualGraphNPointsEl.value = String(session.snapNPoints);
     }
     syncPointsSelectorRange();
@@ -14658,49 +13951,21 @@
     syncAnchorIndicesUI();
     syncAnchorPathOrderUI();
 
-    var payload = session.displayPayload;
-    if (session.volumeStateSnapshot) {
-      commitVolumePayload({
-        volumes: session.volumeStateSnapshot.volumes || [],
-        images: session.volumeStateSnapshot.images || [],
-        ids: session.volumeStateSnapshot.ids || [],
-        expectedVolumeCount: Math.max(
-          (session.volumeStateSnapshot.ids || []).length,
-          (session.volumeStateSnapshot.volumes || []).length,
-          (session.volumeStateSnapshot.images || []).length
-        )
-      }, {
-        ready: !!session.volumesDisplayReady,
-        generated: !!session.volumeCacheId,
-        cacheId: session.volumeCacheId || "",
-        subsetSlotIndices: session.volumeCacheSlotIndices || null
-      });
-    } else if (payload) {
-      var vols = Array.isArray(payload.volumes) ? payload.volumes.slice() : [];
-      var imgs = Array.isArray(payload.images) ? payload.images.slice() : [];
-      var ids = Array.isArray(payload.ids) && payload.ids.length
-        ? payload.ids.slice()
-        : (session.volumeDisplayIds || []).slice();
-      var expected = payload.expectedVolumeCount != null
-        ? payload.expectedVolumeCount
-        : Math.max(vols.length, imgs.length, ids.length);
-      commitVolumePayload({
-        volumes: vols,
-        images: imgs,
-        ids: ids,
-        expectedVolumeCount: expected
-      }, {
-        ready: !!session.volumesDisplayReady,
-        generated: !!session.volumeCacheId,
-        cacheId: session.volumeCacheId || "",
-        subsetSlotIndices: session.volumeCacheSlotIndices || null
-      });
-    }
+    var held = session.volumeStateSnapshot;
+    commitVolumePayload({
+      volumes: held.volumes,
+      images: held.images,
+      ids: held.ids,
+      expectedVolumeCount: Math.max(held.ids.length, held.volumes.length, held.images.length)
+    }, {
+      ready: !!session.volumesDisplayReady,
+      generated: !!session.volumeCacheId,
+      cacheId: session.volumeCacheId || "",
+      subsetSlotIndices: session.volumeCacheSlotIndices || null
+    });
 
     lastTrajectoryVolumeCacheId = session.volumeCacheId ? String(session.volumeCacheId) : "";
-    if (typeof lastZPathTxt !== "undefined" && session.lastZPathTxt != null) {
-      lastZPathTxt = session.lastZPathTxt;
-    }
+    if (session.lastZPathTxt != null) lastZPathTxt = session.lastZPathTxt;
 
     manualBootstrapDone = true;
     manualBootstrapPending = false;
@@ -14937,10 +14202,7 @@
     }
     if (directEndpointSnapshot && directEndpointSnapshot.ids) {
       pathState.directEndpointVolumeIds = directEndpointSnapshot.ids.slice();
-      var handoffPath = trajSession.path();
-      if (typeof handoffPath.setEndpointVolumeIds === "function") {
-        handoffPath.setEndpointVolumeIds(pathState.directEndpointVolumeIds);
-      }
+      trajSession.path().setEndpointVolumeIds(pathState.directEndpointVolumeIds);
     }
     var restoredEndpointVolumes = directEndpointSnapshot
       && applyDirectEndpointCatalogDisplay(directEndpointSnapshot);
@@ -15184,7 +14446,7 @@
     var path = trajSession.path();
     path.lay({
       waypoints: pathState.anchorIndicesActive,
-      line: !hasAnchorIndices() && !isManualTraversalMode(),
+      line: isScatterDirectOrNearestMode(),
       rows: rows,
       xy: path.points().length === rows.length ? path.getPathXY() : null
     });
@@ -15335,69 +14597,22 @@
     return (nAnchors - 1) * (nInterp + 1) + 1;
   }
 
-  function resolvedTrajectoryVolumeCount() {
-    var session = trajSession;
-    if (isManualTraversalMode()) {
-      var sessionN = (manualInterpolationArmed()
-          || manualTrajectoryHasInteriorSamples())
-        ? session.sampleCount()
-        : session.waypointCount();
-      if (Number.isFinite(sessionN) && sessionN >= 2) return sessionN;
-    }
-    if (isManualTraversalMode() && hasAnchorIndices() && !manualInterpolationArmed()) {
-      return pathState.anchorIndicesActive.length;
-    }
-    // Prefer live path geometry so deselection cannot leave a larger stale count.
-    if (isScatterDirectOrNearestMode()
-        && !(hasAnchorIndices())
-        && pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
-      return pathState.editableTrajXY.length;
-    }
-    if (pathState.trajPlotRows && pathState.trajPlotRows.length >= 2) {
-      return pathState.trajPlotRows.length;
-    }
-    if (pathState.anchorTrajXY && pathState.anchorTrajXY.length >= 2) {
-      return pathState.anchorTrajXY.length;
-    }
-    if (pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
-      return pathState.editableTrajXY.length;
-    }
-    var nDecoded = decodedPathVolumeCount();
-    if (nDecoded >= 2) return nDecoded;
-    if (volumePayload()) {
-      var fromPayload = Math.floor(Number(volumeExpectedCount()));
-      if (Number.isFinite(fromPayload) && fromPayload >= 2) return fromPayload;
-    }
-    var fromDisplay = Math.floor(Number(trajVolDisplay.expectedVolumeCount));
-    if (Number.isFinite(fromDisplay) && fromDisplay >= 2) return fromDisplay;
-    if (hasAnchorIndices()) {
-      if (currentAnchorTraversalMode() === "direct") {
-        var nAnchors = isManualTraversalMode()
-          ? pathState.manualSelectedVolIds.length
-          : pathState.anchorIndicesActive.length;
-        var nInterp = isManualTraversalMode()
-          ? readManualSnapNPoints()
-          : currentNPoints();
-        return expectedManualSnapPointCount(nAnchors, nInterp);
-      }
-      return pathState.anchorIndicesActive.length;
-    }
-    return currentNPoints();
-  }
-
+  /**
+   * The number of points of the path, which is the number of its volume slots: on the
+   * waypoint tab the session's (its samples once points are added between the
+   * waypoints), else the path's places, else the volumes the page holds, else the
+   * Points menu's count.
+   */
   function latentTrajectoryPointCount() {
-    var session = trajSession;
     if (isManualTraversalMode()) {
-      var sessionN = (manualInterpolationArmed()
-          || manualTrajectoryHasInteriorSamples())
-        ? session.sampleCount()
-        : session.waypointCount();
+      var sessionN = (manualInterpolationArmed() || manualTrajectoryHasInteriorSamples())
+        ? trajSession.sampleCount()
+        : trajSession.waypointCount();
       if (Number.isFinite(sessionN) && sessionN >= 2) return sessionN;
     }
     // Direct-trace: editable polyline tracks the Trajectory-controls nPoints
     // immediately (before coords refresh), so the volume slider can resize now.
     if (isScatterDirectOrNearestMode()
-        && !(hasAnchorIndices())
         && pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
       return pathState.editableTrajXY.length;
     }
@@ -15411,7 +14626,21 @@
     if (pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
       return pathState.editableTrajXY.length;
     }
-    return resolvedTrajectoryVolumeCount();
+    var nDecoded = decodedPathVolumeCount();
+    if (nDecoded >= 2) return nDecoded;
+    var fromPayload = volumeState().slotCount();
+    if (fromPayload >= 2) return fromPayload;
+    var fromDisplay = Math.floor(Number(trajVolDisplay.expectedVolumeCount));
+    if (Number.isFinite(fromDisplay) && fromDisplay >= 2) return fromDisplay;
+    // A path of waypoints reaches here only on the direct tab: on the waypoint tab the
+    // session counts two waypoints or more.
+    if (hasAnchorIndices()) {
+      if (currentAnchorTraversalMode() === "direct") {
+        return expectedManualSnapPointCount(pathState.anchorIndicesActive.length, currentNPoints());
+      }
+      return pathState.anchorIndicesActive.length;
+    }
+    return currentNPoints();
   }
 
   function buildLinearInterpolatedPathXY(anchorXY, interpolationPoints) {
@@ -16567,8 +15796,6 @@
           return;
         }
         if (!res.ok || !res.j) {
-          trajectoryVolumeDisplayReorderPending = false;
-          anchorPathOrderVolumeSnapshot = null;
           cancelAnchorPathOrderRequest();
           setTrajFailure((res.j && res.j.error) || "Could not compute exact path order.");
           return;
@@ -16598,8 +15825,6 @@
           return;
         }
         console.error(err);
-        trajectoryVolumeDisplayReorderPending = false;
-        anchorPathOrderVolumeSnapshot = null;
         cancelAnchorPathOrderRequest();
         setTrajStatus("Exact path order request failed.", false);
       })
@@ -16666,7 +15891,6 @@
   function syncManualAnchorsPreview(opts) {
     opts = opts || {};
     var directTrace = directTraceTraversalMode();
-    if (!isManualTraversalMode() && !directTrace) return;
     if (directTrace
         && pathState.editableTrajXY && pathState.trajPlotRows
         && pathState.editableTrajXY.length === pathState.trajPlotRows.length) {
@@ -16703,13 +15927,8 @@
     } else {
       rebuilt = session.rebuildFromSelection(rebuildOpts);
     }
-    var path = !rebuilt ? trajSession.path() : null;
-    if (!rebuilt && path && typeof path.rebuildFromSelection === "function") {
-      var pathRebuildOpts = { force: true };
-      if (opts.preferActiveOrder === false) pathRebuildOpts.preferActiveOrder = false;
-      rebuilt = path.rebuildFromSelection(pathRebuildOpts);
-    }
-    var rows = (rebuilt && rebuilt.rows) ? rebuilt.rows : [];
+    // (The session's dispatch always answers with an object.)
+    var rows = rebuilt.rows || [];
     if (rows.length < 2) {
       if (isManualTraversalMode()
           && manualSnappedDecodePathActive()) {
@@ -16950,8 +16169,6 @@
           return;
         }
         if (!res.ok) {
-          trajectoryVolumeDisplayReorderPending = false;
-          anchorPathOrderVolumeSnapshot = null;
           pendingDecodedVolumeRemap = null;
           cancelAnchorPathOrderRequest();
           var failure = res.j.error || "Could not build manual trajectory.";
@@ -16985,9 +16202,7 @@
           syncTraversalAltButtons();
         }
         syncManualVolumeScatterHighlight();
-        if (manualInterpolatedCatalogActive()) {
-          setManualInterpolatedTrajectoryStatus();
-        } else if (!trajectoryChimeraxJobInFlight()) {
+        if (!manualInterpolatedCatalogActive() && !trajectoryChimeraxJobInFlight()) {
           setTrajStatus("Manual selection ready.", false);
         }
       })
@@ -16997,8 +16212,6 @@
           return;
         }
         console.error("[cryodrgn] trajectory path request failed", err);
-        trajectoryVolumeDisplayReorderPending = false;
-        anchorPathOrderVolumeSnapshot = null;
         pendingDecodedVolumeRemap = null;
         cancelAnchorPathOrderRequest();
         var failure = "Manual trajectory request failed.";
@@ -17050,20 +16263,6 @@
     buildManualMarkersByPlotRow();
   }
 
-  // The failure a load of the markers for the plot's axes left on the error line, as the
-  // text node the line shows: the next load that succeeds takes it away, unless a later
-  // message (each writes a node of its own) is there by then.
-  var markersFailureText = null;
-
-  function forgetMarkersFailure() {
-    var el = document.getElementById("traj-error-status");
-    if (markersFailureText && el && el.firstChild === markersFailureText) {
-      el.textContent = "";
-      el.hidden = true;
-    }
-    markersFailureText = null;
-  }
-
   // The refreshes of the markers asked for so far, and the last of them whose markers
   // were taken (0 before any): see refreshAnalyzeMarkersForCurrentAxes.
   var analyzeMarkersRefreshCount = 0;
@@ -17095,7 +16294,7 @@
         applyAnalyzeMarkersPayload(
           Array.isArray(j.markers) ? j.markers : [], axesQuery
         );
-        forgetMarkersFailure();
+        markersFailure.forget();
         return true;
       })
       .catch(function(err) {
@@ -17113,8 +16312,7 @@
         var why = err && err.serverError;
         setTrajFailure("Could not load analyze volume positions for these axes"
           + (why ? ": " + why : "."));
-        var errorLine = document.getElementById("traj-error-status");
-        markersFailureText = errorLine && !errorLine.hidden ? errorLine.firstChild : null;
+        markersFailure.take();
         return false;
       });
   }
@@ -17158,24 +16356,9 @@
     note.hidden = false;
   }
 
-  // The failure a load of the catalog left on the error line, as the text node the line
-  // shows: the next load that succeeds takes it away, unless a later message (each
-  // writes a node of its own) is there by then.
-  var catalogFailureText = null;
-
-  function forgetCatalogFailure() {
-    var el = document.getElementById("traj-error-status");
-    if (catalogFailureText && el && el.firstChild === catalogFailureText) {
-      el.textContent = "";
-      el.hidden = true;
-    }
-    catalogFailureText = null;
-  }
-
   function nameCatalogFailure(failure) {
     setTrajFailure(failure);
-    var el = document.getElementById("traj-error-status");
-    catalogFailureText = el && !el.hidden ? el.firstChild : null;
+    catalogFailure.take();
   }
 
   /**
@@ -17228,7 +16411,7 @@
         );
         manualCatalogLoaded = true;
         manualCatalogLoading = false;
-        forgetCatalogFailure();
+        catalogFailure.forget();
         setAnalyzeVolumeLoadStatus(false);
         maybeMarkTrajDecodeRenderChromeReady();
         if (directModeSetupPending) {
@@ -17394,14 +16577,8 @@
   }
 
   function armManualInterpolation(mode) {
-    var path = trajSession.path();
-    if (path.kind === "waypoint" && typeof path.armInterpolation === "function") {
-      path.armInterpolation(mode);
-    } else {
-      pathState.manualVolumeSnapActive = mode === "volume";
-      pathState.graphTraversalActive = mode !== "volume";
-      if (pathState.line) trajSession.path().clearPoints();
-    }
+    // (Its callers are on the waypoint tab, whose path arms it.)
+    trajSession.path().armInterpolation(mode);
     syncTraversalAltButtons();
     syncTraversalSettingsText();
     updateGenerateVolumesButtonLabel();
@@ -17559,7 +16736,7 @@
     anchorPathOrderActive = "preserve";
     pendingAnchorPathOrder = null;
     clearExactOrderNotice();
-    forgetRetypedListNotice();
+    retypedListNotice.forget();
     syncAnchorPathOrderUI();
     // Selection / deselection always returns to Original visit order and must
     // immediately apply native PC1 / PC2 / kmeans index order, turned on a
@@ -17943,10 +17120,6 @@
     trajPointsRowEl.style.display = line ? "flex" : "none";
   }
 
-  function currentVolumeCount() {
-    return resolvedTrajectoryVolumeCount();
-  }
-
   function volumeNavDisplayCount() {
     if (isManualTraversalMode()) {
       if (manualDirectSnapActive() && pathState.anchorTrajXY
@@ -17961,10 +17134,10 @@
       }
     }
     if (directEndpointPathConfigured() && !hasGeneratedTrajectoryVolumes()) {
-      return currentVolumeCount();
+      return latentTrajectoryPointCount();
     }
     if (pathState.anchorKmeansVolumeIds.length >= 2) return pathState.anchorKmeansVolumeIds.length;
-    return currentVolumeCount();
+    return latentTrajectoryPointCount();
   }
 
   /**
@@ -17981,7 +17154,7 @@
     var nDecoded = decodedPathVolumeCount();
     if (nDecoded > 0) return nDecoded;
 
-    return latentTrajectoryPointCount() || currentVolumeCount();
+    return latentTrajectoryPointCount();
   }
 
   function updateSaveVolumesButtonLabel() {
@@ -18177,7 +17350,6 @@
       trajVolColumn.innerHTML = "";
       if (!trajectoryChimeraxJobInFlight()) {
         trajVolDisplay.loadPayload({ volumes: [], images: [] });
-        if (trajVolDisplay.expandedBelow) trajVolDisplay.setExpandedBelow(false);
       }
       closeTrajVolPopoutModal();
       syncTrajVolBackendChrome();
@@ -18213,22 +17385,17 @@
     var expected = (isManualTraversalMode() && manualInterpolatedPathExpansionArmed())
       ? expectedManualInterpolatedPointCount()
       : 0;
-    if (manualInterpolatedPathExpansionArmed()) {
-      pathXY = activeManualTrajectoryXY();
-    } else if (isManualTraversalMode() && manualTrajectoryHasInteriorSamples()) {
+    if (manualInterpolatedPathExpansionArmed()
+        || (isManualTraversalMode() && manualTrajectoryHasInteriorSamples())) {
       pathXY = activeManualTrajectoryXY();
     }
-    if ((!pathXY || pathXY.length < 2)) {
+    if (!pathXY || pathXY.length < 2) {
       var pathClassXY = activeTrajectoryPathXY();
       if (pathClassXY && (!expected || pathClassXY.length >= expected)) pathXY = pathClassXY;
     }
-    if ((!pathXY || pathXY.length < 2) && pathState.anchorTrajXY
-        && pathState.anchorTrajXY.length >= 2) {
-      if (!expected || pathState.anchorTrajXY.length >= expected) pathXY = pathState.anchorTrajXY;
-    }
     if (pathXY && pathXY.length >= 2
         && (pathState.anchorIndicesActive || isManualTraversalMode())) {
-      drawAnchorPolyline(pathXY);
+      drawPathLineTrace(pathXY, 2.5);
       return;
     }
     if (isManualTraversalMode()) {
@@ -18236,18 +17403,12 @@
       return;
     }
     var editablePathXY = activeTrajectoryPathXY();
-    if (!hasAnchorIndices() && editablePathXY && editablePathXY.length >= 2) {
-      drawEditableTrajectory(editablePathXY);
-      return;
-    }
-    if (!hasAnchorIndices() && pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
-      drawEditableTrajectory(pathState.editableTrajXY);
+    if (!hasAnchorIndices() && editablePathXY) {
+      drawPathLineTrace(editablePathXY, 2.2);
       return;
     }
     if (!pathState.startXY || !pathState.endXY) return;
-    drawLineAndEndpoints(
-      pathState.startXY[0], pathState.startXY[1], pathState.endXY[0], pathState.endXY[1]
-    );
+    drawPathLineTrace([pathState.startXY, pathState.endXY], 2.5);
   }
 
   function clearTrajectoryZPanel() {
@@ -18323,10 +17484,8 @@
       || pathState.graphTraversalActive
     );
     var expected = expectedManualSnapPointCount(anchorIds.length, nInterp);
-    var pathXY = pathState.anchorTrajXY && pathState.anchorTrajXY.length >= 2
-      ? pathState.anchorTrajXY
-      : activeTrajectoryPathXY();
-    var pathLen = pathXY && pathXY.length ? pathXY.length : latentTrajectoryPointCount();
+    var pathXY = activeTrajectoryPathXY();
+    var pathLen = pathXY ? pathXY.length : latentTrajectoryPointCount();
     // After Other deselection the path collapses to catalog anchors — never keep
     // a densified latent-z listing once interiors / interp are gone.
     if (!densifyLive || !expected || pathLen < expected || pathLen <= anchorIds.length) {
@@ -18455,15 +17614,8 @@
     if (densified) return densified;
     var ids = manualVolumeDisplayIdsForCurrentPath();
     if (!ids || ids.length < 2) return null;
-    var pathXY = null;
-    pathXY = activeTrajectoryPathXY();
-    if ((!pathXY || pathXY.length !== ids.length) && pathState.anchorTrajXY
-        && pathState.anchorTrajXY.length === ids.length) {
-      pathXY = pathState.anchorTrajXY;
-    }
-    var pathLen = pathXY && pathXY.length ? pathXY.length
-      : (pathState.anchorTrajXY && pathState.anchorTrajXY.length ? pathState.anchorTrajXY.length
-        : latentTrajectoryPointCount());
+    var pathXY = activeTrajectoryPathXY();
+    var pathLen = pathXY ? pathXY.length : latentTrajectoryPointCount();
     var zTraj = [];
     var trajXy = [];
     var labels = [];
@@ -18572,16 +17724,7 @@
       : ((pathState.anchorIndicesActive && pathState.anchorIndicesActive.length >= 2)
         ? pathState.anchorIndicesActive
         : null);
-    var pathXY = null;
-    pathXY = activeTrajectoryPathXY();
-    if ((!pathXY || pathXY.length < 2) && pathState.anchorTrajXY
-        && pathState.anchorTrajXY.length >= 2) {
-      pathXY = pathState.anchorTrajXY;
-    }
-    if ((!pathXY || pathXY.length < 2) && pathState.editableTrajXY
-        && pathState.editableTrajXY.length >= 2) {
-      pathXY = pathState.editableTrajXY;
-    }
+    var pathXY = activeTrajectoryPathXY();
     return {
       rows: rows,
       xy: pathXY,
@@ -18676,16 +17819,6 @@
     setGeneratedVolumesState("");
     if (pathState.line) trajSession.path().clearPoints();
     clearTrajectoryZPanel();
-    if (gd.data && gd.data.length > 3) {
-      try { Plotly.deleteTraces(gd, [3]); } catch (e) { /* ignore */ }
-    }
-  }
-
-  /** Drop numbered trajectory markers without touching thumbnails or in-flight decode. */
-  function removeTrajectorySampleMarkersOnly() {
-    if (gd.data && gd.data.length > 3) {
-      try { Plotly.deleteTraces(gd, [3]); } catch (e) { /* ignore */ }
-    }
   }
 
   var dragRestyleRaf = 0;
@@ -19000,7 +18133,7 @@
 
   // Invalidate both the pipeline result and the page-side fetch adapters.
   function cancelVolumePipelineOfReplacedPath() {
-    var pipeline = _trajectorySessionPipeline();
+    var pipeline = trajSession.pipeline();
     if (!pipeline || (!pipeline.isDecoding() && !pipeline.isRendering())) return;
     var wasRendering = pipeline.isRendering();
     latestTrajectoryRequest("volume decode");
@@ -19098,23 +18231,8 @@
     updateGenerateVolumesButtonLabel();
   }
 
-  // The failure a decode left on the error line, as the text node the line shows: Reset,
-  // Remove indices and a particle set that replaces the whole path replace the path it was
-  // of and take it away, unless a later message (each writes a node of its own) is there
-  // by then.
-  var decodeFailureText = null;
-
-  function forgetDecodeFailure() {
-    var el = document.getElementById("traj-error-status");
-    if (decodeFailureText && el && el.firstChild === decodeFailureText) {
-      el.textContent = "";
-      el.hidden = true;
-    }
-    decodeFailureText = null;
-  }
-
   function clearAnchorMode() {
-    forgetDecodeFailure();
+    decodeFailure.forget();
     var session = trajSession;
     // Waypoint tab: Reset goes back to the PC1 volumes, which read a decode kept by
     // position. It stays only when it is of those volumes at those positions (their
@@ -19357,7 +18475,7 @@
           pathState.graphTraversalActive = res.mode === "graph";
         }
         syncTraversalAltButtons();
-      } else if (!isManualTraversalMode()) {
+      } else {
         pathState.trajectoryMode = res.mode === "graph" ? "direct" : res.mode;
       }
     }
@@ -19440,9 +18558,7 @@
         syncManualVolumeScatterHighlight();
         scheduleTrajGlyphOverlaySync();
       }
-      if (manualInterpolatedCatalogActive()) {
-        setManualInterpolatedTrajectoryStatus();
-      } else if (!trajectoryChimeraxJobInFlight()) {
+      if (!manualInterpolatedCatalogActive() && !trajectoryChimeraxJobInFlight()) {
         setTrajStatus("Manual selection ready.", false);
       }
       trajectoryVolumeDisplayReorderPending = false;
@@ -19495,7 +18611,7 @@
     }
     var endpoints = currentTrajectoryEndpoints();
     if (endpoints) {
-      var n = Math.max(2, parseInt(fallbackCount, 10) || currentVolumeCount());
+      var n = Math.max(2, parseInt(fallbackCount, 10) || latentTrajectoryPointCount());
       return makeLinearEditablePath(endpoints.start, endpoints.end, n);
     }
     return null;
@@ -19575,19 +18691,11 @@
   function resetDirectTraversalFromCurrentEndpoints() {
     var endpoints = currentTrajectoryEndpoints();
     if (!endpoints) return false;
+    // (Its callers are on the direct tab, whose path lays the line.)
     var path = trajSession.path();
-    if (typeof path.buildLinearPath === "function") {
-      path.setEndpoints(endpoints.start, endpoints.end);
-      return !!path.buildLinearPath(currentNPoints());
-    }
-    var linearPath = makeLinearEditablePath(
-      endpoints.start,
-      endpoints.end,
-      currentNPoints()
-    );
-    if (!linearPath || linearPath.length < 2) return false;
-    path.layLine(linearPath);
-    return true;
+    path.setEndpoints(endpoints.start, endpoints.end);
+
+    return !!path.buildLinearPath(currentNPoints());
   }
 
   function preservedManualPathPointCount() {
@@ -19600,7 +18708,7 @@
     if (pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
       return pathState.editableTrajXY.length;
     }
-    var vc = currentVolumeCount();
+    var vc = latentTrajectoryPointCount();
     return vc >= 2 ? vc : 0;
   }
 
@@ -19706,10 +18814,8 @@
         out.push(row);
       });
     }
-    if (isManualTraversalMode() || directTraceTraversalMode()) {
-      pushRows(manualCatalogSelectedPlotRows());
-      pushRows(pathState.manualActiveCustomPlotRows);
-    }
+    pushRows(manualCatalogSelectedPlotRows());
+    pushRows(pathState.manualActiveCustomPlotRows);
     if (directTraceTraversalMode()) {
       pushRows(directTraceLivePlotRowsForAppend());
     }
@@ -19721,14 +18827,8 @@
   }
 
   function directTraceLivePlotRowsForAppend() {
-    if (!directTraceTraversalMode()) {
-      return [];
-    }
-    var path = trajSession.path();
-    if (path.kind !== "direct" || typeof path._livePathRowsAndXY !== "function") {
-      return [];
-    }
-    var live = path._livePathRowsAndXY();
+    if (!directTraceTraversalMode()) return [];
+    var live = trajSession.path()._livePathRowsAndXY();
     if (live && live.rows && live.rows.length >= 2) return live.rows.slice();
     return [];
   }
@@ -19784,128 +18884,60 @@
     ensureExistingWaypointsTrackedBeforeRandomAppend();
     keepVisitOrderAfterEdit();
 
-    var selectionDriven = isManualTraversalMode() || directTraceTraversalMode();
-    var preAppendVolumeSnapshot = null;
-    if (selectionDriven) {
-      var snapImgs = [];
-      if (volumePayload() && Array.isArray(volumeImages())) {
-        snapImgs = volumeImages().slice();
-      } else if (Array.isArray(trajVolDisplay.chimeraxImages)) {
-        snapImgs = trajVolDisplay.chimeraxImages.slice();
+    var preAppendVolumeSnapshot = {
+      ids: volumeDisplayIds(),
+      vols: volumeSlots(),
+      imgs: volumeImages(),
+      // Direct-trace append keeps the current points in front and adds the
+      // new indices after them. Slot ids change (catalog / empty interiors
+      // become particle ids), so the later rematch must copy media by
+      // position for that prefix, not only by id.
+      preservePrefix: !isManualTraversalMode(),
+      // The particles the points were (none for a Direct line's own points).
+      rows: pathState.trajPlotRows ? pathState.trajPlotRows.map(Number) : null
+    };
+    // Silent append: the mutation rebuilds the waypoints, and the slots are their
+    // points: the PC volumes keep theirs and only the Other points owe theirs
+    // (Decode 10, not 20).
+    if (isManualTraversalMode()) {
+      resetManualInterpolationArmed();
+    }
+    var orderBefore = anchorOriginalOrderNow();
+    // Each goes on as a double click on it puts it, one by one as drawn: the
+    // catalog volumes of a set on the path that stand on it as themselves
+    // (catalogVolumesPutBackOn), else the particle.
+    var inTurn = randomParticlesPutOnInTurn(addedRows);
+    noteDirectParticlesOnAsThemselves(inTurn.rows);
+    if (!inTurn.rows.length) {
+      putManualVolumesOn(inTurn.volIds);
+      finishRandomPlotRowAppendUi({ priorSnapshot: preAppendVolumeSnapshot });
+      return true;
+    }
+    addManualVolumesToSelection(inTurn.volIds);
+    waypointsPutOnInTurn = inTurn.keys;
+    var appended;
+    try {
+      appended = trajSession.appendPlotRows(inTurn.rows, { silent: true });
+    } finally {
+      waypointsPutOnInTurn = null;
+    }
+    if (!appended || !appended.ok) return false;
+    putRandomParticlesIntoAnchorOriginalOrder(orderBefore, inTurn.rows);
+    // Safety net: if rebuild still left geometry empty, repair from overrides
+    // then fall back to a server coords refresh.
+    if ((!pathState.anchorTrajXY || pathState.anchorTrajXY.length < 2)
+        && pathState.anchorIndicesActive && pathState.anchorIndicesActive.length >= 2) {
+      var repaired = manualPathXYForOrderedAnchorRows(pathState.anchorIndicesActive);
+      if (repaired && repaired.length === pathState.anchorIndicesActive.length) {
+        trajSession.path().setPlaces(repaired);
       }
-      preAppendVolumeSnapshot = {
-        ids: (volumeDisplayIds() || []).slice(),
-        vols: (volumeSlots() || []).slice(),
-        imgs: snapImgs,
-        // Direct-trace append keeps the current points in front and adds the
-        // new indices after them. Slot ids change (catalog / empty interiors
-        // become particle ids), so the later rematch must copy media by
-        // position for that prefix, not only by id.
-        preservePrefix: directTraceTraversalMode() && !isManualTraversalMode(),
-        // The particles the points were (none for a Direct line's own points).
-        rows: pathState.trajPlotRows ? pathState.trajPlotRows.map(Number) : null
-      };
+    }
+    finishRandomPlotRowAppendUi({ priorSnapshot: preAppendVolumeSnapshot });
+    if ((!pathState.anchorTrajXY || pathState.anchorTrajXY.length < 2)
+        && (!pathState.editableTrajXY || pathState.editableTrajXY.length < 2)) {
+      fetchTrajectoryCoords({ preserveGeneratedVolumes: true });
     }
 
-    if (selectionDriven) {
-      var session = trajSession;
-      if (!session) {
-        session = trajSession;
-      }
-      if (session) {
-        // Silent append: the mutation rebuilds the waypoints, and the slots are their
-        // points: the PC volumes keep theirs and only the Other points owe theirs
-        // (Decode 10, not 20).
-        if (isManualTraversalMode()) {
-          resetManualInterpolationArmed();
-        }
-        var orderBefore = anchorOriginalOrderNow();
-        // Each goes on as a double click on it puts it, one by one as drawn: the
-        // catalog volumes of a set on the path that stand on it as themselves
-        // (catalogVolumesPutBackOn), else the particle.
-        var inTurn = randomParticlesPutOnInTurn(addedRows);
-        noteDirectParticlesOnAsThemselves(inTurn.rows);
-        if (!inTurn.rows.length) {
-          putManualVolumesOn(inTurn.volIds);
-          finishRandomPlotRowAppendUi({ priorSnapshot: preAppendVolumeSnapshot });
-          return true;
-        }
-        addManualVolumesToSelection(inTurn.volIds);
-        waypointsPutOnInTurn = inTurn.keys;
-        var appended;
-        try {
-          appended = session.appendPlotRows(inTurn.rows, { silent: true });
-        } finally {
-          waypointsPutOnInTurn = null;
-        }
-        if (!appended || !appended.ok) return false;
-        putRandomParticlesIntoAnchorOriginalOrder(orderBefore, inTurn.rows);
-        // Safety net: if rebuild still left geometry empty, repair from overrides
-        // then fall back to a server coords refresh.
-        if ((!pathState.anchorTrajXY || pathState.anchorTrajXY.length < 2)
-            && pathState.anchorIndicesActive && pathState.anchorIndicesActive.length >= 2) {
-          var repaired = manualPathXYForOrderedAnchorRows(pathState.anchorIndicesActive);
-          if (repaired && repaired.length === pathState.anchorIndicesActive.length) {
-            trajSession.path().setPlaces(repaired);
-          }
-        }
-        finishRandomPlotRowAppendUi({
-          priorSnapshot: preAppendVolumeSnapshot,
-          session: session
-        });
-        if ((!pathState.anchorTrajXY || pathState.anchorTrajXY.length < 2)
-            && (!pathState.editableTrajXY || pathState.editableTrajXY.length < 2)) {
-          fetchTrajectoryCoords({ preserveGeneratedVolumes: true });
-        }
-        return true;
-      }
-      if (directTraceTraversalMode()) {
-        var directPath = trajSession.path();
-        if (typeof directPath.putParticleRowsOn === "function") {
-          mergeManualCustomPlotRows(addedRows, {
-            activate: true,
-            activateNewOnly: true,
-            skipPickerRebuild: true
-          });
-          var directOrderBefore = anchorOriginalOrderNow();
-          var directResult = directPath.putParticleRowsOn(addedRows);
-          putRandomParticlesIntoAnchorOriginalOrder(directOrderBefore, addedRows);
-          if (directResult && directResult.ok) {
-            finishRandomPlotRowAppendUi({ priorSnapshot: preAppendVolumeSnapshot });
-            return true;
-          }
-          if (directResult && directResult.useRebuild) {
-            directPath.rebuildFromSelection({ force: true });
-            finishRandomPlotRowAppendUi({ priorSnapshot: preAppendVolumeSnapshot });
-            return true;
-          }
-        }
-      }
-    }
-
-    if (directTraceTraversalMode()) {
-      return false;
-    }
-
-    var existing = existingTrajectoryPlotRowsForAppend();
-    var combined = existing.slice();
-    var seen = {};
-    for (var ei = 0; ei < combined.length; ei++) seen[combined[ei]] = true;
-    for (var ai = 0; ai < addedRows.length; ai++) {
-      if (seen[addedRows[ai]]) continue;
-      seen[addedRows[ai]] = true;
-      combined.push(addedRows[ai]);
-    }
-    if (combined.length < 2) {
-      setTrajStatus("Need at least two indices for a trajectory.", false);
-      return false;
-    }
-    trajSession.path().lay({ waypoints: combined });
-    setNPointsDisabled("path", false);
-    setTrajectoryModesLockedForAnchors(true);
-    updateGenerateVolumesButtonLabel();
-    syncAnchorIndicesUI();
-    fetchTrajectoryCoords();
     return true;
   }
 
@@ -19973,21 +19005,6 @@
     return out;
   }
 
-  // The notice a list typed again left on the error line, as the text node the line
-  // shows. It is about the path as it was: the path's next change takes it off, as it
-  // does the Exact notice (resetAnchorPathOrderToDefault), unless a later message is
-  // there by then.
-  var retypedListNotice = null;
-
-  function forgetRetypedListNotice() {
-    var el = document.getElementById("traj-error-status");
-    if (retypedListNotice && el && el.firstChild === retypedListNotice) {
-      el.textContent = "";
-      el.hidden = true;
-    }
-    retypedListNotice = null;
-  }
-
   function loadManualAnchorIndices() {
     if (trajectoryEditBusy()) {
       setTrajStatus(pathEditWaitTitle(), false);
@@ -20029,8 +19046,7 @@
       closeTrajAnchorManualModal();
       setTrajStatus("These particles are already on the path: typing them again cannot "
         + "reorder or remove them; use the visit order or the Other row.", false);
-      var errorLine = document.getElementById("traj-error-status");
-      retypedListNotice = errorLine && !errorLine.hidden ? errorLine.firstChild : null;
+      retypedListNotice.take();
       return;
     }
     resetAnchorPathOrderToDefault();
@@ -20068,14 +19084,14 @@
   function canRecordTrajectoryGif() {
     if (gifSourceChimeraxImageCount() >= 2) return true;
     if (hasGeneratedTrajectoryVolumes()) {
-      return decodedPathVolumeCount(2) >= 2 || currentVolumeCount() >= 2;
+      return decodedPathVolumeCount(2) >= 2 || latentTrajectoryPointCount() >= 2;
     }
     return false;
   }
 
   function gifSourceChimeraxImageCount() {
     var payloads = [
-      activeVolumePayload(),
+      volumePayload(),
       volumePayload()
     ];
     for (var i = 0; i < payloads.length; i++) {
@@ -20120,8 +19136,7 @@
     if (Number.isFinite(navCount) && navCount > 0) n = Math.max(n, navCount);
     var pathN = latentTrajectoryPointCount();
     if (Number.isFinite(pathN) && pathN > 0) n = Math.max(n, pathN);
-    var curN = currentVolumeCount();
-    if (Number.isFinite(curN) && curN > 0) n = Math.max(n, curN);
+
     return n;
   }
 
@@ -20270,31 +19285,16 @@
       syncVolumeCacheFromSession(vs.snapshot());
       displayPayload = vs.toPayload();
     } else {
-      var curPayload = volumePayload();
-      if (curPayload) {
-        var reordered = reorderVolumePayloadFields(curPayload, perm);
-        if (volumeSlots().length === focusN) {
-          reordered.volumes = applyArrayPermutation(
-            ensureSparseSlotArray(volumeSlots(), focusN),
-            perm
-          );
-        }
-        if (volumeDisplayIds().length === focusN) {
-          reordered.ids = applyArrayPermutation(
-            ensureSparseSlotArray(volumeDisplayIds(), focusN),
-            perm
-          );
-        }
-        commitVolumePayload(reordered);
-        if (!displayPayload) displayPayload = volumePayload();
-      }
+      // The slots are fewer than the points shown (their lists cannot be permuted
+      // by ``perm``): the payload's own fields are.
+      commitVolumePayload(reorderVolumePayloadFields(volumePayload(), perm));
     }
     applyVolumeDisplayReorder(perm, displayPayload, prevFocus);
     return true;
   }
 
   function reorderManualInterpolatedVolumesForAnchorPermutation(snap) {
-    if (!snap || !volumePayload() || !manualInterpolatedCatalogActive()) return false;
+    if (!snap || !manualInterpolatedCatalogActive()) return false;
     var oldIds = snap.volIds;
     var newIds = pathState.manualSelectedVolIds;
     if (oldIds.length < 2 || oldIds.length !== newIds.length) return false;
@@ -20302,9 +19302,10 @@
     if (!anchorPerm) return false;
     var nAnchors = oldIds.length;
     var nPoints = currentNPoints();
-    var pathLen = volumeDisplaySlotCount(snap.displayPayload || volumePayload());
-    var snapPayload = snap.displayPayload || volumePayload();
-    var compact = compactManualAnchorVolumesFromSnapshot(snapPayload, nAnchors, nPoints, pathLen);
+    var pathLen = volumeDisplaySlotCount(snap.displayPayload);
+    var compact = compactManualAnchorVolumesFromSnapshot(
+      snap.displayPayload, nAnchors, nPoints, pathLen
+    );
     var newCompactVols = applyArrayPermutation(
       ensureSparseSlotArray(compact.volumes, nAnchors),
       anchorPerm
@@ -20349,7 +19350,7 @@
    * twice showed its volume at one visit only.)
    */
   function realignPreservedVolumesToPathIds(snap) {
-    if (!snap || !snap.displayPayload) return false;
+    if (!snap) return false;
     var ids = slotIdsForActivePath().map(function(id) {
       return id == null ? null : String(id);
     });
@@ -20438,7 +19439,7 @@
     if (!applied && snap && manualInterpolatedCatalogActive()) {
       applied = reorderManualInterpolatedVolumesForAnchorPermutation(snap) || applied;
     }
-    if (!applied && snap && snap.displayPayload) {
+    if (!applied && snap) {
       var payloadPerm = permutationFromDisplayPayloadReorder(
         snap.displayPayload,
         volumePayload()
@@ -20527,8 +19528,7 @@
     // Choose-waypoints: selection alone is enough (path preview may lag bootstrap).
     if (isManualTraversalMode()) return pathState.manualSelectedVolIds.length >= 2;
     if (hasAnchorIndices()) return true;
-    if (pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) return true;
-    if (pathState.anchorTrajXY && pathState.anchorTrajXY.length >= 2) return true;
+    if (activeTrajectoryPathXY()) return true;
     if (pathState.trajPlotRows && pathState.trajPlotRows.length >= 2) return true;
     if (pathState.startXY && pathState.endXY) return true;
     if (latentTrajectoryPointCount() >= 2) {
@@ -20596,7 +19596,7 @@
     var snap = anchorPathOrderVolumeSnapshot;
     if (!snap || !manualInterpolatedCatalogActive() || hasGeneratedTrajectoryVolumes()) return;
     if (trajSession.volumes().slotCount() < 2 || !snap.volIds || snap.volIds.length < 2) return;
-    if (volumeDisplaySlotCount(snap.displayPayload || volumePayload()) < 2) return;
+    if (volumeDisplaySlotCount(snap.displayPayload) < 2) return;
     anchorPathOrderVolumeSnapshot = null;
     trajectoryVolumeDisplayReorderPending = false;
     manualInterpolatedVolumeReversePending = true;
@@ -20660,10 +19660,6 @@
       return;
     }
 
-    var reversePathN = latentTrajectoryPointCount();
-    if (reversePathN < 2 && pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
-      reversePathN = pathState.editableTrajXY.length;
-    }
     var reversal = session.reverse();
     if (reversal.ok) noteUndecodedCatalogPathTurned();
     // The direct tab's path of a particle set turns as the waypoint tab's does: the
@@ -20676,16 +19672,10 @@
         pathState.manualSelectedVolIds, pathState.manualActiveCustomPlotRows
       );
     }
-    var sessionOwnsSlots = reversal.ok && reversePathN >= 2
-      && session.volumes().slotCount() === reversePathN;
     refreshManualCustomPlotRowsDisplayOrderFromTrajectory();
     redrawTrajectoryOverlay();
     if (isScatterDirectOrNearestMode()) {
-      syncDirectTraceVolumeChromeAfterPathMutation({
-        forceExpand: true,
-        sessionOwnsSlots: sessionOwnsSlots,
-        redraw: false
-      });
+      syncDirectTraceVolumeChromeAfterPathMutation({forceExpand: true, redraw: false});
     }
     if (hasAnchorIndices() || (pathState.startXY && pathState.endXY) || (pathState.editableTrajXY && pathState.editableTrajXY.length >= 2)) {
       fetchTrajectoryCoords({ preserveGeneratedVolumes: preserveVolumes });
@@ -21073,10 +20063,6 @@
     });
   }
 
-  function stripTrajGifGlyphLabelHtml(html) {
-    return String(html || "").replace(/<[^>]+>/g, "");
-  }
-
   function drawTrajGlyphPathOnGifCanvas(ctx, exportW, exportH) {
     var pathPts = trajectoryOverlayPathPoints();
     if (!pathPts || pathPts.length < 2) return;
@@ -21127,7 +20113,7 @@
     var metrics = trajGifPlotLayoutMetrics(exportW, exportH);
     var drawScale = (metrics && metrics.drawScale) ? metrics.drawScale : 1;
     var gifNeutral = trajGifGenerationActive();
-    var sizePx = Number(spec.size) || TRAJ_MARKER_SIZE_WAYPOINT;
+    var sizePx = TRAJ_MARKER_SIZE_WAYPOINT;
     if (!gifNeutral && spec.focused) {
       sizePx = Math.max(sizePx + 4, Math.round(sizePx * 1.2));
     }
@@ -21149,7 +20135,7 @@
     ctx.stroke();
     ctx.restore();
 
-    var label = stripTrajGifGlyphLabelHtml(spec.labelHtml);
+    var label = spec.label;
     if (!label) return;
     var fontSize = trajGifGlyphLabelFontSize(ctx, label, sizePx, borderW);
     ctx.save();
@@ -21690,11 +20676,15 @@
     clearTrajGifPreviewDisplay();
   }
 
-  function normalizedTrajGifSaveFilename() {
-    var name = String(trajGifSaveName.value || "").trim();
-    if (!name) name = "trajectory.gif";
+  /**
+   * The file name typed in ``inputEl`` (``fallback`` where none is), ending in
+   * ``ext``; null where it holds a path separator.
+   */
+  function normalizedFileName(inputEl, fallback, ext) {
+    var name = String(inputEl.value || "").trim() || fallback;
     if (name.indexOf("/") >= 0 || name.indexOf("\\") >= 0) return null;
-    if (!/\.gif$/i.test(name)) name = name + ".gif";
+    if (!name.toLowerCase().endsWith(ext)) name = name + ext;
+
     return name;
   }
 
@@ -21721,7 +20711,7 @@
 
   function fetchChimeraxImagesForGif() {
     var payloads = [
-      activeVolumePayload(),
+      volumePayload(),
       volumePayload()
     ];
     for (var i = 0; i < payloads.length; i++) {
@@ -21763,7 +20753,7 @@
       setTrajStatus("Choose a destination folder first.", false);
       return;
     }
-    var fname = normalizedTrajGifSaveFilename();
+    var fname = normalizedFileName(trajGifSaveName, "trajectory.gif", ".gif");
     if (!fname) {
       setTrajStatus("Filename cannot contain path separators.", false);
       return;
@@ -21823,14 +20813,6 @@
     syncFileBrowserModeUI();
   }
 
-  function normalizedSaveFilename() {
-    var name = String(fbSaveName.value || "").trim();
-    if (!name) name = "z-path.txt";
-    if (name.indexOf("/") >= 0 || name.indexOf("\\") >= 0) return null;
-    if (!/\.txt$/i.test(name)) name = name + ".txt";
-    return name;
-  }
-
   function saveZPathViaBrowser() {
     if (!lastZPathTxt) {
       setTrajStatus("No latent z path to save yet.", false);
@@ -21840,7 +20822,7 @@
       setTrajStatus("Choose a destination folder first.", false);
       return;
     }
-    var fname = normalizedSaveFilename();
+    var fname = normalizedFileName(fbSaveName, "z-path.txt", ".txt");
     if (!fname) {
       setTrajStatus("Filename cannot contain path separators.", false);
       return;
@@ -21866,55 +20848,22 @@
   }
 
   function loadFileBrowserDir(dir) {
-    fbList.innerHTML = "<li class='cryo-file-browser-empty'>Loading…</li>";
-    var q = dir ? ("?dir=" + encodeURIComponent(dir)) : "";
-    fetch(pageCfg.urls.apiListServerFiles + q)
-      .then(function(r) { return r.json(); })
-      .then(function(j) {
-        if (!j.ok) {
-          fbList.innerHTML = "<li class='cryo-file-browser-empty'>" + (j.error || "Error") + "</li>";
-          return;
+    CryoFileBrowser.loadDir({
+      listUrl: pageCfg.urls.apiListServerFiles,
+      dir: dir || null,
+      listEl: fbList,
+      pathEl: fbPath,
+      onDir: function(next) { loadFileBrowserDir(next); },
+      onFile: function(path, ent) {
+        if (fbMode === "save-zpath") {
+          fbSaveName.value = ent.name;
+        } else {
+          closeFileBrowser();
+          importServerPklFile(path);
         }
-        fbCurrentDir = j.dir;
-        fbPath.textContent = j.dir;
-        fbPath.title = j.dir;
-        fbList.innerHTML = "";
-        if (!j.entries || !j.entries.length) {
-          fbList.innerHTML = "<li class='cryo-file-browser-empty'>No entries here</li>";
-          return;
-        }
-        j.entries.forEach(function(ent) {
-          var li = document.createElement("li");
-          var icon = document.createElement("span");
-          icon.className = "fb-icon";
-          icon.textContent = ent.type === "dir" ? "\uD83D\uDCC1" : "\uD83D\uDCC4";
-          var name = document.createElement("span");
-          name.className = "fb-name";
-          name.textContent = ent.name;
-          li.appendChild(icon);
-          li.appendChild(name);
-          if (ent.type === "dir") {
-            li.addEventListener("click", function() {
-              loadFileBrowserDir(j.dir + "/" + ent.name);
-            });
-          } else {
-            li.addEventListener("click", function() {
-              var fullPath = j.dir + "/" + ent.name;
-              if (fbMode === "save-zpath") {
-                fbSaveName.value = ent.name;
-              } else {
-                closeFileBrowser();
-                importServerPklFile(fullPath);
-              }
-            });
-          }
-          fbList.appendChild(li);
-        });
-      })
-      .catch(function(err) {
-        console.error("[cryodrgn] server file listing failed", err);
-        fbList.innerHTML = "<li class='cryo-file-browser-empty'>Could not list directory</li>";
-      });
+      },
+      onLoaded: function(j) { fbCurrentDir = j.dir; }
+    });
   }
 
   function importServerPklFile(serverPath) {
@@ -22257,7 +21206,7 @@
     if (!xy || xy.length !== rows.length) return false;
     // Each point where its particle is on the new axes: the direct tab's line stays a
     // line, its ends there (so glyph markers and a nearest fetch agree on point 1).
-    var line = !hasAnchorIndices() && !isManualTraversalMode();
+    var line = isScatterDirectOrNearestMode();
     if (!path.setPlaces(xy, line)) path.lay({ waypoints: pathState.anchorIndicesActive, xy: xy });
     return true;
   }
@@ -22289,11 +21238,7 @@
   btnResetEl.addEventListener("click", resetTrajectory);
 
   /* ── Overlay traces (markers + line) on the scatter ── */
-  var TRAJ_MARKER_WAYPOINT = "circle";
   var TRAJ_MARKER_SIZE_WAYPOINT = 18;
-  var TRAJ_TEXTFONT_SIZE = 11;
-  var TRAJ_ANCHOR_MARKER_SIZE = 18;
-  var TRAJ_ANCHOR_TEXTFONT_SIZE = 11;
 
   function trajectoryLabelCount(pointCount) {
     if (typeof pointCount === "number" && pointCount >= 2) return pointCount;
@@ -22348,7 +21293,7 @@
     } else if (pathState.trajPlotRows && pathState.trajPlotRows.length) {
       n = pathState.trajPlotRows.length;
     } else {
-      n = Math.max(0, Math.floor(Number(currentVolumeCount())) || 0);
+      n = Math.max(0, Math.floor(Number(latentTrajectoryPointCount())) || 0);
     }
     if (n < 1) return null;
     var colors = [];
@@ -22412,6 +21357,12 @@
       return scatterColorForPlotRow(pathState.trajPlotRows[ti], fallback);
     }
     return fallback;
+  }
+
+  /** The colour of the marker of the path's point ``ti``: its particle's colour on the
+   *  plot while the plot is coloured by a covariate, else the markers' own. */
+  function trajectoryPointColor(ti) {
+    return trajCovariateColoringActive() ? trajCovariateColorAtIndex(ti, "#243b53") : "#243b53";
   }
 
   function anchorGlyphTrajIndexMap(glyphCount, fullTrajLen, nAnchors) {
@@ -23324,16 +22275,12 @@
           || pathState.manualActiveCustomPlotRows.indexOf(row) >= 0);
         return { on: "waypoints", action: onIt ? "remove" : "insert", index: null };
       }
-      if (!directTraceTraversalMode()) return null;
       if (hasAnchorIndices()) {
         return Object.assign(
           { on: "particles" }, PathApi.doubleClickEdit(pathState.anchorIndicesActive || [], row)
         );
       }
-      var path = trajSession.path();
-      var rows = Number.isFinite(row) && typeof path.particleRowsOnLine === "function"
-        ? path.particleRowsOnLine(row)
-        : [];
+      var rows = Number.isFinite(row) ? trajSession.path().particleRowsOnLine(row) : [];
 
       return Object.assign({ on: "line" }, PathApi.doubleClickEdit(rows, row));
     }
@@ -23350,12 +22297,7 @@
         toggleManualCustomPlotRowSelection(row);
         return;
       }
-      var path = trajSession.path();
-      if (path.kind === "waypoint" && typeof path.addParticleRow === "function") {
-        path.addParticleRow(row, { activate: true });
-        return;
-      }
-      registerManualCustomPlotRows([row], true);
+      trajSession.path().addParticleRow(row, { activate: true });
     }
 
     // The chosen catalog volumes standing on the particle go with it (the path of a
@@ -23386,7 +22328,6 @@
 
     function directLineDoubleClick(row, dataPt, edit) {
       var path = trajSession.path();
-      if (path.kind !== "direct" || typeof path.addCoordinate !== "function") return;
       if (edit.action === "remove") {
         if (lineSnappedToParticles()) takeParticleOffDirectPath(row);
         else takePointOffDrawnLine(path, edit.index);
@@ -23453,7 +22394,7 @@
       trajScatterLastClickAt = isDouble ? -Infinity : now;
       trajScatterLastClickRow = isDouble ? NaN : row;
 
-      if (!isDouble || !(isManualTraversalMode() || directTraceTraversalMode())) return;
+      if (!isDouble) return;
       // The particle double-clicked: the one hovered, else the one clicked.
       var pickRow = Number.isFinite(trajScatterHoverPlotRow) ? trajScatterHoverPlotRow : row;
       var pickXY = directTraceClickXY(ev, pt);
@@ -23474,8 +22415,6 @@
     });
   }
 
-  var TRAJ_MANUAL_SCATTER_DIM_OP = 0.12;
-  var TRAJ_MANUAL_SCATTER_FOCUS_SIZE = 9;
   var TRAJ_SCATTER_MARKER_SIZE = 1.8;
   var TRAJ_SCATTER_MARKER_OPACITY = 0.5;
   var trajScatterBaseMarkerSize = TRAJ_SCATTER_MARKER_SIZE;
@@ -23629,7 +22568,7 @@
   function effectiveVolumeFocusIndex() {
     var n = trajectoryPathPointCountForHighlight();
     if (n < 1 && hasVolumeFocusDisplay()) {
-      n = Math.max(n, currentVolumeCount() || 0);
+      n = Math.max(n, latentTrajectoryPointCount() || 0);
     }
     if (n < 1) return -1;
     // Shown in the viewer once it is chosen there; before (the first load, while
@@ -23728,18 +22667,15 @@
   }
 
   function trajXYPointsForHighlight() {
-    var payload = activeVolumePayload() || {};
+    var payload = volumePayload();
     if (payload.traj_xy && payload.traj_xy.length) return payload.traj_xy;
-    if (pathState.anchorTrajXY && pathState.anchorTrajXY.length) return pathState.anchorTrajXY;
-    if (pathState.editableTrajXY && pathState.editableTrajXY.length) {
-      return pathState.editableTrajXY;
-    }
-    return null;
+
+    return activeTrajectoryPathXY();
   }
 
   function trajectoryHighlightTraceIndexAt(pointIdx) {
     if (pointIdx < 0) return -1;
-    var payload = activeVolumePayload() || {};
+    var payload = volumePayload();
     var rows = (payload.traj_rows && payload.traj_rows.length)
       ? payload.traj_rows
       : (pathState.trajPlotRows && pathState.trajPlotRows.length ? pathState.trajPlotRows : null);
@@ -23866,27 +22802,15 @@
 
   function volumeScatterHighlightSelectionRestyle(indices) {
     var baseSize = traceBaseMarkerSize(gd.data[0]);
-    // Waypoints and direct-trace: keep the particle-cloud size/opacity fixed.
-    // Visit-order / volume-focus changes must only move trajectory glyphs, not
-    // dim or enlarge scatter points.
-    if (isManualTraversalMode()
-        || (directTraceTraversalMode())) {
-      return {
-        selectedpoints: [indices.slice()],
-        "marker.opacity": [TRAJ_SCATTER_MARKER_OPACITY],
-        "marker.size": [baseSize],
-        "unselected.marker.opacity": [TRAJ_SCATTER_MARKER_OPACITY],
-        "selected.marker.opacity": [TRAJ_SCATTER_MARKER_OPACITY],
-        "selected.marker.size": [baseSize]
-      };
-    }
+    // Keep the particle-cloud size/opacity fixed: visit-order / volume-focus changes
+    // must only move trajectory glyphs, not dim or enlarge scatter points.
     return {
       selectedpoints: [indices.slice()],
       "marker.opacity": [TRAJ_SCATTER_MARKER_OPACITY],
       "marker.size": [baseSize],
-      "unselected.marker.opacity": [TRAJ_MANUAL_SCATTER_DIM_OP],
-      "selected.marker.opacity": [1],
-      "selected.marker.size": [TRAJ_MANUAL_SCATTER_FOCUS_SIZE]
+      "unselected.marker.opacity": [TRAJ_SCATTER_MARKER_OPACITY],
+      "selected.marker.opacity": [TRAJ_SCATTER_MARKER_OPACITY],
+      "selected.marker.size": [baseSize]
     };
   }
 
@@ -24059,74 +22983,27 @@
     return scatterMarkerFillHexAtTraceIndex(ti) || fallbackHex;
   }
 
-  function defaultTrajectoryPointColor(i, n, opts) {
-    opts = opts || {};
-    return "#243b53";
-  }
-
-  function buildTrajectoryMarkerArrays(pointCount, trajIndexMap, opts) {
-    opts = opts || {};
-    var n = (typeof pointCount === "number" && pointCount >= 2) ? pointCount : trajectoryLabelCount();
-    var symbols = [];
-    var colors = [];
-    var sizes = [];
-    var useCovColors = trajCovariateColoringActive();
-    for (var ii = 0; ii < n; ii++) {
-      var ti = (trajIndexMap && trajIndexMap[ii] != null) ? trajIndexMap[ii] : ii;
-      symbols.push(TRAJ_MARKER_WAYPOINT);
-      sizes.push(TRAJ_MARKER_SIZE_WAYPOINT);
-      var fallback = defaultTrajectoryPointColor(ii, n, opts);
-      if (useCovColors) {
-        colors.push(trajCovariateColorAtIndex(ti, fallback));
-      } else {
-        colors.push(fallback);
-      }
-    }
-    return { symbol: symbols, color: colors, size: sizes };
-  }
-
   function clearTrajGlyphOverlay() {
     trajGlyphOverlayEl.innerHTML = "";
   }
 
-  function glyphMarkerClass(symbol) {
-    if (symbol === "square") return "cryo-traj-glyph-marker--square";
-    if (symbol === "diamond") return "cryo-traj-glyph-marker--diamond";
-    return "cryo-traj-glyph-marker--circle";
-  }
-
+  /** The places of the path, its waypoints' or its line's: two or more, else null. */
   function activeTrajectoryPathXY() {
-    var path = trajSession.path();
-    var pathXY = path.getPathXY();
-    if (pathXY && pathXY.length >= 2) return pathXY;
-    return null;
+    return trajSession.path().getPathXY();
   }
 
   function trajectoryOverlayPathPoints() {
     if (!isManualTraversalMode()) {
       ensureWaypointPathXYForOverlay();
     }
-    if (isManualTraversalMode() && manualInterpolatedPathExpansionArmed()) {
-      var manualPts = activeManualTrajectoryXY();
-      if (manualPts && manualPts.length >= 2) return manualPts;
-    }
     if (isManualTraversalMode()
-        && (manualInterpolatedSnapArmed() || manualTrajectoryHasInteriorSamples())) {
+        && (manualInterpolatedPathExpansionArmed() || manualInterpolatedSnapArmed()
+          || manualTrajectoryHasInteriorSamples())) {
       var manualPts = activeManualTrajectoryXY();
       if (manualPts && manualPts.length >= 2) return manualPts;
     }
     var pathXY = activeTrajectoryPathXY();
-    if (pathXY && pathXY.length >= 2) {
-      if (pathState.anchorIndicesActive || isManualTraversalMode() || !hasAnchorIndices()) {
-        return pathXY;
-      }
-    }
-    if (pathState.anchorTrajXY && pathState.anchorTrajXY.length >= 2) {
-      if (pathState.anchorIndicesActive || isManualTraversalMode()) return pathState.anchorTrajXY;
-    }
-    if (!hasAnchorIndices() && pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
-      return pathState.editableTrajXY;
-    }
+    if (pathXY) return pathXY;
     if (!hasAnchorIndices() && pathState.startXY && pathState.endXY) {
       return [pathState.startXY, pathState.endXY];
     }
@@ -24213,10 +23090,9 @@
     }
     ensureManualInterpolatedScatterPath();
     var manualPathXY = isManualTraversalMode() ? activeManualTrajectoryXY() : null;
-    var pathXY = activeTrajectoryPathXY();
     var basePathXY = (manualPathXY && manualPathXY.length >= 2)
       ? manualPathXY
-      : ((pathXY && pathXY.length >= 2) ? pathXY : pathState.anchorTrajXY);
+      : activeTrajectoryPathXY();
     if (basePathXY && basePathXY.length >= 2
         && (pathState.anchorIndicesActive || isManualTraversalMode())) {
       var glyphXY = basePathXY;
@@ -24233,16 +23109,12 @@
       var focusIdx = trajectoryVolumeFocusIndexForGlyphs();
       if (interpolated) {
         var interpLabels = buildTrajectoryPointLabels(glyphXY.length);
-        var mkInterp = buildTrajectoryMarkerArrays(glyphXY.length, null, { endpointStyle: true });
         for (var ii = 0; ii < glyphXY.length; ii++) {
           specs.push({
             x: glyphXY[ii][0],
             y: glyphXY[ii][1],
-            labelHtml: interpLabels[ii],
-            color: glyphColorForTrajectoryIndex(ii, mkInterp.color[ii]),
-            symbol: mkInterp.symbol[ii],
-            size: mkInterp.size[ii],
-            labelSize: TRAJ_TEXTFONT_SIZE,
+            label: interpLabels[ii],
+            color: glyphColorForTrajectoryIndex(ii, trajectoryPointColor(ii)),
             focused: focusIdx >= 0 && ii === focusIdx
           });
         }
@@ -24253,18 +23125,13 @@
         basePathXY.length,
         pathState.anchorIndicesActive ? pathState.anchorIndicesActive.length : glyphXY.length
       );
-      var anchorMk = buildTrajectoryMarkerArrays(glyphXY.length, trajMap, { focusIdx: focusIdx });
       var anchorLabels = buildTrajectoryPointLabels(glyphXY.length);
       for (var ai = 0; ai < glyphXY.length; ai++) {
         specs.push({
           x: glyphXY[ai][0],
           y: glyphXY[ai][1],
-          labelHtml: anchorLabels[ai] || String(ai + 1),
-          color: anchorMk.color[ai],
-          symbol: anchorMk.symbol[ai],
-          size: TRAJ_ANCHOR_MARKER_SIZE,
-          labelSize: TRAJ_ANCHOR_TEXTFONT_SIZE,
-          labelClass: "cryo-traj-glyph-label--inset",
+          label: anchorLabels[ai] || String(ai + 1),
+          color: trajectoryPointColor(trajMap[ai] != null ? trajMap[ai] : ai),
           focused: ai === focusIdx
         });
       }
@@ -24274,17 +23141,12 @@
       var n = pathState.editableTrajXY.length;
       var labels = buildTrajectoryPointLabels(n);
       var glyphFocusIdx = trajectoryVolumeFocusIndexForGlyphs();
-      var mkOpts = glyphFocusIdx >= 0 ? { focusIdx: glyphFocusIdx } : { endpointStyle: true };
-      var mk = buildTrajectoryMarkerArrays(n, null, mkOpts);
       for (var ei = 0; ei < n; ei++) {
         specs.push({
           x: pathState.editableTrajXY[ei][0],
           y: pathState.editableTrajXY[ei][1],
-          labelHtml: labels[ei],
-          color: mk.color[ei],
-          symbol: mk.symbol[ei],
-          size: mk.size[ei],
-          labelSize: TRAJ_TEXTFONT_SIZE,
+          label: labels[ei],
+          color: trajectoryPointColor(ei),
           focused: glyphFocusIdx >= 0 && ei === glyphFocusIdx
         });
       }
@@ -24295,26 +23157,18 @@
       var lastTrajIdx = (pathState.trajPlotRows && pathState.trajPlotRows.length >= 2)
         ? pathState.trajPlotRows.length - 1
         : 1;
-      var mkEp = buildTrajectoryMarkerArrays(2, [0, lastTrajIdx], { endpointStyle: true });
-      var epLabels = buildTrajectoryPointLabels(2);
-      if (nLbl > 2) epLabels = ["1", String(nLbl)];
+      var epLabels = nLbl > 2 ? ["1", String(nLbl)] : buildTrajectoryPointLabels(2);
       specs.push({
         x: pathState.startXY[0],
         y: pathState.startXY[1],
-        labelHtml: epLabels[0],
-        color: mkEp.color[0],
-        symbol: mkEp.symbol[0],
-        size: mkEp.size[0],
-        labelSize: TRAJ_TEXTFONT_SIZE
+        label: epLabels[0],
+        color: trajectoryPointColor(0)
       });
       specs.push({
         x: pathState.endXY[0],
         y: pathState.endXY[1],
-        labelHtml: epLabels[1],
-        color: mkEp.color[1],
-        symbol: mkEp.symbol[1],
-        size: mkEp.size[1],
-        labelSize: TRAJ_TEXTFONT_SIZE
+        label: epLabels[1],
+        color: trajectoryPointColor(lastTrajIdx)
       });
     }
     return specs;
@@ -24339,7 +23193,7 @@
       var spec = specs[i];
       var pt = dataToPlotStackXY(spec.x, spec.y);
       if (!pt) continue;
-      var sizePx = Number(spec.size) || TRAJ_MARKER_SIZE_WAYPOINT;
+      var sizePx = TRAJ_MARKER_SIZE_WAYPOINT;
       if (spec.focused && !stableGlyphFocus) {
         sizePx = Math.max(sizePx + 4, Math.round(sizePx * 1.2));
       }
@@ -24348,7 +23202,7 @@
         ? trajGlyphFocusHighlightColor(baseColor)
         : baseColor;
       var markerEl = document.createElement("div");
-      markerEl.className = "cryo-traj-glyph-marker " + glyphMarkerClass(spec.symbol);
+      markerEl.className = "cryo-traj-glyph-marker cryo-traj-glyph-marker--circle";
       if (spec.focused && !stableGlyphFocus) markerEl.classList.add("cryo-traj-glyph-marker--focus");
       markerEl.style.left = pt[0] + "px";
       markerEl.style.top = pt[1] + "px";
@@ -24357,7 +23211,7 @@
       markerEl.style.backgroundColor = displayColor;
       var numEl = document.createElement("span");
       numEl.className = "cryo-traj-glyph-marker__num";
-      var rawLabel = String(spec.labelHtml || "").replace(/<[^>]*>/g, "").trim();
+      var rawLabel = String(spec.label || "");
       numEl.textContent = rawLabel || String(i + 1);
       var fontPx = Math.max(9, Math.min(14, Math.round(sizePx * 0.55)));
       if (rawLabel.length >= 2) fontPx = Math.max(8, fontPx - 1);
@@ -24423,27 +23277,15 @@
     };
   }
 
-  function drawAnchorPolyline(traj_xy) {
-    if (!gd.data || !traj_xy || traj_xy.length < 2) return;
+  /**
+   * The path's line through the places ``xy`` (two or more), in place of the one
+   * drawn before. Its one caller, redrawTrajectoryOverlay, has a plot to draw on.
+   */
+  function drawPathLineTrace(xy, lineWidth) {
     removeOverlayTraces();
-    var xs = traj_xy.map(function(p) { return p[0]; });
-    var ys = traj_xy.map(function(p) { return p[1]; });
-    finishTrajectoryOverlayDraw(Plotly.addTraces(gd, [drawTrajLineTrace(xs, ys, 2.5)]));
-  }
-
-  function drawLineAndEndpoints(sx, sy, ex, ey) {
-    removeOverlayTraces();
-    finishTrajectoryOverlayDraw(Plotly.addTraces(gd, [
-      drawTrajLineTrace([sx, ex], [sy, ey], 2.5)
-    ]));
-  }
-
-  function drawEditableTrajectory(points) {
-    if (!gd.data || !points || points.length < 2) return;
-    removeOverlayTraces();
-    var xs = points.map(function(p) { return p[0]; });
-    var ys = points.map(function(p) { return p[1]; });
-    finishTrajectoryOverlayDraw(Plotly.addTraces(gd, [drawTrajLineTrace(xs, ys, 2.2)]));
+    var xs = xy.map(function(p) { return p[0]; });
+    var ys = xy.map(function(p) { return p[1]; });
+    finishTrajectoryOverlayDraw(Plotly.addTraces(gd, [drawTrajLineTrace(xs, ys, lineWidth)]));
   }
 
   function applyTrajectoryCoordsPayload(j, opts) {
@@ -24475,7 +23317,6 @@
     var preserveWaypointGeometry = !!opts.preserveWaypointGeometry
       || !!opts.preserveDirectTracePathXY;
     onAnchorPathOrderResponse(j);
-    if (!preserveWaypointGeometry) removeTrajectorySampleMarkersOnly();
     var path = trajSession.path();
     path.applyCoordsPayload(j, { preserveWaypointGeometry: preserveWaypointGeometry });
     if (preservedDirectXY && !opts.preserveDirectTracePathXY) {
@@ -24507,7 +23348,7 @@
             : null)
       );
     } else if (opts.restampDirectEndpointCatalog
-        && isScatterDirectOrNearestMode() && !hasAnchorIndices()) {
+        && isScatterDirectOrNearestMode()) {
       syncDirectTraceEndpointCatalogFromPath({
         handoffOrReset: true,
         syncSession: opts.syncSessionOnEndpointRestamp !== false
@@ -24591,10 +23432,7 @@
       var anchorBody;
       if (colorsOnly) {
         // Colour refresh must keep the existing path length / particle slots.
-        var colorPathXY = (activeTrajectoryPathXY())
-          || (pathState.anchorTrajXY && pathState.anchorTrajXY.length >= 2
-            ? pathState.anchorTrajXY
-            : null);
+        var colorPathXY = activeTrajectoryPathXY();
         var colorRows = (pathState.trajPlotRows && pathState.trajPlotRows.length >= 2)
           ? pathState.trajPlotRows
           : pathState.anchorIndicesActive;
@@ -24607,9 +23445,7 @@
           x: sx.value,
           y: sy.value
         }, trajColorPayloadFields(), { anchor_path_order: "preserve" });
-        if (colorPathXY && colorPathXY.length >= 2) {
-          anchorBody.traj_xy = colorPathXY;
-        }
+        if (colorPathXY) anchorBody.traj_xy = colorPathXY;
       } else {
         anchorBody = Object.assign({
           anchor_indices: pathState.anchorIndicesActive,
@@ -24621,39 +23457,12 @@
           y: sy.value
         }, trajColorPayloadFields(), trajAnchorPathOrderFields());
       }
-      requests.postJson(pageCfg.urls.apiTrajectoryCoords, anchorBody)
-        .then(function(res) {
-          if (!isCurrentAnchorCoords()) return;
-          if (!res.ok) {
-            trajectoryVolumeDisplayReorderPending = false;
-            anchorPathOrderVolumeSnapshot = null;
-            cancelAnchorPathOrderRequest();
-            setTrajFailure(res.j.error || "Could not compute latent z.");
-            return;
-          }
-          applyTrajectoryCoordsPayload(res.j, {
-            colorsOnly: colorsOnly,
-            anchorPathOrderChange: !!opts.anchorPathOrderChange,
-            preserveDirectLineXY: opts.preserveDirectLineXY,
-            replacePathXY: !!opts.replacePathXY
-          });
-          if (!colorsOnly) {
-            redrawTrajectoryOverlay();
-            onTrajectoryPathCoordsReady();
-          }
-          if (opts.afterReply) opts.afterReply();
-        })
-        .catch(function(err) {
-          if (!isCurrentAnchorCoords()) return;
-          console.error(err);
-          trajectoryVolumeDisplayReorderPending = false;
-          anchorPathOrderVolumeSnapshot = null;
-          cancelAnchorPathOrderRequest();
-          setTrajStatus("Latent z request failed.", false);
-        })
-        .finally(function() {
-          endTrajectoryCoordsFetch();
-        });
+      postCoords(anchorBody, isCurrentAnchorCoords, {
+        colorsOnly: colorsOnly,
+        anchorPathOrderChange: !!opts.anchorPathOrderChange,
+        preserveDirectLineXY: opts.preserveDirectLineXY,
+        replacePathXY: !!opts.replacePathXY
+      }, true);
       return;
     }
     if (!pathState.startXY || !pathState.endXY) return;
@@ -24674,36 +23483,43 @@
     if (pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
       payload.traj_xy = pathState.editableTrajXY;
     }
-    requests.postJson(pageCfg.urls.apiTrajectoryCoords, payload)
-      .then(function(res) {
-        if (!isCurrentCoords()) return;
-        if (!res.ok) {
-          trajectoryVolumeDisplayReorderPending = false;
-          anchorPathOrderVolumeSnapshot = null;
+    postCoords(payload, isCurrentCoords, {
+      colorsOnly: colorsOnly,
+      preserveDirectLineXY: opts.preserveDirectLineXY,
+      preserveDirectTracePathXY: !!opts.preserveDirectTracePathXY,
+      replacePathXY: !!opts.replacePathXY
+    }, false);
+
+    // The request ``body`` for the path's coordinates and its reply: ``isCurrent``
+    // says whether it is still the latest, ``applyOpts`` how its payload goes on, and
+    // ``redraw`` whether the path's line is drawn again before its coordinates are
+    // reported ready.
+    function postCoords(body, isCurrent, applyOpts, redraw) {
+      requests.postJson(pageCfg.urls.apiTrajectoryCoords, body)
+        .then(function(res) {
+          if (!isCurrent()) return;
+          if (!res.ok) {
+            cancelAnchorPathOrderRequest();
+            setTrajFailure(res.j.error || "Could not compute latent z.");
+            return;
+          }
+          applyTrajectoryCoordsPayload(res.j, applyOpts);
+          if (!colorsOnly) {
+            if (redraw) redrawTrajectoryOverlay();
+            onTrajectoryPathCoordsReady();
+          }
+          if (opts.afterReply) opts.afterReply();
+        })
+        .catch(function(err) {
+          if (!isCurrent()) return;
+          console.error(err);
           cancelAnchorPathOrderRequest();
-          setTrajFailure(res.j.error || "Could not compute latent z.");
-          return;
-        }
-        applyTrajectoryCoordsPayload(res.j, {
-          colorsOnly: colorsOnly,
-          preserveDirectLineXY: opts.preserveDirectLineXY,
-          preserveDirectTracePathXY: !!opts.preserveDirectTracePathXY,
-          replacePathXY: !!opts.replacePathXY
+          setTrajStatus("Latent z request failed.", false);
+        })
+        .finally(function() {
+          endTrajectoryCoordsFetch();
         });
-        if (!colorsOnly) onTrajectoryPathCoordsReady();
-        if (opts.afterReply) opts.afterReply();
-      })
-      .catch(function(err) {
-        if (!isCurrentCoords()) return;
-        console.error(err);
-        trajectoryVolumeDisplayReorderPending = false;
-        anchorPathOrderVolumeSnapshot = null;
-        cancelAnchorPathOrderRequest();
-        setTrajStatus("Latent z request failed.", false);
-      })
-      .finally(function() {
-        endTrajectoryCoordsFetch();
-      });
+    }
   }
 
   /* ── Volume column ── */
@@ -24760,7 +23576,6 @@
   function applyVolumeDisplayReorder(perm, payload, prevFocus) {
     if (!perm || perm.length < 2) return;
     payload = payload || volumePayload();
-    if (!payload) return;
     var n = perm.length;
     var nextFocus = mapFocusIndexForPermutation(perm, prevFocus);
     var navN = trajVolDisplay._volumeNavCount();
@@ -24870,41 +23685,32 @@
     if (Array.isArray(trajVolDisplay.chimeraxImages)
         && countNonemptyChimeraxSlots(trajVolDisplay.chimeraxImages) > 0) {
       preDecodeChimeraxImagesSnapshot = trajVolDisplay.chimeraxImages.slice();
-    } else if (volumePayload()
-        && Array.isArray(volumeImages())
-        && countNonemptyChimeraxSlots(volumeImages()) > 0) {
-      preDecodeChimeraxImagesSnapshot = volumeImages().slice();
+    } else if (countNonemptyChimeraxSlots(volumeImages()) > 0) {
+      preDecodeChimeraxImagesSnapshot = volumeImages();
     }
     // Direct-trace endpoint catalog: expand sparse endpoint volumes/images onto
     // the live path length (same role as forceExpand for choose-waypoints).
-    if (isScatterDirectOrNearestMode() && !hasAnchorIndices()
-        && (directEndpointPathConfigured() || volumePayload())) {
+    if (isScatterDirectOrNearestMode()) {
       if (pathState.directEndpointVolumeIds.length < 2) ensureDirectEndpointVolumeIds();
       syncManualInterpolatedVolumeCatalogForCount({ forceExpand: true });
       markCatalogAvailableSlotsDecodedInSession();
       var directSessionSeed = trajSession.volumes().snapshot();
-      if (directSessionSeed) {
-        endpointSeedVols = (directSessionSeed.volumes || []).slice();
-        endpointSeedImgs = (directSessionSeed.images || []).slice();
-        if (directSessionSeed.ids && directSessionSeed.ids.length) {
-          commitScatterEndpointSeed(
-            endpointSeedVols,
-            endpointSeedImgs,
-            directSessionSeed.ids,
-            latentTrajectoryPointCount()
-          );
-        }
-      }
-      if (volumePayload() && (!endpointSeedVols || !endpointSeedVols.length)) {
-        endpointSeedVols = (volumeSlots() || []).slice();
-        endpointSeedImgs = (volumeImages() || []).slice();
+      endpointSeedVols = directSessionSeed.volumes;
+      endpointSeedImgs = directSessionSeed.images;
+      if (directSessionSeed.ids.length) {
+        commitScatterEndpointSeed(
+          endpointSeedVols,
+          endpointSeedImgs,
+          directSessionSeed.ids,
+          latentTrajectoryPointCount()
+        );
       }
       if (preDecodeChimeraxImagesSnapshot
-          && countNonemptyChimeraxSlots(endpointSeedImgs || [])
+          && countNonemptyChimeraxSlots(endpointSeedImgs)
             < countNonemptyChimeraxSlots(preDecodeChimeraxImagesSnapshot)) {
         var directPathLen = Math.max(
           latentTrajectoryPointCount(),
-          (endpointSeedImgs && endpointSeedImgs.length) || 0,
+          endpointSeedImgs.length,
           preDecodeChimeraxImagesSnapshot.length
         );
         if (preDecodeChimeraxImagesSnapshot.length === directPathLen) {
@@ -24926,34 +23732,21 @@
         preDecodeChimeraxImagesSnapshot = Array.isArray(endpointSeedImgs)
           ? endpointSeedImgs.slice()
           : preDecodeChimeraxImagesSnapshot;
-        if (volumePayload() || endpointSeedImgs) {
-          commitScatterEndpointSeed(
-            endpointSeedVols,
-            endpointSeedImgs,
-            null,
-            directPathLen
-          );
-        }
+        commitScatterEndpointSeed(endpointSeedVols, endpointSeedImgs, null, directPathLen);
       }
     } else if (isManualTraversalMode() && manualInterpolatedCatalogActive()) {
       syncManualInterpolatedVolumeCatalogForCount({ forceExpand: true });
       markCatalogAvailableSlotsDecodedInSession();
       var sessionSeedSnap = trajSession.volumes().snapshot();
-      if (sessionSeedSnap) {
-        endpointSeedVols = (sessionSeedSnap.volumes || []).slice();
-        endpointSeedImgs = (sessionSeedSnap.images || []).slice();
-        if (sessionSeedSnap.ids && sessionSeedSnap.ids.length) {
-          commitScatterEndpointSeed(
-            endpointSeedVols,
-            endpointSeedImgs,
-            sessionSeedSnap.ids,
-            latentTrajectoryPointCount()
-          );
-        }
-      }
-      if (volumePayload()) {
-        if (!endpointSeedVols) endpointSeedVols = (volumeSlots() || []).slice();
-        if (!endpointSeedImgs) endpointSeedImgs = (volumeImages() || []).slice();
+      endpointSeedVols = sessionSeedSnap.volumes;
+      endpointSeedImgs = sessionSeedSnap.images;
+      if (sessionSeedSnap.ids.length) {
+        commitScatterEndpointSeed(
+          endpointSeedVols,
+          endpointSeedImgs,
+          sessionSeedSnap.ids,
+          latentTrajectoryPointCount()
+        );
       }
       // Prefer the richer pre-expand snapshot if expand lost images — but never
       // reinstate a packed 0..nAnchors-1 layout on a densified path (that leaves
@@ -25023,14 +23816,12 @@
             && remappedSeed.volumes.length === pathLenSeed) {
           endpointSeedVols = remappedSeed.volumes.slice();
         }
-        if (volumePayload() || remappedSeedImgs) {
-          commitScatterEndpointSeed(
-            endpointSeedVols,
-            remappedSeedImgs,
-            remappedSeed && remappedSeed.ids ? remappedSeed.ids : null,
-            pathLenSeed
-          );
-        }
+        commitScatterEndpointSeed(
+          endpointSeedVols,
+          remappedSeedImgs,
+          remappedSeed && remappedSeed.ids ? remappedSeed.ids : null,
+          pathLenSeed
+        );
         preDecodeChimeraxImagesSnapshot = remappedSeedImgs.slice();
       } else if (endpointSeedImgs
           && catalogChimeraXImagesArePackedPrefix(
@@ -25498,9 +24289,7 @@
                     var preserved = false;
                     if (reprojectPath && reprojectTrajectoryPathToCurrentAxes()) {
                       preserved = true;
-                    } else if (pathState.anchorTrajXY && pathState.anchorTrajXY.length >= 2) {
-                      preserved = true;
-                    } else if (pathState.editableTrajXY && pathState.editableTrajXY.length >= 2) {
+                    } else if (activeTrajectoryPathXY()) {
                       preserved = true;
                     } else if (reprojectTrajectoryPathToCurrentAxes()) {
                       preserved = true;
@@ -25687,7 +24476,6 @@
       if (trajectoryPathEditWaits()) return;
       dragEndpoint = grabbed;
       clearDirectTraceDragInvalidation();
-      removeTrajectorySampleMarkersOnly();
     }, true);
     window.addEventListener("mousemove", function(evt) {
       if (!scatterTrajectoryDragEnabled()) return;
@@ -25847,7 +24635,6 @@
     if (trajectoryEditBusy()) return;
     syncPointsSelectorRange();
     updateGenerateVolumesButtonLabel();
-    removeTrajectorySampleMarkersOnly();
     if (!isManualTraversalMode() || !hasAnchorIndices() || !manualInterpolationArmed()) return;
     // Only the points between the waypoints change: the waypoints keep their order.
     if (which === "snap" && pathState.manualVolumeSnapActive) {
@@ -25887,7 +24674,6 @@
     // is the line's, which takes it when it comes back (Remove indices, Reset).
     if (hasAnchorIndices()) return;
     updateGenerateVolumesButtonLabel();
-    removeTrajectorySampleMarkersOnly();
     resetAnchorPathOrderToDefault();
     var newCount = currentNPoints();
     if (pathState.startXY && pathState.endXY) {

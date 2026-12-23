@@ -16,7 +16,6 @@
     this._renderGen = 0;
     this._decodeInFlight = false;
     this._renderInFlight = false;
-    this._activeJobId = null;
   }
 
   VolumePipeline.prototype.setVolumeState = function (volumes) {
@@ -54,9 +53,83 @@
     this._renderGen++;
     this._decodeInFlight = false;
     this._renderInFlight = false;
-    this._activeJobId = null;
     this._notify("onCancel", {});
     return this;
+  };
+
+  // Decode and render differ only in these names: what the page is asked for, what a
+  // reply is committed with, which slots go when none are named, and the counter, flag
+  // and notifications of each.
+  var JOBS = {
+    decode: {
+      fetch: "fetchDecode", commit: "commitDecode", apply: "applyDecodeResult",
+      owed: "decodeDebtIndices", gen: "_decodeGen", flag: "_decodeInFlight",
+      start: "onDecodeStart", done: "onDecodeComplete", fail: "onDecodeError"
+    },
+    render: {
+      fetch: "fetchRender", commit: "commitRender", apply: "applyRenderResult",
+      owed: "missingRenderIndices", gen: "_renderGen", flag: "_renderInFlight",
+      start: "onRenderStart", done: "onRenderComplete", fail: "onRenderError"
+    }
+  };
+
+  /** One decode or render (``kind``) of the slots ``opts.indices``, else of the slots
+   *  owed (every slot with ``opts.forceAll``). A reply that comes after a newer job of
+   *  its kind, or after the volume state changed, is stale and changes nothing. */
+  VolumePipeline.prototype._run = function (kind, opts) {
+    var job = JOBS[kind];
+    opts = opts || {};
+    var self = this;
+    var state = this.volumes;
+    if (!state) return Promise.resolve({ ok: false, reason: "no-volumes" });
+    if (typeof this.hooks[job.fetch] !== "function") {
+      return Promise.resolve({ ok: false, reason: "no-fetch" });
+    }
+    var indices = opts.indices;
+    if (indices == null) {
+      indices = opts.forceAll
+        ? state.ids().map(function (_, i) { return i; })
+        : state[job.owed]();
+    }
+    if (!indices.length) return Promise.resolve({ ok: true, reason: "empty-batch" });
+    var gen = ++this[job.gen];
+    function isCurrent() {
+      return gen === self[job.gen] && state === self.volumes;
+    }
+    this[job.flag] = true;
+    var slotIds = indices.map(function (i) { return state.slotIdAt(i); });
+    var ids = slotIds.filter(Boolean);
+    this._notify(job.start, { indices: indices, ids: ids });
+    return Promise.resolve(this.hooks[job.fetch]({
+      indices: indices,
+      ids: ids,
+      slotIds: slotIds,
+      isCurrent: isCurrent,
+      forceAll: !!opts.forceAll
+    })).then(function (res) {
+      if (!isCurrent()) return { ok: false, reason: "stale" };
+      // A decode's reply can wait to be taken (``accept``) until its job is the
+      // current one, which it may no longer be once taken.
+      if (kind === "decode" && res && res.ok && res.accept) {
+        res = res.accept();
+        if (!isCurrent()) return { ok: false, reason: "stale" };
+      }
+      self[job.flag] = false;
+      if (res && res.reason === "stale") return res;
+      if (!res || !res.ok) {
+        self._notify(job.fail, res || {});
+        return res || { ok: false };
+      }
+      if (self.hooks[job.commit]) self.hooks[job.commit](res);
+      else state[job.apply](res);
+      self._notify(job.done, res);
+      return res;
+    }).catch(function (err) {
+      if (!isCurrent()) return { ok: false, reason: "stale" };
+      self[job.flag] = false;
+      self._notify(job.fail, { ok: false, error: err });
+      return { ok: false, error: err };
+    });
   };
 
   /**
@@ -64,149 +137,12 @@
    * resolves to ``{ ok, volumesById|volumesByIndex, cacheId?, jobId? }``.
    */
   VolumePipeline.prototype.decode = function (opts) {
-    opts = opts || {};
-    var self = this;
-    if (!this.volumes) {
-      return Promise.resolve({ ok: false, reason: "no-volumes" });
-    }
-    if (typeof this.hooks.fetchDecode !== "function") {
-      return Promise.resolve({ ok: false, reason: "no-fetch" });
-    }
-    var indices = opts.indices;
-    if (indices == null) {
-      indices = opts.forceAll
-        ? this.volumes.ids().map(function (_, i) { return i; })
-        : (typeof this.volumes.decodeDebtIndices === "function"
-          ? this.volumes.decodeDebtIndices()
-          : this.volumes.missingDecodeIndices());
-    }
-    if (!indices.length) return Promise.resolve({ok: true, reason: "empty-batch"});
-    var gen = ++this._decodeGen;
-    var state = this.volumes;
-    function isCurrent() {
-      return gen === self._decodeGen && state === self.volumes;
-    }
-    this._decodeInFlight = true;
-    var slotIds = indices.map(function (i) { return state.slotIdAt(i); });
-    var ids = slotIds.filter(Boolean);
-    this._notify("onDecodeStart", { indices: indices, ids: ids });
-    return Promise.resolve(this.hooks.fetchDecode({
-      indices: indices,
-      ids: ids,
-      slotIds: slotIds,
-      isCurrent: isCurrent,
-      forceAll: !!opts.forceAll
-    })).then(function (res) {
-      if (!isCurrent()) return { ok: false, reason: "stale" };
-      if (res && res.ok && res.accept) res = res.accept();
-      if (!isCurrent()) return { ok: false, reason: "stale" };
-      self._decodeInFlight = false;
-      if (res && res.reason === "stale") return res;
-      if (!res || !res.ok) {
-        self._notify("onDecodeError", res || {});
-        return res || { ok: false };
-      }
-      if (res.jobId) self._activeJobId = res.jobId;
-      if (self.hooks.commitDecode) {
-        self.hooks.commitDecode(res);
-      } else if (typeof self.volumes.applyDecodeResult === "function") {
-        self.volumes.applyDecodeResult(res);
-      } else {
-        if (res.volumesByIndex) {
-          Object.keys(res.volumesByIndex).forEach(function (key) {
-            var idx = Math.floor(Number(key));
-            if (Number.isFinite(idx)) self.volumes.setDecoded(idx, res.volumesByIndex[key]);
-          });
-        }
-        if (res.volumesById) {
-          var slotIds = self.volumes.ids();
-          Object.keys(res.volumesById).forEach(function (id) {
-            var idx = slotIds.indexOf(String(id));
-            if (idx >= 0) self.volumes.setDecoded(idx, res.volumesById[id]);
-          });
-        }
-        if (res.cacheId) self.volumes.setGenerated(true, res.cacheId);
-        else if (self.volumes.decodedCount() >= 2) self.volumes.setGenerated(true, self.volumes.cacheId());
-      }
-      self._notify("onDecodeComplete", res);
-      return res;
-    }).catch(function (err) {
-      if (!isCurrent()) return { ok: false, reason: "stale" };
-      self._decodeInFlight = false;
-      self._notify("onDecodeError", { ok: false, error: err });
-      return { ok: false, error: err };
-    });
+    return this._run("decode", opts);
   };
 
-  /**
-   * Render ChimeraX images for missing (or all) slots.
-   */
+  /** Render ChimeraX images for missing (or all) slots. */
   VolumePipeline.prototype.render = function (opts) {
-    opts = opts || {};
-    var self = this;
-    if (!this.volumes) {
-      return Promise.resolve({ ok: false, reason: "no-volumes" });
-    }
-    if (typeof this.hooks.fetchRender !== "function") {
-      return Promise.resolve({ ok: false, reason: "no-fetch" });
-    }
-    var indices = opts.indices;
-    if (indices == null) {
-      indices = opts.forceAll
-        ? this.volumes.ids().map(function (_, i) { return i; })
-        : this.volumes.missingRenderIndices();
-    }
-    if (!indices.length) return Promise.resolve({ok: true, reason: "empty-batch"});
-    var gen = ++this._renderGen;
-    var state = this.volumes;
-    function isCurrent() {
-      return gen === self._renderGen && state === self.volumes;
-    }
-    this._renderInFlight = true;
-    var slotIds = indices.map(function (i) { return state.slotIdAt(i); });
-    var ids = slotIds.filter(Boolean);
-    this._notify("onRenderStart", { indices: indices, ids: ids });
-    return Promise.resolve(this.hooks.fetchRender({
-      indices: indices,
-      ids: ids,
-      slotIds: slotIds,
-      isCurrent: isCurrent,
-      forceAll: !!opts.forceAll
-    })).then(function (res) {
-      if (!isCurrent()) return { ok: false, reason: "stale" };
-      self._renderInFlight = false;
-      if (res && res.reason === "stale") return res;
-      if (!res || !res.ok) {
-        self._notify("onRenderError", res || {});
-        return res || { ok: false };
-      }
-      if (self.hooks.commitRender) {
-        self.hooks.commitRender(res);
-      } else if (typeof self.volumes.applyRenderResult === "function") {
-        self.volumes.applyRenderResult(res);
-      } else {
-        if (res.imagesByIndex) {
-          Object.keys(res.imagesByIndex).forEach(function (key) {
-            var idx = Math.floor(Number(key));
-            if (Number.isFinite(idx)) self.volumes.setRendered(idx, res.imagesByIndex[key]);
-          });
-        }
-        if (res.imagesById) {
-          var slotIds = self.volumes.ids();
-          Object.keys(res.imagesById).forEach(function (id) {
-            var idx = slotIds.indexOf(String(id));
-            if (idx >= 0) self.volumes.setRendered(idx, res.imagesById[id]);
-          });
-        }
-      }
-      self._notify("onRenderComplete", res);
-      return res;
-    }).catch(function (err) {
-      if (!isCurrent()) return { ok: false, reason: "stale" };
-      self._renderInFlight = false;
-      self._notify("onRenderError", { ok: false, error: err });
-      return { ok: false, error: err };
-    });
+    return this._run("render", opts);
   };
 
   global.CryoTrajectoryVolumePipeline = VolumePipeline;
